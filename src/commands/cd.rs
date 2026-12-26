@@ -370,7 +370,7 @@ mod tests {
                 "selfHeal": true,
                 "revision": "d1e0071ba999999999",
                 "reconciledAt": "2026-12-24T16:00:00Z",
-                "repoURL": "ssh://git@git-ssh.hanzo.svc:2222/hanzo-inc/universe.git"
+                "repoURL": "ssh://git@git.zt:2222/hanzo-inc/universe.git"
             }]
         }));
         assert_eq!(rows.len(), 2);
