@@ -1733,7 +1733,7 @@ mod tests {
         let local = sent(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"));
         for p in [
             "/v1/compute/k8s/clusters",
-            "/v1/deploy/applications",
+            "/v1/cd/applications",
             "/v1/devices",
         ] {
             let from = local

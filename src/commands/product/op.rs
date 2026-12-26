@@ -280,14 +280,7 @@ impl OperationRegistry {
     pub fn with_capabilities(&self, enabled: &[String]) -> Self {
         let enabled_set: BTreeSet<String> = enabled
             .iter()
-            .map(|c| {
-                let norm = c.trim().to_ascii_lowercase();
-                if norm == "deploy" {
-                    "cd".to_string()
-                } else {
-                    norm
-                }
-            })
+            .map(|c| c.trim().to_ascii_lowercase())
             .filter(|c| !c.is_empty())
             .collect();
 
@@ -362,13 +355,7 @@ impl OperationSpec {
             return None;
         }
 
-        let (domain, capability, path) = if op.product == "deploy" {
-            let mut p = Vec::with_capacity(op.nodes.len() + 2);
-            p.push("cd".to_string());
-            p.extend(op.nodes.iter().map(|s| (*s).to_string()));
-            p.push(op.verb.to_string());
-            ("cd".to_string(), "cd".to_string(), p)
-        } else if is_top_level_absorbed_product(op.product) {
+        let (domain, capability, path) = if is_top_level_absorbed_product(op.product) {
             let mut p = Vec::with_capacity(op.nodes.len() + 2);
             p.push(op.product.to_string());
             p.extend(op.nodes.iter().map(|s| (*s).to_string()));
@@ -413,7 +400,7 @@ impl OperationSpec {
 fn is_top_level_absorbed_product(product: &str) -> bool {
     matches!(
         product,
-        "dev" | "git" | "ci" | "agent" | "compute" | "auth" | "cloud"
+        "dev" | "git" | "ci" | "cd" | "agent" | "compute" | "auth" | "cloud"
     )
 }
 

@@ -130,11 +130,6 @@ pub fn augment(mut cmd: Command) -> Command {
             cmd = cmd.subcommand(build_product(product));
         }
     }
-    // Flat top-level `hanzo cd` directly exposes the `/v1/deploy/*` delivery
-    // operations (`applications`, `clusters`, `health`, `live`, `projects`, `release`, …).
-    if cmd.find_subcommand("cd").is_some() && is_product("deploy") {
-        cmd = cmd.mut_subcommand("cd", |local| absorb(local, "deploy"));
-    }
     cmd
 }
 
@@ -643,37 +638,6 @@ pub fn resolve(hand: &Command, matches: &ArgMatches) -> Option<Resolved> {
                 if owned_by_local {
                     return None;
                 }
-            }
-        }
-        let op = find_op(&chain)?;
-        return Some(resolve_leaf(op, m));
-    }
-
-    // Flat top-level `hanzo cd` absorbs generated `deploy` (`/v1/deploy/*`) ops
-    // alongside hand-written local subcommands (`pin`, `checksums`).
-    if top == "cd" && is_product("deploy") {
-        let mut chain: Vec<&str> = vec!["deploy"];
-        let mut m = sub;
-        while let Some((n, mm)) = m.subcommand() {
-            chain.push(n);
-            m = mm;
-        }
-        if let Some(mut cursor) = hand.find_subcommand("cd") {
-            if chain.len() == 1 {
-                return None;
-            }
-            let mut owned_by_local = true;
-            for seg in &chain[1..] {
-                match cursor.find_subcommand(seg) {
-                    Some(next) => cursor = next,
-                    None => {
-                        owned_by_local = false;
-                        break;
-                    }
-                }
-            }
-            if owned_by_local {
-                return None;
             }
         }
         let op = find_op(&chain)?;

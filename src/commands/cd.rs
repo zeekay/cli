@@ -1,7 +1,7 @@
-//! `hanzo cd` — production Hanzo CD operations over `/v1/deploy/*` (and `/v1/platform/apps/{app}/diff`).
+//! `hanzo cd` — production Hanzo CD operations over `/v1/cd/*` (and `/v1/platform/apps/{app}/diff`).
 //!
 //! Covers the operator CD operations (`status`, `gitops`, `sync`, `rollback`, `reconcile`, `diff`)
-//! alongside the generated `/v1/deploy/*` read commands absorbed onto `hanzo cd`
+//! alongside the generated `/v1/cd/*` read commands absorbed onto `hanzo cd`
 //! (`applications`, `clusters`, `health`, `live`, `projects`, `release`).
 //!
 //! Every request goes through `product::Seam` against `api.hanzo.ai` using the caller's IAM
@@ -16,9 +16,9 @@ use crate::commands::status::{opened, reason};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
-const HEALTH_ROUTE: &str = "/v1/deploy/health";
-const GITOPS_ROUTE: &str = "/v1/deploy/gitops";
-const RECONCILE_ROUTE: &str = "/v1/deploy/reconcile";
+const HEALTH_ROUTE: &str = "/v1/cd/health";
+const GITOPS_ROUTE: &str = "/v1/cd";
+const RECONCILE_ROUTE: &str = "/v1/cd/reconcile";
 
 /// Validate a Kubernetes DNS-1123 application label (matches cloud's `appNameRE`).
 pub(crate) fn validate_app_name(raw: &str) -> Result<&str> {
@@ -57,7 +57,7 @@ pub(crate) fn validate_revision(raw: &str) -> Result<&str> {
 
 fn sync_path(name: &str) -> Result<String> {
     Ok(format!(
-        "/v1/deploy/applications/{}/sync",
+        "/v1/cd/applications/{}/sync",
         validate_app_name(name)?
     ))
 }
@@ -212,7 +212,7 @@ pub async fn status(cfg: &mut Config, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-/// `hanzo cd gitops [--json]` — list Hanzo CD Applications from `GET /v1/deploy/gitops`.
+/// `hanzo cd gitops [--json]` — list Hanzo CD Applications from `GET /v1/cd`.
 pub async fn gitops(cfg: &mut Config, json_out: bool) -> Result<()> {
     let seam = open(cfg).await?;
     let data = call(&seam, Method::GET, GITOPS_ROUTE, &[], None)
@@ -346,7 +346,7 @@ mod tests {
     fn paths_format_cleanly() {
         assert_eq!(
             sync_path("universe-cd").unwrap(),
-            "/v1/deploy/applications/universe-cd/sync"
+            "/v1/cd/applications/universe-cd/sync"
         );
         assert_eq!(
             diff_path("cloud").unwrap(),

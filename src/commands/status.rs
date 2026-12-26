@@ -61,7 +61,7 @@ type SurfaceReading = std::result::Result<Surface, String>;
 type Problem = (&'static str, String, String);
 
 pub(crate) const CLUSTERS_ROUTE: &str = "/v1/compute/k8s/clusters";
-pub(crate) const APPS_ROUTE: &str = "/v1/deploy/applications";
+pub(crate) const APPS_ROUTE: &str = "/v1/cd/applications";
 pub(crate) const WORKERS_ROUTE: &str = "/v1/devices";
 pub(crate) const SANDBOXES_ROUTE: &str = "/v1/sandbox";
 

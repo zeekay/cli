@@ -273,17 +273,13 @@ fn a_reservation_must_name_a_command_that_exists() {
         );
     }
     assert!(
-        is_product("deploy"),
-        "cloud serves /v1/deploy/* — `deploy` is a product"
-    );
-    assert!(
-        !local.contains("deploy"),
-        "no local `deploy` command may reclaim the name silently"
+        is_product("cd"),
+        "cloud serves /v1/cd/* — `cd` is a product"
     );
     assert!(
         OPS.iter()
-            .any(|o| o.product == "deploy" && o.path == "/v1/deploy/applications"),
-        "`hanzo cloud deploy applications` must reach GET /v1/deploy/applications"
+            .any(|o| o.product == "cd" && o.path == "/v1/cd/applications"),
+        "`hanzo cd applications list` must reach GET /v1/cd/applications"
     );
 }
 

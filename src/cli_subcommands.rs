@@ -84,13 +84,13 @@ pub(crate) enum CdCommands {
         #[arg(long)]
         json: bool,
     },
-    /// List Hanzo CD GitOps applications, applied revisions, and sync state (`/v1/deploy/gitops`)
+    /// List Hanzo CD GitOps applications, applied revisions, and sync state (`GET /v1/cd`)
     Gitops {
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Sync one application (or roll back when `--revision` is passed) (`/v1/deploy/applications/{name}/sync`)
+    /// Sync one application (or roll back when `--revision` is passed) (`/v1/cd/applications/{name}/sync`)
     Sync {
         /// Application name (DNS-1123 label, e.g. `universe-cd`, `cloud`, `site-<slug>`)
         name: String,
@@ -111,7 +111,7 @@ pub(crate) enum CdCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Run the embedded GitOps reconciler (`/v1/deploy/reconcile`)
+    /// Run the embedded GitOps reconciler (`/v1/cd/reconcile`)
     Reconcile {
         /// Optional single Application CR name to reconcile (omit for all discovered sources)
         #[arg(long)]
