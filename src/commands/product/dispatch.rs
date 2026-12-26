@@ -892,7 +892,15 @@ impl Seam {
             #[cfg(unix)]
             Origin::Local(sock) => {
                 let token = self.current_token()?;
-                zap::send(sock, &method, &target, &token, body.as_ref()).await
+                zap::send_with_org(
+                    sock,
+                    &method,
+                    &target,
+                    &token,
+                    self.org.as_deref(),
+                    body.as_ref(),
+                )
+                .await
             }
             #[cfg(not(unix))]
             Origin::Local(base) => {
@@ -919,7 +927,15 @@ impl Seam {
             (Some(base), _) => base.clone(),
             #[cfg(unix)]
             (None, Origin::Local(sock)) => {
-                return zap::send_bytes(sock, &Method::GET, &target, &self.token, None).await;
+                return zap::send_bytes_with_org(
+                    sock,
+                    &Method::GET,
+                    &target,
+                    &self.token,
+                    self.org.as_deref(),
+                    None,
+                )
+                .await;
             }
             #[cfg(not(unix))]
             (None, Origin::Local(base)) => base.clone(),

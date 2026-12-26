@@ -36,6 +36,7 @@ mod grant;
 mod http;
 mod result;
 mod retry;
+pub mod zap;
 
 use std::sync::Arc;
 
@@ -45,9 +46,11 @@ use serde_json::Value;
 pub use crate::error::Error;
 pub use crate::grant::{Grant, ISSUE, ISSUER};
 pub use crate::http::{
-    local_ca_path, tls_builder, tls_client, Http, Method, Reply, Request, Transport,
+    local_ca_path, shared_http_client, tls_builder, tls_client, Http, Method, Reply, Request,
+    Transport,
 };
 pub use crate::result::{Approval, Outcome};
+pub use crate::zap::ZapClient;
 
 /// Where the platform answers.
 pub const API: &str = "https://api.hanzo.ai";

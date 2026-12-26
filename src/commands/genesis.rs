@@ -1064,7 +1064,7 @@ pub async fn validate_stake(
             anyhow!("not signed in and local hanzod is unavailable — run `hanzo auth login` or pass `--dry-run`")
         })?;
     let url = format!("{api}/v1/network/validators/{}/stake", envelope.node_id);
-    let client = reqwest::Client::new();
+    let client = hanzo_client::shared_http_client();
     let mut req = client
         .post(&url)
         .bearer_auth(&tok.access_token)

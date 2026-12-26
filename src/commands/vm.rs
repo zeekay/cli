@@ -369,7 +369,7 @@ async fn install() -> Result<PathBuf> {
     let url = format!("https://github.com/hanzoai/vm/releases/download/v{VM_VERSION}/{asset}");
     eprintln!("installing hanzo-vm v{VM_VERSION} ({platform}) → ~/.local/bin/hanzo-vm …");
 
-    let http = reqwest::Client::new();
+    let http = hanzo_client::shared_http_client();
     let tarball = fetch(&http, &url).await?;
     let sidecar = String::from_utf8(fetch(&http, &format!("{url}.sha256")).await?)
         .context("the .sha256 sidecar is not utf-8")?;

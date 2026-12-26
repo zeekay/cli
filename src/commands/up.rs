@@ -355,7 +355,7 @@ pub async fn up(
 
     let boot = Boot {
         cloud: manifest::pin_cloud_image(
-            &reqwest::Client::new(),
+            &hanzo_client::shared_http_client(),
             &boot.cloud,
             boot.strict_registry,
             has_hanzo_oci,

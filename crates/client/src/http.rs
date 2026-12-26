@@ -7,6 +7,7 @@
 //! `Err` here.
 
 use std::future::Future;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -177,10 +178,17 @@ pub fn tls_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Process-wide pooled HTTP/2 + TLS client shared across [`Http`], [`crate::ZapClient`],
+/// and CLI commands so connections and root CA stores are initialized once per process.
+pub fn shared_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(tls_client).clone()
+}
+
 impl Default for Http {
     fn default() -> Self {
         Http {
-            client: tls_client(),
+            client: shared_http_client(),
         }
     }
 }

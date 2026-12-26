@@ -371,7 +371,7 @@ async fn install(dest: &std::path::Path) -> Result<PathBuf> {
         "installing zt v{VERSION} ({platform}) → {} …",
         dest.display()
     );
-    let tarball = vm::fetch(&reqwest::Client::new(), &url).await?;
+    let tarball = vm::fetch(&hanzo_client::shared_http_client(), &url).await?;
     vm::verify_sha256(
         &tarball,
         digest(platform).expect("every platform has a digest"),
