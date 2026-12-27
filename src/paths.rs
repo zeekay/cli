@@ -120,12 +120,20 @@ pub(crate) fn node_dir_path() -> PathBuf {
     hanzo_home().join("node")
 }
 
-/// Resolve a file under `~/.hanzo/node/<name>`, falling back read-only to legacy
-/// `~/.local/share/hanzo/<name>` when absent and neither `HANZO_HOME` nor
-/// `HANZO_DATA_DIR` is explicitly overridden.
+/// Resolve a file under `~/.hanzo/node/<name>`, falling back read-only to
+/// `~/.hanzo/<name>` (where some `hanzod` builds bind `hanzod.zap.sock`) and
+/// legacy `~/.local/share/hanzo/<name>` when absent and `HANZO_DATA_DIR` is not
+/// explicitly overridden.
 pub(crate) fn resolve_existing_node_file(name: &str) -> PathBuf {
     let primary = node_dir_path().join(name);
-    if primary.exists() || is_custom_home() || is_custom_data_dir() {
+    if primary.exists() || is_custom_data_dir() {
+        return primary;
+    }
+    let home_root = hanzo_home().join(name);
+    if home_root.exists() {
+        return home_root;
+    }
+    if is_custom_home() {
         return primary;
     }
     for dir in legacy_data_dirs() {

@@ -2,19 +2,15 @@
 
 use anyhow::Result;
 use clap::CommandFactory;
-use serde_json::json;
-
 use crate::commands::dev::Target;
 use crate::commands::lifecycle::{self, resources, RuntimeChoice};
-use crate::commands::product::Seam;
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
 use crate::{commands, config, iam, runtime};
 use crate::{
-    AgentCommands, AppCommands, AuthCommands, BotCommands, CdCommands, ChainCommands, CiCommands,
-    Cli, CloudCommands, Commands, ComputeCommands, ConfigCommands, ContributeCommands,
-    HostCommands, LinkCommands, MineCommands, ModelCommands, NetworkCommands, ProofCommands,
-    RunnerCommands, SandboxCommands, ServiceCommands, SshKeyCommands, UpCommands, ValidateCommands,
-    WalletCommands,
+    AgentCommands, AppCommands, BotCommands, CdCommands, ChainCommands, CiCommands, Cli,
+    CloudCommands, Commands, ComputeCommands, ConfigCommands, HostCommands, LinkCommands,
+    MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands,
+    ServiceCommands, UpCommands, ValidateCommands, WalletCommands,
 };
 
 fn print_subcommand_help(name: &str) -> Result<()> {
@@ -38,14 +34,16 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Ci { command } => dispatch_ci(command, &mut config).await?,
         Commands::Cd { command } => dispatch_cd(command, &mut config).await?,
         Commands::Science(args) => commands::science::run(&mut config, args).await?,
-        Commands::Model { command } => dispatch_model(command, &mut config).await?,
+        Commands::Model { command } => commands::model::dispatch(command, &mut config).await?,
         Commands::Data { command } => commands::data::run(&mut config, command).await?,
         Commands::Memory { command } => commands::memory::run(&mut config, command).await?,
         Commands::Agent { command } => dispatch_agent(command, &mut config).await?,
         Commands::Compute { command } => dispatch_compute(command, &mut config).await?,
         Commands::Gpu(args) => commands::gpu::run(&mut config, args).await?,
         Commands::Cloud { command } => dispatch_cloud(command, &mut config).await?,
-        Commands::Auth { command } => dispatch_auth(command, &mut config).await?,
+        Commands::Auth { command } => {
+            crate::cli_dispatch_extra::dispatch_auth(command, &mut config).await?
+        }
         Commands::Config { command } => match command {
             ConfigCommands::List => commands::config::list(&config)?,
             ConfigCommands::Get { key } => commands::config::get(&config, &key)?,
@@ -238,7 +236,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             json,
             command,
         } => {
-            dispatch_contribute(
+            crate::cli_dispatch_extra::dispatch_contribute(
                 &config, zen8_beta, stake, status, consent, sync, json, command,
             )
             .await?;
@@ -314,319 +312,6 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
         CdCommands::Checksums(args) => {
             commands::release::run(config, commands::release::ReleaseCommands::Checksums(args))
                 .await
-        }
-    }
-}
-
-async fn dispatch_model(command: ModelCommands, config: &mut config::Config) -> Result<()> {
-    match command {
-        ModelCommands::Train {
-            target,
-            checkpoint,
-            from,
-            steps,
-            exclusion_manifest,
-            study,
-            exec,
-        } => {
-            let project = runtime::discover_cwd_project()?;
-            let model_id = target
-                .or(checkpoint)
-                .or_else(|| exec.model.clone())
-                .or_else(|| project.as_ref().and_then(|p| p.config.model.name.clone()))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "model or checkpoint is required (e.g. `hanzo model train zen7` or configure `[model].name` in `hanzo.toml`)"
-                    )
-                })?;
-            let dataset_path = from
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with("s3://"))
-                .map(std::path::Path::new);
-            let req = exec.to_request_with_project(
-                "model.train",
-                Some(model_id.clone()),
-                false,
-                project.as_ref(),
-                dataset_path,
-            )?;
-            let (plan, seam) = runtime::resolve_placement_live(config, &req).await?;
-            if exec.dry_run {
-                return runtime::emit_plan(&plan, exec.json);
-            }
-            if matches!(plan.mode, runtime::PlacementMode::Local) {
-                anyhow::bail!(
-                    "local training runner is not installed on this host; run with `--on <machine>` or `--on cloud` (use `--dry-run` to preview placement)"
-                );
-            }
-            let seam = match seam {
-                Some(s) => s,
-                None => Seam::open_with_token_fallback(config, iam::paths::DEFAULT_BRAND).await?,
-            };
-            let mut cmd = format!(
-                "hanzo model train --checkpoint {} --steps {} --exclusion-manifest {}",
-                model_id,
-                steps,
-                exclusion_manifest.trim()
-            );
-            if let Some(src) = from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                cmd.push_str(&format!(" --from {src}"));
-            }
-            let out = dispatch_gpu_queue(
-                &seam,
-                &GpuQueueDispatchOptions {
-                    command: cmd,
-                    target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                    max_compute_seconds: plan.timeout_secs,
-                    activity_type: Some("research.train".to_string()),
-                    namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
-                    study_id: study,
-                    wait: plan.watch && !plan.detach,
-                    wait_timeout_seconds: plan.timeout_secs,
-                    reproducibility: plan.reproducibility.clone(),
-                    ..Default::default()
-                },
-            )
-            .await?;
-            let receipt = runtime::receipt_from_dispatch(&plan, &out);
-            runtime::emit_receipt(&receipt, exec.json)
-        }
-        ModelCommands::Distill {
-            teacher,
-            student,
-            from,
-            study,
-            exec,
-        } => {
-            let model_label = format!("{}->{}", teacher.trim(), student.trim());
-            let req = exec.to_request("model.distill", Some(model_label), false)?;
-            let (plan, seam) = runtime::resolve_placement_live(config, &req).await?;
-            if exec.dry_run {
-                return runtime::emit_plan(&plan, exec.json);
-            }
-            if matches!(plan.mode, runtime::PlacementMode::Local) {
-                if let Some(src) = from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    let cwd = std::env::current_dir()?;
-                    let mut distill_args = vec![
-                        "plan".to_string(),
-                        "--input".to_string(),
-                        src.to_string(),
-                        "--teacher".to_string(),
-                        teacher.trim().to_string(),
-                    ];
-                    if exec.json {
-                        distill_args.push("--json".to_string());
-                    }
-                    return hanzo_gen::learning::distill::run_argv(&distill_args, &cwd).await;
-                }
-                anyhow::bail!(
-                    "local distillation requires `--from <corpus>` (or dispatch remotely with `--on <machine>` / `--on cloud`)"
-                );
-            }
-            let seam = match seam {
-                Some(s) => s,
-                None => Seam::open_with_token_fallback(config, iam::paths::DEFAULT_BRAND).await?,
-            };
-            let mut cmd = format!(
-                "hanzo model distill --teacher {} --student {}",
-                teacher.trim(),
-                student.trim()
-            );
-            if let Some(src) = from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                cmd.push_str(&format!(" --from {src}"));
-            }
-            let out = dispatch_gpu_queue(
-                &seam,
-                &GpuQueueDispatchOptions {
-                    command: cmd,
-                    target: plan.dispatch_target(),
-                    min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                    max_compute_seconds: plan.timeout_secs,
-                    activity_type: Some("research.train".to_string()),
-                    namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
-                    study_id: study,
-                    wait: plan.watch && !plan.detach,
-                    wait_timeout_seconds: plan.timeout_secs,
-                    ..Default::default()
-                },
-            )
-            .await?;
-            let receipt = runtime::receipt_from_dispatch(&plan, &out);
-            runtime::emit_receipt(&receipt, exec.json)
-        }
-        ModelCommands::Edit(args) => {
-            if runtime::has_exec_flags(&args.args) {
-                let (exec, rest) = runtime::extract_exec_flags(&args.args)?;
-                let inferred_model = exec
-                    .model
-                    .clone()
-                    .or_else(|| rest.iter().find(|a| !a.starts_with('-')).cloned());
-                let req = exec.to_request("model.edit", inferred_model, true)?;
-                let (plan, seam) = runtime::resolve_placement_live(config, &req).await?;
-                if exec.dry_run {
-                    return runtime::emit_plan(&plan, exec.json);
-                }
-                if !matches!(plan.mode, runtime::PlacementMode::Local) {
-                    let seam = seam.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "remote model edit requires authentication — run `hanzo login`"
-                        )
-                    })?;
-                    let cmd = if rest.is_empty() {
-                        "hanzo model edit".to_string()
-                    } else {
-                        format!("hanzo model edit {}", rest.join(" "))
-                    };
-                    let out = dispatch_gpu_queue(
-                        &seam,
-                        &GpuQueueDispatchOptions {
-                            command: cmd,
-                            target: plan.dispatch_target(),
-                            min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                            max_compute_seconds: plan.timeout_secs,
-                            activity_type: Some("research.train".to_string()),
-                            namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
-                            wait: plan.watch && !plan.detach,
-                            wait_timeout_seconds: plan.timeout_secs,
-                            reproducibility: plan.reproducibility.clone(),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                    let receipt = runtime::receipt_from_dispatch(&plan, &out);
-                    return runtime::emit_receipt(&receipt, exec.json);
-                }
-                return commands::forward::wsp(commands::forward::Forward { args: rest }).await;
-            }
-            commands::forward::wsp(args).await
-        }
-        ModelCommands::Quantize { args } => commands::native_tools::model_quantize(args),
-        ModelCommands::Qat { args } => commands::native_tools::model_qat(args),
-        ModelCommands::Soup { args } => commands::native_tools::model_soup(args),
-        ModelCommands::Merge { args } => commands::native_tools::model_merge(args),
-        ModelCommands::Pack { args } => commands::native_tools::model_pack(args),
-        ModelCommands::Learn(args) => commands::learn::run(config, args).await,
-        ModelCommands::Weights { command } => commands::weights::run(command).await,
-        ModelCommands::Serve {
-            model,
-            overlay,
-            exec,
-            passthrough,
-        } => {
-            if exec.has_placement_override() {
-                let req = exec.to_request("model.serve", Some(model.clone()), true)?;
-                let (plan, seam) = runtime::resolve_placement_live(config, &req).await?;
-                if exec.dry_run {
-                    return runtime::emit_plan(&plan, exec.json);
-                }
-                if !matches!(plan.mode, runtime::PlacementMode::Local) {
-                    let seam = seam.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "remote model serving requires authentication — run `hanzo login`"
-                        )
-                    })?;
-                    let mut cmd = format!("hanzo model serve {}", model.trim());
-                    if let Some(ov) = overlay.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        cmd.push_str(&format!(" --overlay {ov}"));
-                    }
-                    let out = dispatch_gpu_queue(
-                        &seam,
-                        &GpuQueueDispatchOptions {
-                            command: cmd,
-                            target: plan.dispatch_target(),
-                            min_memory_gb: plan.vram_gib.map(|v| v as f64),
-                            max_compute_seconds: plan.timeout_secs,
-                            activity_type: Some("research.bench".to_string()),
-                            namespace: Some(commands::watch::DEFAULT_FLOW_NAMESPACE.to_string()),
-                            wait: plan.watch && !plan.detach,
-                            wait_timeout_seconds: plan.timeout_secs,
-                            reproducibility: plan.reproducibility.clone(),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                    let receipt = runtime::receipt_from_dispatch(&plan, &out);
-                    return runtime::emit_receipt(&receipt, exec.json);
-                }
-            }
-            commands::engine::serve(config, model, overlay, passthrough).await
-        }
-        ModelCommands::List { json } => resources::model_list(json).await,
-        ModelCommands::Pull { model, node } => resources::model_pull(&model, &node).await,
-        ModelCommands::Inspect {
-            model,
-            engine_url,
-            json: as_json,
-        } => {
-            let resolved = commands::engine::resolve_model_id(&model);
-            let hub = commands::engine::hf_hub_dir();
-            let cached =
-                commands::engine::cached_snapshot(&hub, resolved).map(|p| p.display().to_string());
-            let identity = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(std::time::Duration::from_secs(3))
-                .build()
-                .ok()
-                .map(|c| {
-                    let u = format!(
-                        "{}/v1/learning/identity",
-                        engine_url.trim().trim_end_matches('/')
-                    );
-                    async move {
-                        c.get(&u)
-                            .send()
-                            .await
-                            .ok()?
-                            .json::<serde_json::Value>()
-                            .await
-                            .ok()
-                    }
-                });
-            let engine_identity = match identity {
-                Some(fut) => fut.await,
-                None => None,
-            };
-            let out = json!({
-                "model": model,
-                "resolved_id": resolved,
-                "cached_snapshot": cached,
-                "engine_url": engine_url,
-                "engine_identity": engine_identity,
-            });
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                println!(
-                    "Model {} (resolved={}, cached={})",
-                    model,
-                    out["resolved_id"].as_str().unwrap_or("-"),
-                    out["cached_snapshot"].as_str().unwrap_or("not cached")
-                );
-            }
-            Ok(())
-        }
-        ModelCommands::Status { json } => commands::engine::status(config, json).await,
-        ModelCommands::Load { model } => commands::engine::load(config, model).await,
-        ModelCommands::Unload => commands::engine::unload(config).await,
-        ModelCommands::Swap {
-            version,
-            checkpoint,
-            sha256,
-            drain,
-            wait_memory,
-        } => {
-            let swap = commands::engine::Swap {
-                version,
-                checkpoint,
-                sha256,
-                drain,
-                wait_memory,
-            };
-            commands::engine::swap(config, swap).await
         }
     }
 }
@@ -1071,7 +756,7 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
             json,
             command,
         } => {
-            dispatch_contribute(
+            crate::cli_dispatch_extra::dispatch_contribute(
                 config, zen8_beta, stake, status, consent, sync, json, command,
             )
             .await
@@ -1178,77 +863,6 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
     }
 }
 
-async fn dispatch_auth(command: AuthCommands, config: &mut config::Config) -> Result<()> {
-    match command {
-        AuthCommands::Login {
-            brand,
-            provider,
-            token,
-            account,
-        } => commands::auth::login(config, &brand, provider, token, account).await,
-        AuthCommands::Logout {
-            identity,
-            brand,
-            all,
-        } => commands::auth::logout(config, &brand, identity, all).await,
-        AuthCommands::Whoami { brand, json } => commands::auth::whoami(config, &brand, json).await,
-        AuthCommands::List { brand, json } => commands::auth::list(config, &brand, json).await,
-        AuthCommands::Switch {
-            identity,
-            context_org,
-            clear_org,
-            brand,
-        } => commands::auth::switch_context(config, &brand, identity, context_org, clear_org),
-        AuthCommands::Token { brand, network } => {
-            if let Some(network) = network {
-                commands::network::bind(config, &network)?;
-            }
-            commands::auth::token(config, &brand).await
-        }
-        AuthCommands::GitCredential { operation, brand } => {
-            commands::auth::git_credential(config, &brand, operation).await
-        }
-        AuthCommands::SshKey { command } => {
-            let brand = match &command {
-                SshKeyCommands::List { brand, .. }
-                | SshKeyCommands::Add { brand, .. }
-                | SshKeyCommands::Delete { brand, .. } => brand.clone(),
-            };
-            commands::ssh_key::run(config, &brand, command).await
-        }
-        AuthCommands::SshCert {
-            brand,
-            network,
-            key,
-            ttl,
-            audience,
-            source_address,
-            issuer,
-            configure_ssh,
-            json,
-        } => {
-            if let Some(network) = network {
-                commands::network::bind(config, &network)?;
-            }
-            commands::auth::ssh_cert(
-                config,
-                &brand,
-                commands::auth::SshCertOptions {
-                    key_path: key,
-                    ttl,
-                    audience,
-                    source_address,
-                    issuer,
-                    configure_ssh,
-                    json,
-                },
-            )
-            .await
-        }
-        AuthCommands::Other(words) => Err(commands::verb::refuse("auth", &words)),
-    }
-}
-
 fn explore_sandboxes() {
     println!("Available Hanzo Container & MicroVM Environments:\n");
     println!(
@@ -1312,85 +926,3 @@ async fn load_cluster_fleet(node: &str, model: Option<&str>) -> Result<()> {
     commands::engine::pull(target, node).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_contribute(
-    config: &crate::config::Config,
-    parent_zen8_beta: bool,
-    parent_stake: Option<f64>,
-    show_status: bool,
-    parent_consent: bool,
-    parent_sync: bool,
-    parent_json: bool,
-    command: Option<ContributeCommands>,
-) -> Result<()> {
-    match command {
-        Some(ContributeCommands::Status {
-            zen8_beta,
-            stake,
-            json,
-        }) => commands::genesis::contribute_status_with_options(
-            zen8_beta || parent_zen8_beta,
-            stake.or(parent_stake),
-            json || parent_json,
-        ),
-        Some(ContributeCommands::Enable {
-            classes,
-            max_cpu_cores,
-            max_memory_gb,
-            max_gpu_percent,
-            hours_per_day,
-            schedule,
-            network,
-            zen8_beta,
-            stake,
-            consent,
-            sync,
-            json,
-        }) => {
-            commands::genesis::contribute_enable_with_zen8(
-                config,
-                classes,
-                max_cpu_cores,
-                max_memory_gb,
-                max_gpu_percent,
-                hours_per_day,
-                schedule,
-                network,
-                consent || parent_consent,
-                sync || parent_sync,
-                zen8_beta || parent_zen8_beta,
-                stake.or(parent_stake),
-                json || parent_json,
-            )
-            .await
-        }
-        Some(ContributeCommands::Disable { json }) => {
-            commands::genesis::contribute_disable(config, json || parent_json).await
-        }
-        None if show_status || !parent_zen8_beta => {
-            commands::genesis::contribute_status_with_options(
-                parent_zen8_beta,
-                parent_stake,
-                parent_json,
-            )
-        }
-        None => {
-            commands::genesis::contribute_enable_with_zen8(
-                config,
-                vec![],
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                parent_consent,
-                parent_sync,
-                true,
-                parent_stake,
-                parent_json,
-            )
-            .await
-        }
-    }
-}

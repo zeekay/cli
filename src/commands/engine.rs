@@ -6,14 +6,21 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
-use hanzo_client::Method;
-use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::commands::launch;
 use crate::config::Config;
+
+#[path = "engine_hanzod.rs"]
+mod hanzod;
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+pub(crate) use hanzod::{hanzod_http_call, render_status, resolve_hanzod_socket_in};
+pub use hanzod::{load, status, swap, unload, Swap};
 
 /// Resolve the engine binary. NOT `hanzo` on PATH — that is THIS CLI; the engine
 /// ships as `hanzo-engine` (or point `HANZO_ENGINE_BIN` at a build of it).
@@ -426,7 +433,6 @@ pub fn local_plan(input: &str, apple_silicon: bool) -> Option<LocalPlan> {
     };
     if let Some(bits) = variant.strip_prefix("mlx-") {
         let repo = match bits {
-            "2bit" => "zenlm/zen7-35b-a3b-mlx-2bit",
             "3bit" => "zenlm/zen7-35b-a3b-mlx-3bit",
             "4bit" => "zenlm/zen7-35b-a3b-mlx-4bit",
             "6bit" => "zenlm/zen7-35b-a3b-mlx-6bit",
@@ -554,9 +560,9 @@ pub fn cached_snapshot(hub_dir: &Path, repo_id: &str) -> Option<PathBuf> {
     None
 }
 
-/// Native pure-Rust Hugging Face Hub downloader when `hf` / `huggingface-cli` is
-/// not installed on PATH. Writes into `models--<org>--<repo>/snapshots/<sha>/` +
-/// `refs/main` so `hanzo-engine` (`hf-hub`) loads the cached snapshot offline.
+/// Pure-Rust Hugging Face Hub downloader. Writes into
+/// `models--<org>--<repo>/snapshots/<sha>/` + `refs/main` so `hanzo-engine`
+/// (`hf-hub`) loads the cached snapshot offline with zero Python CLIs.
 async fn pull_native_hf(repo_id: &str, include: &[&str], hub_dir: &Path) -> Result<PathBuf> {
     if !repo_id.contains('/') {
         bail!(
@@ -692,10 +698,7 @@ pub async fn pull(model: &str, node: &str) -> Result<()> {
         for f in &plan.fetches {
             fetch(f.repo, &f.include, node).await?;
         }
-        println!(
-            "  Run locally:  {}",
-            format!("hanzo model run {model}").cyan()
-        );
+        println!("  Run locally:  {}", format!("hanzo run {model}").cyan());
         return Ok(());
     }
     let resolved = resolve_model_id(model);
@@ -710,7 +713,7 @@ pub async fn pull(model: &str, node: &str) -> Result<()> {
     fetch(resolved, &[], node).await?;
     println!(
         "  Serve locally on :1234:  {}",
-        format!("hanzo engine serve {resolved}").cyan()
+        format!("hanzo model serve {resolved}").cyan()
     );
     Ok(())
 }
@@ -718,47 +721,14 @@ pub async fn pull(model: &str, node: &str) -> Result<()> {
 async fn fetch(resolved: &str, include: &[&str], node: &str) -> Result<()> {
     let hub_dir = hf_hub_dir();
     println!(
-        "{} Pulling `{}` to {} (target: {})...",
+        "{} Pulling `{}` to {} (target: {}, pure Rust)...",
         "→".cyan(),
         resolved.cyan().bold(),
         hub_dir.display(),
         node
     );
 
-    let force_native = std::env::var("HANZO_PULL_NATIVE")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
-    let used_cli = if !force_native {
-        let tool = which::which("hf").or_else(|_| which::which("huggingface-cli"));
-        if let Ok(bin) = tool {
-            let mut cmd = std::process::Command::new(&bin);
-            cmd.args(["download", resolved]);
-            for i in include {
-                cmd.args(["--include", i]);
-            }
-            let status = cmd
-                .status()
-                .with_context(|| format!("running `{}`", bin.display()))?;
-            if !status.success() {
-                bail!(
-                    "`{} download {resolved}` exited with {status}",
-                    bin.display()
-                );
-            }
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
-    let snap = if used_cli {
-        cached_snapshot(&hub_dir, resolved).unwrap_or_else(|| repo_cache_dir(&hub_dir, resolved))
-    } else {
-        pull_native_hf(resolved, include, &hub_dir).await?
-    };
+    let snap = pull_native_hf(resolved, include, &hub_dir).await?;
 
     println!(
         "{} Ready: `{}` ({})",
@@ -937,419 +907,4 @@ pub async fn down() -> Result<()> {
     }
     println!("  {} hanzo-router stopped", "●".yellow());
     Ok(())
-}
-
-/// What `hanzo model swap` asks hanzod for.
-pub struct Swap {
-    pub version: Option<String>,
-    pub checkpoint: Option<String>,
-    pub sha256: Option<String>,
-    pub drain: Option<u64>,
-    pub wait_memory: Option<u64>,
-}
-
-impl Swap {
-    /// The body of `POST /v1/ai/swap`: only what was asked for.
-    fn body(&self) -> Result<Value> {
-        if self.version.is_none() && self.checkpoint.is_none() {
-            bail!("name what to swap to: --version, --checkpoint, or both");
-        }
-        let mut body = serde_json::Map::new();
-        if let Some(v) = &self.version {
-            body.insert("version".into(), json!(v));
-        }
-        if let Some(c) = &self.checkpoint {
-            // hanzod resolves nothing relative to its own directory.
-            let abs = std::path::absolute(c).with_context(|| format!("--checkpoint {c}"))?;
-            body.insert("checkpoint".into(), json!(abs));
-        }
-        if let Some(s) = &self.sha256 {
-            body.insert("sha256".into(), json!(s));
-        }
-        if let Some(n) = self.drain {
-            body.insert("drain_secs".into(), json!(n));
-        }
-        if let Some(n) = self.wait_memory {
-            body.insert("admit_secs".into(), json!(n));
-        }
-        Ok(Value::Object(body))
-    }
-
-    /// How long the call may take: the drain, the memory wait, and a start that can take
-    /// minutes, twice over for a swap that has to put the old engine back.
-    fn limit(&self) -> Duration {
-        let start = Duration::from_secs(900);
-        let held = Duration::from_secs(self.drain.unwrap_or(900) + self.wait_memory.unwrap_or(0));
-        (held + start) * 2
-    }
-}
-
-/// One call to this machine's hanzod over its own socket, which only this user can open.
-/// The status is the daemon's answer: a 4xx or 5xx has a body worth showing.
-async fn hanzod(
-    cfg: &mut Config,
-    method: Method,
-    path: &str,
-    body: Option<Value>,
-    limit: Duration,
-) -> Result<(u16, Value)> {
-    #[cfg(not(unix))]
-    {
-        let _ = (cfg, method, path, body, limit);
-        bail!("hanzo model talks to hanzod over its unix socket; this platform has none");
-    }
-    #[cfg(unix)]
-    {
-        let sock = crate::commands::host::zap_socket()?;
-        if !sock.exists() {
-            bail!("hanzod is not running ({} is missing); start it with `hanzo up`", sock.display());
-        }
-        let token = crate::commands::daemon::bearer(cfg).await.unwrap_or_default();
-        let sent = crate::zap::send(&sock, &method, path, &token, body.as_ref());
-        let reply = tokio::time::timeout(limit, sent)
-            .await
-            .map_err(|_| anyhow!("hanzod did not answer {path} within {}s", limit.as_secs()))??;
-        Ok((reply.status, reply.body))
-    }
-}
-
-/// The error of a non-2xx answer, as the daemon said it.
-fn refusal(path: &str, status: u16, body: &Value) -> anyhow::Error {
-    let why = body
-        .get("error")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| body.to_string());
-    let state = body.get("status").and_then(Value::as_str).unwrap_or("refused");
-    anyhow!("{path} {state} ({status}): {why}")
-}
-
-/// `hanzo model status` — the engine this machine's hanzod runs.
-pub async fn status(cfg: &mut Config, json_out: bool) -> Result<()> {
-    let limit = Duration::from_secs(30);
-    let (code, status) = hanzod(cfg, Method::GET, "/v1/ai/status", None, limit).await?;
-    if code != 200 {
-        return Err(refusal("/v1/ai/status", code, &status));
-    }
-    // Identity is read from the loaded engine and is absent while none is loaded.
-    let identity = match hanzod(cfg, Method::GET, "/v1/ai/identity", None, limit).await {
-        Ok((200, v)) => v,
-        _ => Value::Null,
-    };
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&json!({ "status": status, "identity": identity }))?);
-        return Ok(());
-    }
-    print!("{}", render_status(&status, &identity));
-    Ok(())
-}
-
-fn render_status(status: &Value, identity: &Value) -> String {
-    let text = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or("-").to_string();
-    let mut out = String::new();
-    let running = status["engine_running"].as_bool().unwrap_or(false);
-    let model = text(status, "/active_model");
-    out.push_str(&format!(
-        "engine   {}   {}   generation {}\n",
-        if running { "running" } else { "stopped" },
-        model,
-        status["generation"].as_u64().unwrap_or(0),
-    ));
-    out.push_str(&format!("binary   {}\n", text(status, "/lease/bin")));
-    if let Some(cfg) = status.pointer("/lease/config_file").and_then(Value::as_str) {
-        out.push_str(&format!("config   {cfg}\n"));
-    }
-    if identity.is_object() {
-        out.push_str(&format!("weights  {}\n", text(identity, "/base_model_sha256")));
-        if let Some(b) = identity.get("binary_sha256").and_then(Value::as_str) {
-            out.push_str(&format!("build    {b}\n"));
-        }
-    }
-    let lease = &status["lease"];
-    match lease.get("holder").filter(|h| h.is_object()) {
-        Some(h) => out.push_str(&format!(
-            "lease    {} by {} ({}), {} waiting\n",
-            text(h, "/what"),
-            text(h, "/who"),
-            text(h, "/phase"),
-            lease["waiting"].as_u64().unwrap_or(0),
-        )),
-        None => out.push_str("lease    free\n"),
-    }
-    out.push_str(&format!(
-        "serving  {} request(s){}\n",
-        lease["serving"].as_u64().unwrap_or(0),
-        if lease["closed"].as_bool().unwrap_or(false) { ", admitting none" } else { "" },
-    ));
-    if let Some(last) = lease.get("last_swap").filter(|l| l.is_object()) {
-        out.push_str(&format!("last     {}\n", last));
-    }
-    out
-}
-
-/// `hanzo model load [MODEL]`
-pub async fn load(cfg: &mut Config, model: Option<String>) -> Result<()> {
-    let body = model.map(|m| json!({ "model": m }));
-    let (code, reply) =
-        hanzod(cfg, Method::POST, "/v1/ai/load", body, Duration::from_secs(1800)).await?;
-    if code != 200 {
-        return Err(refusal("/v1/ai/load", code, &reply));
-    }
-    println!(
-        "loaded {} on :{}",
-        reply["model"].as_str().unwrap_or("-"),
-        reply["port"].as_u64().unwrap_or(0)
-    );
-    Ok(())
-}
-
-/// `hanzo model unload`
-pub async fn unload(cfg: &mut Config) -> Result<()> {
-    let (code, reply) =
-        hanzod(cfg, Method::POST, "/v1/ai/unload", None, Duration::from_secs(120)).await?;
-    if code != 200 {
-        return Err(refusal("/v1/ai/unload", code, &reply));
-    }
-    println!("unloaded");
-    Ok(())
-}
-
-/// `hanzo model swap` — drain, stop, start, verify, release; hanzod puts the old engine back
-/// when the new one does not come up as asked.
-pub async fn swap(cfg: &mut Config, swap: Swap) -> Result<()> {
-    let body = swap.body()?;
-    let (code, reply) =
-        hanzod(cfg, Method::POST, "/v1/ai/swap", Some(body), swap.limit()).await?;
-    if code != 200 {
-        return Err(refusal("/v1/ai/swap", code, &reply));
-    }
-    let sha = |side: &str| {
-        reply
-            .pointer(&format!("/{side}/base_model_sha256"))
-            .and_then(Value::as_str)
-            .unwrap_or("-")
-            .to_string()
-    };
-    let version = |side: &str| {
-        reply
-            .pointer(&format!("/{side}/engine_version"))
-            .and_then(Value::as_str)
-            .unwrap_or("-")
-            .to_string()
-    };
-    println!("swapped   engine {} -> {}", version("from"), version("to"));
-    println!("before    {}", sha("from"));
-    println!("after     {}", sha("to"));
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_swap_names_what_it_moves_to_and_only_that() {
-        let swap = |version: Option<&str>, checkpoint: Option<&str>| Swap {
-            version: version.map(Into::into),
-            checkpoint: checkpoint.map(Into::into),
-            sha256: None,
-            drain: None,
-            wait_memory: None,
-        };
-        assert!(swap(None, None).body().is_err());
-        assert_eq!(
-            swap(Some("1.7.121-2b03ce694-cuda"), None).body().unwrap(),
-            json!({ "version": "1.7.121-2b03ce694-cuda" })
-        );
-        let body = Swap {
-            sha256: Some("ab".repeat(32)),
-            drain: Some(60),
-            wait_memory: Some(3600),
-            ..swap(Some("1.7.121"), Some("/data/models/zen7"))
-        }
-        .body()
-        .unwrap();
-        assert_eq!(body["checkpoint"], "/data/models/zen7");
-        assert_eq!(body["drain_secs"], 60);
-        assert_eq!(body["admit_secs"], 3600);
-        assert_eq!(body["sha256"], "ab".repeat(32));
-        // The daemon never sees a path relative to this shell.
-        let body = swap(None, Some("models/zen7")).body().unwrap();
-        assert!(Path::new(body["checkpoint"].as_str().unwrap()).is_absolute());
-    }
-
-    #[test]
-    fn a_swap_may_take_as_long_as_two_engines_boot() {
-        let swap = |drain, wait_memory| Swap { version: None, checkpoint: None, sha256: None, drain, wait_memory };
-        assert!(swap(Some(10), None).limit() >= Duration::from_secs(1800));
-        assert!(swap(Some(10), Some(7200)).limit() > swap(Some(10), None).limit());
-    }
-
-    #[test]
-    fn status_says_who_holds_the_gpu_and_what_the_engine_loaded() {
-        let status = json!({
-            "engine_running": true, "active_model": "zen7", "generation": 3,
-            "lease": {
-                "bin": "/home/z/.local/bin/hanzo-engine-1.7.121-2b03ce694-cuda",
-                "holder": { "what": "swap", "who": "admin/z", "phase": "draining" },
-                "waiting": 1, "serving": 2, "closed": true,
-            },
-        });
-        let identity = json!({ "base_model_sha256": "7a".repeat(32) });
-        let out = render_status(&status, &identity);
-        assert!(out.contains("running   zen7   generation 3"), "{out}");
-        assert!(out.contains("hanzo-engine-1.7.121-2b03ce694-cuda"));
-        assert!(out.contains(&"7a".repeat(32)));
-        assert!(out.contains("lease    swap by admin/z (draining), 1 waiting"), "{out}");
-        assert!(out.contains("serving  2 request(s), admitting none"), "{out}");
-        let idle = render_status(&json!({ "engine_running": false, "lease": { "holder": null } }), &Value::Null);
-        assert!(idle.contains("stopped") && idle.contains("lease    free"), "{idle}");
-    }
-
-    #[test]
-    fn resolves_friendly_aliases_and_preserves_explicit_repos() {
-        assert_eq!(resolve_model_id("zen-nano"), "zenlm/zen-nano-0.6b");
-        assert_eq!(resolve_model_id("zen-nano-0.6b"), "zenlm/zen-nano-0.6b");
-        assert_eq!(resolve_model_id("kai-1"), "hanzoai/kai-1");
-        assert_eq!(resolve_model_id("zen5-coder"), "hanzoai/zen5-coder-32b");
-        assert_eq!(resolve_model_id("Qwen/Qwen3-8B"), "Qwen/Qwen3-8B");
-    }
-
-    #[test]
-    fn finds_cached_snapshot_from_refs_main() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let model_dir = dir.path().join("models--zenlm--zen-nano-0.6b");
-        let snap_dir = model_dir.join("snapshots").join("abc12345def");
-        std::fs::create_dir_all(&snap_dir).unwrap();
-        std::fs::create_dir_all(model_dir.join("refs")).unwrap();
-        std::fs::write(model_dir.join("refs").join("main"), "abc12345def\n").unwrap();
-        std::fs::write(snap_dir.join("config.json"), b"{}").unwrap();
-
-        let found = cached_snapshot(dir.path(), "zenlm/zen-nano-0.6b").expect("snapshot exists");
-        assert_eq!(found, snap_dir);
-    }
-
-    #[test]
-    fn canonical_registry_orders_families_alphabetically_and_prevents_silent_substitution() {
-        assert_eq!(CANONICAL_FAMILIES, &["Enso", "Kai", "Zen"]);
-        let picker = picker_models();
-        let mut seen_families = Vec::new();
-        for m in &picker {
-            if seen_families.last() != Some(&m.family) {
-                seen_families.push(m.family);
-            }
-            assert!(!m.architecture.is_empty());
-            assert!(!m.revision.is_empty());
-            assert!(!m.license.is_empty());
-            assert!(!m.capabilities.is_empty());
-            assert!(m.context_length > 0);
-            assert!(!m.backend_compatibility.is_empty());
-            assert!(matches!(
-                m.availability,
-                "downloadable" | "local" | "remote"
-            ));
-        }
-        assert_eq!(seen_families, vec!["Enso", "Kai", "Zen"]);
-
-        // Canonical Zen 7 & Zen 6 Nano resolution
-        assert_eq!(resolve_model_id("zen7"), "zenlm/zen7-35b-a3b");
-        assert_eq!(resolve_model_id("zen7-coder"), "zenlm/zen7-coder-35b-a3b-nvfp4");
-        assert_eq!(resolve_model_id("zen-coder"), "zenlm/zen7-coder-35b-a3b-nvfp4");
-        assert_eq!(resolve_model_id("zen7-cyber"), "zenlm/zen7-cyber-35b-a3b-nvfp4");
-        assert_eq!(resolve_model_id("zen7-mini"), "zenlm/zen7-mini-35b-a3b-GGUF");
-        assert_eq!(resolve_model_id("zen6-nano-2b"), "zenlm/zen6-nano-2b");
-        assert_eq!(resolve_model_id("zen6-nano-4b"), "zenlm/zen6-nano-4b");
-        assert_eq!(resolve_model_id("zen6-nano-9b"), "zenlm/zen6-nano-9b");
-
-        // Superseded Zen 6 flagships stay hidden from picker and never silently substitute Zen 7
-        let picker_ids: std::collections::HashSet<&str> = picker.iter().map(|m| m.id).collect();
-        for id in ["zen6", "zen6-max", "zen6-coder", "zen6-flash"] {
-            assert!(
-                !picker_ids.contains(id),
-                "{id} must be hidden from default picker"
-            );
-            let spec = resolve_canonical_model(id).expect("pinned historical id must resolve");
-            assert_eq!(spec.id, id);
-            assert!(spec.deprecated && spec.hidden_in_picker);
-            let repo = resolve_model_id(id);
-            assert!(
-                repo.starts_with("zenlm/zen6"),
-                "{id} must keep zen6 weights, got {repo}"
-            );
-            assert!(
-                !repo.contains("zen7"),
-                "{id} must never substitute zen7 weights"
-            );
-        }
-    }
-
-    #[test]
-    fn zen7_plans_pick_the_right_weights_per_platform() {
-        let mac = local_plan("zen7", true).unwrap();
-        assert_eq!(mac.fetches.len(), 1);
-        assert_eq!(mac.fetches[0].repo, "zenlm/zen7-35b-a3b-mlx-4bit");
-        assert!(mac.gguf.is_none());
-
-        let other = local_plan("zen7", false).unwrap();
-        assert_eq!(other.fetches[0].repo, "zenlm/zen7-35b-a3b-GGUF");
-        assert_eq!(
-            other.fetches[0].include,
-            vec!["Zen7-35B-A3B-Q4_K_M.gguf", "Zen7-35B-A3B-PLE-Q8_0.gguf"]
-        );
-        assert_eq!(other.fetches[1].repo, "zenlm/zen7-35b-a3b");
-
-        let q8 = local_plan("zen7:gguf-q8_0", true).unwrap();
-        assert_eq!(q8.gguf.unwrap().files[0], "Zen7-35B-A3B-Q8_0.gguf");
-        assert_eq!(
-            local_plan("ZEN7:mlx-8bit", false).unwrap().fetches[0].repo,
-            "zenlm/zen7-35b-a3b-mlx-8bit"
-        );
-        assert!(local_plan("zen7:gguf-q9", true).is_none());
-        assert_eq!(
-            local_plan("zen7-coder", true).unwrap().fetches[0].repo,
-            "zenlm/zen7-coder-35b-a3b-mlx-4bit"
-        );
-        assert_eq!(
-            local_plan("zen7-coder", false).unwrap().fetches[0].repo,
-            "zenlm/zen7-coder-35b-a3b-nvfp4"
-        );
-        assert_eq!(
-            local_plan("zen7-cyber", true).unwrap().fetches[0].repo,
-            "zenlm/zen7-cyber-35b-a3b-mlx-4bit"
-        );
-        assert_eq!(
-            local_plan("zen7:nvfp4", false).unwrap().fetches[0].repo,
-            "zenlm/zen7-35b-a3b-nvfp4"
-        );
-        assert!(local_plan("zen6", true).is_none());
-    }
-
-    #[test]
-    fn include_filter_never_pulls_the_whole_repo_by_accident() {
-        assert!(included(&[], "anything"));
-        assert!(included(&["a.gguf"], "a.gguf"));
-        assert!(!included(&["a.gguf"], "b.gguf"));
-        assert!(included(
-            &["tokenizer-compat/*"],
-            "tokenizer-compat/tokenizer.json"
-        ));
-        assert!(!included(
-            &["tokenizer-compat/*"],
-            "model-00001.safetensors"
-        ));
-    }
-
-    #[test]
-    fn gguf_argv_matches_the_production_launch() {
-        let argv = gguf_argv(
-            Path::new("/w"),
-            Path::new("/t"),
-            &["Q4.gguf", "PLE.gguf"],
-            &["--port".to_string(), "36900".to_string()],
-        );
-        assert_eq!(
-            argv.join(" "),
-            "serve --port 36900 -c /t/tokenizer-compat/chat_template.jinja text --format gguf -m /w -f Q4.gguf;PLE.gguf -t /t/tokenizer-compat/tokenizer.json"
-        );
-    }
 }

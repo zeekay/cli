@@ -4,7 +4,9 @@ use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::PathBuf;
 
+mod cli_cloud_subcommands;
 mod cli_dispatch;
+mod cli_dispatch_extra;
 mod cli_subcommands;
 mod commands;
 mod config;

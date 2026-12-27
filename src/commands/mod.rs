@@ -31,6 +31,7 @@ pub mod lifecycle_verbs;
 pub mod man;
 pub mod mcp;
 pub mod memory;
+pub mod model;
 pub mod monitor;
 pub mod native_tools;
 pub mod preview;

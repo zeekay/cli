@@ -59,15 +59,15 @@ pub(crate) const MODEL_QUANTIZE_HELP: &str = "\
 Pure-Rust model quantization (`safetensors`, `codecs-check`, `gguf`, `uqff`)
 
 Usage:
-  hanzo model quantize safetensors [OPTIONS]   Quantize BF16 safetensors (ternary-mlx / mlx-2bit)
-  hanzo model quantize codecs-check [OPTIONS]  Run pure-Rust PTQ1_0 / PQ2_0 / AFQ-2 / FWHT-128 codec self-test
+  hanzo model quantize safetensors [OPTIONS]   Quantize BF16 safetensors (true ternary / AFQ-4)
+  hanzo model quantize codecs-check [OPTIONS]  Run pure-Rust PTQ1_0 / AFQ-4 / FWHT-128 codec self-test
   hanzo model quantize gguf [OPTIONS]          Quantize a model checkpoint to GGUF (`hanzo-engine quantize --format gguf`)
   hanzo model quantize uqff [OPTIONS]          Quantize a model checkpoint to UQFF (`hanzo-engine quantize --format uqff`)
   hanzo model quantize <auto|text|...> [OPTS]  Pass through directly to `hanzo-engine quantize`
 
 Examples:
   hanzo model quantize codecs-check
-  hanzo model quantize safetensors --input ./bf16 --output ./mlx-ternary --mode ternary-mlx
+  hanzo model quantize safetensors --input ./bf16 --output ./mlx-4bit
   hanzo model quantize gguf -m ./bf16 --isq q8_0 -o ./model-Q8_0.gguf
 ";
 
@@ -102,14 +102,17 @@ Shorthand:
 ";
 
 pub(crate) const MODEL_MERGE_HELP: &str = "\
-Pure-Rust LoRA and weight-delta merge into GGUF or safetensors checkpoints
+Pure-Rust streaming PEFT LoRA merge, GGUF merge, and safetensors delta fusion
 
 Usage:
+  hanzo model merge lora [OPTIONS]         Streaming shard-by-shard PEFT LoRA merge into BF16 safetensors (`hanzo-engine merge-lora`)
+  hanzo model merge merge-lora [OPTIONS]   Alias for `hanzo model merge lora`
   hanzo model merge gguf [OPTIONS]         Merge a LoRA adapter into a quantized GGUF (`hanzo-engine merge`)
   hanzo model merge safetensors [OPTIONS]  Fuse an additive FP32/BF16 delta into safetensors / MLX AFQ (`fuse-delta`)
   hanzo model merge fuse-delta [OPTIONS]   Alias for `hanzo model merge safetensors`
 
 Shorthand:
+  hanzo model merge --base ./bf16 --adapter ./lora --out ./merged-bf16
   hanzo model merge --gguf model.gguf --base ./bf16 --adapter ./lora --out merged.gguf
   hanzo model merge --base-dir ./bf16 --delta ./delta.safetensors --output-dir ./fused
 ";
@@ -353,6 +356,17 @@ pub(crate) fn plan_model_merge(args: &[String]) -> DispatchPlan {
         return DispatchPlan::Help(MODEL_MERGE_HELP);
     }
     match args[0].as_str() {
+        "lora" | "merge-lora" | "peft" => {
+            let mut argv = Vec::with_capacity(args.len());
+            argv.push("merge-lora".to_string());
+            argv.extend(args[1..].iter().cloned());
+            DispatchPlan::Exec {
+                env_var: ENGINE_ENV,
+                candidates: ENGINE_BINS,
+                install_hint: ENGINE_HINT,
+                args: argv,
+            }
+        }
         "gguf" => {
             let mut argv = Vec::with_capacity(args.len());
             argv.push("merge".to_string());
@@ -380,6 +394,11 @@ pub(crate) fn plan_model_merge(args: &[String]) -> DispatchPlan {
                 && (has_flag(args, "--delta")
                     || has_flag(args, "--base-dir")
                     || has_flag(args, "--output-dir"));
+            let is_peft_lora = !has_flag(args, "--gguf")
+                && !is_delta_fuse
+                && (has_flag(args, "--adapter")
+                    || has_flag(args, "--lora")
+                    || has_flag(args, "--peft"));
             if is_delta_fuse {
                 let mut argv = Vec::with_capacity(args.len() + 1);
                 argv.push("fuse-delta".to_string());
@@ -388,6 +407,16 @@ pub(crate) fn plan_model_merge(args: &[String]) -> DispatchPlan {
                     env_var: PACKAGER_ENV,
                     candidates: PACKAGER_BINS,
                     install_hint: PACKAGER_HINT,
+                    args: argv,
+                }
+            } else if is_peft_lora {
+                let mut argv = Vec::with_capacity(args.len() + 1);
+                argv.push("merge-lora".to_string());
+                argv.extend(args.iter().cloned());
+                DispatchPlan::Exec {
+                    env_var: ENGINE_ENV,
+                    candidates: ENGINE_BINS,
+                    install_hint: ENGINE_HINT,
                     args: argv,
                 }
             } else {

@@ -79,8 +79,27 @@ pub async fn model_list(as_json: bool) -> Result<()> {
         }
     }
 
-    // 3. hanzod `/v1/engine/catalog` if available
-    if let Some(cat) = daemon::probe_engine_catalog().await {
+    // 3. hanzod `/v1/ai/catalog` / `/v1/engine/catalog` (ZAP socket or loopback :3690 HTTP fallback)
+    let catalog = match daemon::probe_engine_catalog().await {
+        Some(cat) => Some(cat),
+        None => {
+            let addr = crate::commands::host::http_addr();
+            let mut found = None;
+            for path in ["/v1/ai/catalog", "/v1/engine/catalog"] {
+                let url = format!("http://{addr}{path}");
+                if let Ok(resp) = http.get(&url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            found = Some(val);
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        }
+    };
+    if let Some(cat) = catalog {
         if let Some(arr) = cat
             .get("models")
             .or_else(|| cat.get("data"))
