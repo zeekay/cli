@@ -63,11 +63,11 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 16 canonical nouns + 8 universal lifecycle verbs + 4 onboarding/connection verbs (28 total).
+/// 17 canonical nouns + 8 universal lifecycle verbs + 5 onboarding/connection verbs (30 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 15 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 17 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
@@ -97,6 +97,9 @@ enum Commands {
 
     /// Experiments, benchmarks, research artifacts, evals, and reproducibility
     Science(commands::science::ScienceArgs),
+
+    /// Global AI Zoo species registry, generations, 12/12 gates, updates, and live SSE (`/v1/zoo/*`)
+    Zoo(commands::zoo_types::ZooArgs),
 
     /// Models, weights, training, distillation, editing, continual learning, and inference
     Model {

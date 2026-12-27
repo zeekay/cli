@@ -37,6 +37,10 @@ mod http;
 mod result;
 mod retry;
 pub mod zap;
+pub mod zoo;
+pub mod zoo_catalog_types;
+pub mod zoo_lease_types;
+pub mod zoo_types;
 
 use std::sync::Arc;
 
@@ -51,6 +55,7 @@ pub use crate::http::{
 };
 pub use crate::result::{Approval, Outcome};
 pub use crate::zap::ZapClient;
+pub use crate::zoo::ZooClient;
 
 /// Where the platform answers.
 pub const API: &str = "https://api.hanzo.ai";
@@ -171,6 +176,17 @@ impl<T: Transport> Client<T> {
     /// the platform (a local probe, a hosted plane on its own origin).
     pub fn wire(&self) -> &T {
         &self.wire
+    }
+
+    /// A typed `/v1/zoo/*` Global AI Zoo client sharing this client's wire,
+    /// API base, and operator credential.
+    pub fn zoo(&self) -> ZooClient<T> {
+        ZooClient::from_shared(
+            self.wire.clone(),
+            self.base.clone(),
+            (!self.key.is_empty()).then(|| self.key.clone()),
+            None,
+        )
     }
 
     async fn once(&self, url: &str, method: &Method, body: &Option<Value>) -> Result<Reply, Error> {
