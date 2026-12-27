@@ -900,7 +900,7 @@ pub(crate) enum AuthCommands {
         /// Private key path (defaults to `~/.ssh/hanzo_ed25519`; generated if absent)
         #[arg(long, value_name = "PATH")]
         key: Option<std::path::PathBuf>,
-        /// Requested certificate lifetime (e.g. `1h`, `4h`, `8h`)
+        /// Requested certificate lifetime (e.g. `1h`, `4h`, `8h`, `24h`; up to server max)
         #[arg(long, default_value = commands::auth::DEFAULT_SSH_CERT_TTL)]
         ttl: String,
         /// Target audience embedded in `aud@hanzo.ai` (defaults to `hanzo-git`)

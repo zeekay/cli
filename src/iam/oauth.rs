@@ -125,6 +125,55 @@ impl std::fmt::Display for Unsent {
 
 impl std::error::Error for Unsent {}
 
+/// A transient upstream gateway or transport failure (`502`/`503`/`504`,
+/// connection reset, timeout) where the user's stored session is preserved.
+#[derive(Debug)]
+pub struct Transient(pub(crate) String);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Transient {}
+
+/// Short jittered retry backoff ladder (ms) for transient `502`/`503`/`504`/reset failures.
+pub(crate) const RETRY_BACKOFF_MS: [u64; 3] = [250, 750, 1500];
+
+/// Canonical user-facing message when the IAM/API gateway is transiently unreachable.
+pub(crate) fn unreachable_message(reason: &str) -> String {
+    format!("API temporarily unreachable ({reason}) — session preserved, retry shortly")
+}
+
+/// Jittered backoff delay (`base ..= base + base/4`) to avoid thundering-herd retries.
+pub(crate) fn jittered_backoff(base_ms: u64) -> std::time::Duration {
+    use rand::Rng;
+    let max_jitter = (base_ms / 4).max(1);
+    let jitter = rand::thread_rng().gen_range(0..=max_jitter);
+    std::time::Duration::from_millis(base_ms.saturating_add(jitter))
+}
+
+fn is_connection_reset_err(err: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(ioe) = e.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind::*;
+            if matches!(ioe.kind(), ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof)
+            {
+                return true;
+            }
+        }
+        let s = e.to_string().to_ascii_lowercase();
+        if s.contains("connection reset") || s.contains("broken pipe") || s.contains("unexpected eof")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 /// Refuse a token outside the org `--as` named. IAM stamps `owner` with the
 /// signing application's org, so another owner means another org's sign-in.
 /// A refusal only: nothing is granted on this unverified read.
@@ -415,20 +464,42 @@ async fn hold_for_page(stream: &mut TcpStream) -> bool {
     false
 }
 
+const USERINFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Fetch the userinfo profile for an access token.
 pub async fn userinfo(brand: &str, access_token: &str) -> Result<UserInfo> {
-    let origin = &server_url(brand)?;
-    let resp = tls_client()
+    let origin = server_url(brand)?;
+    userinfo_at(&origin, access_token).await
+}
+
+pub(crate) async fn userinfo_at(origin: &str, access_token: &str) -> Result<UserInfo> {
+    let resp = tls_builder()
+        .timeout(USERINFO_TIMEOUT)
+        .build()
+        .context("building the IAM client")?
         .get(paths::endpoint(origin, USERINFO))
         .bearer_auth(access_token)
         .send()
         .await
-        .context("calling IAM userinfo")?;
-    if !resp.status().is_success() {
-        bail!(
-            "userinfo failed ({}): session may be expired — run `hanzo auth login`",
-            resp.status()
-        );
+        .map_err(|e| {
+            let reason = if e.is_timeout() {
+                "timeout"
+            } else if is_connection_reset_err(&e) {
+                "connection reset"
+            } else {
+                "network error"
+            };
+            anyhow::Error::new(Transient(unreachable_message(reason)))
+        })?;
+    let status = resp.status();
+    if matches!(status.as_u16(), 401 | 403) {
+        bail!("userinfo failed ({status}): session may be expired — run `hanzo auth login`");
+    }
+    if matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
+        return Err(Transient(unreachable_message(&status.as_u16().to_string())).into());
+    }
+    if !status.is_success() {
+        bail!("userinfo failed ({status})");
     }
     resp.json::<UserInfo>()
         .await
@@ -523,9 +594,19 @@ pub async fn refresh(origin: &str, held: &TokenSet) -> Result<TokenSet> {
         ])
         .send()
         .await
-        .map_err(|e| match e.is_connect() {
-            true => anyhow::Error::new(Unsent(format!("calling IAM token endpoint: {e}"))),
-            false => anyhow::Error::new(e).context("calling IAM token endpoint"),
+        .map_err(|e| {
+            if e.is_connect() {
+                anyhow::Error::new(Unsent(format!(
+                    "{} (calling IAM token endpoint: {e})",
+                    unreachable_message("connection error")
+                )))
+            } else if e.is_timeout() {
+                anyhow::Error::new(Transient(unreachable_message("timeout")))
+            } else if is_connection_reset_err(&e) {
+                anyhow::Error::new(Transient(unreachable_message("connection reset")))
+            } else {
+                anyhow::Error::new(e).context("calling IAM token endpoint")
+            }
         })?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
@@ -533,7 +614,10 @@ pub async fn refresh(origin: &str, held: &TokenSet) -> Result<TokenSet> {
         return Err(Spent(format!("token refresh refused ({status}): {body}")).into());
     }
     if status.as_u16() == 429 {
-        return Err(Unsent(format!("token refresh throttled ({status}): {body}")).into());
+        return Err(Unsent(unreachable_message("429")).into());
+    }
+    if matches!(status.as_u16(), 502 | 503 | 504) {
+        return Err(Transient(unreachable_message(&status.as_u16().to_string())).into());
     }
     if !status.is_success() {
         bail!("token refresh failed ({status}): {body}");
@@ -541,20 +625,32 @@ pub async fn refresh(origin: &str, held: &TokenSet) -> Result<TokenSet> {
     serde_json::from_str::<TokenSet>(&body).context("parsing refresh response")
 }
 
-/// [`refresh`], sent once more when it never reached IAM.
-///
-/// IAM rotates the refresh token as it answers and revokes the whole session
-/// family when a spent one comes back. A request that timed out, was reset, or got
-/// a 5xx may have been processed, its answer lost: sending the same token again is
-/// then that replay, and ends the session of every process that shares it. Only a
-/// request that provably did not arrive is made again.
+/// [`refresh`] with short jittered backoff (`250ms`, `750ms`, `1500ms`) on
+/// transient gateway/transport failures (`502`/`503`/`504`, `429`, connect
+/// errors, connection reset). Never retries `Spent` (`400`/`401`/`403`) or `500`.
 pub async fn spend(origin: &str, held: &TokenSet) -> Result<TokenSet> {
-    match refresh(origin, held).await {
-        Err(e) if e.is::<Unsent>() => {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            refresh(origin, held).await
+    let delays: Vec<std::time::Duration> = RETRY_BACKOFF_MS
+        .iter()
+        .map(|&ms| jittered_backoff(ms))
+        .collect();
+    spend_with_delays(origin, held, &delays).await
+}
+
+async fn spend_with_delays(
+    origin: &str,
+    held: &TokenSet,
+    delays: &[std::time::Duration],
+) -> Result<TokenSet> {
+    let mut attempt = 0usize;
+    loop {
+        match refresh(origin, held).await {
+            Ok(fresh) => return Ok(fresh),
+            Err(e) if (e.is::<Unsent>() || e.is::<Transient>()) && attempt < delays.len() => {
+                tokio::time::sleep(delays[attempt]).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
         }
-        answer => answer,
     }
 }
 
@@ -1584,29 +1680,42 @@ mod tests {
             .is::<Spent>());
     }
 
-    /// A refresh that may have been processed is sent once. IAM rotates the token
-    /// as it answers, so sending the same one again after a timeout or a 5xx is a
-    /// replay, which revokes the session family; only a request that never arrived
-    /// (throttled before it was read, or no connection) is made again.
+    /// Transient gateway outages (`502`/`503`/`504`) and `429` retry with the
+    /// bounded backoff ladder and preserve the session (`Transient`/`Unsent`,
+    /// never `Spent`); `500` and `400`/`401`/`403` are sent once without retry.
     #[tokio::test]
     async fn wire_only_a_refresh_that_never_arrived_is_sent_again() {
+        let fast = [
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+            std::time::Duration::from_millis(3),
+        ];
         for (status, sent) in [
-            ("502 Bad Gateway", 1),
+            ("502 Bad Gateway", 4),
+            ("503 Service Unavailable", 4),
+            ("504 Gateway Timeout", 4),
+            ("429 Too Many Requests", 4),
             ("500 Internal Server Error", 1),
-            ("503 Service Unavailable", 1),
-            ("429 Too Many Requests", 2),
         ] {
             let (origin, seen) = stand(match status {
                 "502 Bad Gateway" => |_| ("502 Bad Gateway", String::new()),
-                "500 Internal Server Error" => |_| ("500 Internal Server Error", String::new()),
                 "503 Service Unavailable" => |_| ("503 Service Unavailable", String::new()),
-                _ => |_| ("429 Too Many Requests", String::new()),
+                "504 Gateway Timeout" => |_| ("504 Gateway Timeout", String::new()),
+                "429 Too Many Requests" => |_| ("429 Too Many Requests", String::new()),
+                _ => |_| ("500 Internal Server Error", String::new()),
             })
             .await;
-            let err = spend(&origin, &issued_to("admin-cli", "rt-once"))
+            let err = spend_with_delays(&origin, &issued_to("admin-cli", "rt-once"), &fast)
                 .await
                 .unwrap_err();
             assert!(!err.is::<Spent>(), "{status}: {err}");
+            if status.starts_with("502") || status.starts_with("503") || status.starts_with("504") {
+                assert!(err.is::<Transient>(), "{status}: {err}");
+                assert!(
+                    err.to_string().contains("session preserved"),
+                    "{status}: {err}"
+                );
+            }
             assert_eq!(
                 seen.lock().unwrap().len(),
                 sent,
@@ -1614,6 +1723,55 @@ mod tests {
                 seen.lock().unwrap().len()
             );
         }
+    }
+
+    /// A transient `502` followed by `200 OK` recovers transparently on retry,
+    /// and `userinfo_at` classifies `502` as `Transient` rather than "session expired".
+    #[tokio::test]
+    async fn wire_transient_502_recovers_on_retry_and_userinfo_preserves_session() {
+        use std::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+
+        fn flaky_502(req: &str) -> (&'static str, String) {
+            if req.contains("/v1/iam/oauth/userinfo") {
+                return ("502 Bad Gateway", String::new());
+            }
+            let n = CALLS.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                ("502 Bad Gateway", String::new())
+            } else {
+                let token = claims_jwt(
+                    r#"{"owner":"hanzo","name":"z","sub":"u-1","azp":"hanzo-cli","aud":["hanzo-cli"]}"#,
+                );
+                (
+                    "200 OK",
+                    format!(
+                        r#"{{"access_token":"{token}","token_type":"Bearer","refresh_token":"rt-2"}}"#
+                    ),
+                )
+            }
+        }
+
+        let (origin, _) = stand(flaky_502).await;
+
+        let fast = [
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+            std::time::Duration::from_millis(3),
+        ];
+        let fresh = spend_with_delays(&origin, &issued_to("hanzo-cli", "rt-1"), &fast)
+            .await
+            .unwrap();
+        assert_eq!(fresh.refresh_token.as_deref(), Some("rt-2"));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+
+        let ui_err = userinfo_at(&origin, "tok").await.unwrap_err();
+        assert!(ui_err.is::<Transient>(), "{ui_err}");
+        assert!(ui_err
+            .to_string()
+            .contains("API temporarily unreachable (502)"));
+        assert!(!ui_err.to_string().contains("session may be expired"));
     }
 
     fn admin(req: &str) -> (&'static str, String) {

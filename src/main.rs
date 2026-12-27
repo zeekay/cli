@@ -10,6 +10,7 @@ mod cli_dispatch_extra;
 mod cli_subcommands;
 mod commands;
 mod config;
+mod dx_cache;
 mod iam;
 mod image;
 mod paths;

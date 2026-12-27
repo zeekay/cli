@@ -593,6 +593,10 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
     let token_expired = local_token
         .as_ref()
         .is_some_and(|tok| store::spent(&tok.access_token));
+    let has_refresh = local_token
+        .as_ref()
+        .and_then(|tok| tok.refresh_token.as_deref())
+        .is_some_and(|rt| !rt.trim().is_empty());
 
     if active_id.is_none() && env_api_key.is_none() {
         checks.push(DiagnosticCheck {
@@ -604,7 +608,7 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
             fixed: false,
             detail: "No active Hanzo IAM identity or HANZO_API_KEY found. Run 'hanzo login' to authenticate.".into(),
         });
-    } else if token_expired && env_api_key.is_none() {
+    } else if token_expired && !has_refresh && env_api_key.is_none() {
         let who = active_id
             .as_ref()
             .map(ToString::to_string)
@@ -635,6 +639,16 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
             detail: "Online IAM validation skipped in offline mode".into(),
         });
     } else {
+        let who_label = active_id
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "api_key".into());
+        let auth_cache = crate::dx_cache::DxCache::default_dir();
+        let auth_key = crate::dx_cache::DxCache::scope_key(
+            "doctor_auth",
+            active_org.as_deref().unwrap_or("default"),
+            &who_label,
+        );
         let checked = tokio::time::timeout(Duration::from_secs(4), async {
             let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
             seam.send(Method::GET, "/v1/billing/balance", &[], None)
@@ -649,6 +663,12 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
                     .and_then(serde_json::Value::as_str)
                     .or(active_org.as_deref())
                     .unwrap_or("active");
+                let _ = auth_cache.put(
+                    &auth_key,
+                    &acct.to_string(),
+                    crate::dx_cache::DEFAULT_FRESH_TTL,
+                    crate::dx_cache::DEFAULT_STALE_TTL,
+                );
                 checks.push(DiagnosticCheck {
                     id: "auth.iam".into(),
                     category: "auth".into(),
@@ -670,6 +690,38 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
                     detail: "Run 'hanzo login' or check 'hanzo auth whoami'".into(),
                 });
             }
+            Ok(Ok(reply)) if matches!(reply.status, 500 | 502 | 503 | 504 | 429) => {
+                if let Some((cached_acct, age)) = auth_cache.get::<String>(&auth_key).into_any() {
+                    checks.push(DiagnosticCheck {
+                        id: "auth.iam".into(),
+                        category: "auth".into(),
+                        status: DiagnosticStatus::Warn,
+                        summary: format!(
+                            "API temporarily unreachable (HTTP {}) — session preserved (org={cached_acct}, cached {} ago)",
+                            reply.status,
+                            crate::dx_cache::format_age(age)
+                        ),
+                        fixable: false,
+                        fixed: false,
+                        detail: "Transient API error; local session is preserved — retry shortly"
+                            .into(),
+                    });
+                } else {
+                    checks.push(DiagnosticCheck {
+                        id: "auth.iam".into(),
+                        category: "auth".into(),
+                        status: DiagnosticStatus::Warn,
+                        summary: format!(
+                            "API temporarily unreachable (HTTP {}) — session preserved",
+                            reply.status
+                        ),
+                        fixable: false,
+                        fixed: false,
+                        detail: "Transient API error; retry shortly or check 'hanzo auth whoami'"
+                            .into(),
+                    });
+                }
+            }
             Ok(Ok(reply)) => {
                 checks.push(DiagnosticCheck {
                     id: "auth.iam".into(),
@@ -682,16 +734,31 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
                 });
             }
             Ok(Err(_)) | Err(_) => {
-                checks.push(DiagnosticCheck {
-                    id: "auth.iam".into(),
-                    category: "auth".into(),
-                    status: DiagnosticStatus::Warn,
-                    summary: "Unable to verify IAM session against API".into(),
-                    fixable: false,
-                    fixed: false,
-                    detail: "API unreachable or timed out; run 'hanzo login' or check network"
-                        .into(),
-                });
+                if let Some((cached_acct, age)) = auth_cache.get::<String>(&auth_key).into_any() {
+                    checks.push(DiagnosticCheck {
+                        id: "auth.iam".into(),
+                        category: "auth".into(),
+                        status: DiagnosticStatus::Warn,
+                        summary: format!(
+                            "API temporarily unreachable — session preserved (org={cached_acct}, cached {} ago)",
+                            crate::dx_cache::format_age(age)
+                        ),
+                        fixable: false,
+                        fixed: false,
+                        detail: "API unreachable or timed out; local session is preserved — retry shortly".into(),
+                    });
+                } else {
+                    checks.push(DiagnosticCheck {
+                        id: "auth.iam".into(),
+                        category: "auth".into(),
+                        status: DiagnosticStatus::Warn,
+                        summary: "API temporarily unreachable — session preserved".into(),
+                        fixable: false,
+                        fixed: false,
+                        detail: "API unreachable or timed out; retry shortly or check network"
+                            .into(),
+                    });
+                }
             }
         }
     }
@@ -723,6 +790,23 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
             detail: "Pass without --offline to probe /v1/devices".into(),
         };
     }
+    #[derive(Serialize, Deserialize)]
+    struct CachedFleet {
+        total: usize,
+        online: Vec<String>,
+    }
+    let org_scope = cfg
+        .org
+        .clone()
+        .or_else(|| store::acting(cfg, DEFAULT_BRAND).map(|id| id.owner))
+        .unwrap_or_else(|| "default".into());
+    let fleet_cache = crate::dx_cache::DxCache::default_dir();
+    let fleet_key = crate::dx_cache::DxCache::scope_key(
+        "doctor_devices",
+        &org_scope,
+        &crate::commands::network::active(cfg).name,
+    );
+
     let probed = tokio::time::timeout(Duration::from_secs(4), async {
         let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
         let has_tok = seam
@@ -738,11 +822,20 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
 
     match probed {
         Ok(Ok(workers)) => {
-            let online: Vec<&str> = workers
+            let online: Vec<String> = workers
                 .iter()
                 .filter(|w| w.online)
-                .map(|w| w.name.as_str())
+                .map(|w| w.name.clone())
                 .collect();
+            let _ = fleet_cache.put(
+                &fleet_key,
+                &CachedFleet {
+                    total: workers.len(),
+                    online: online.clone(),
+                },
+                crate::dx_cache::DEFAULT_FRESH_TTL,
+                crate::dx_cache::DEFAULT_STALE_TTL,
+            );
             DiagnosticCheck {
                 id: "devices.fleet".into(),
                 category: "devices".into(),
@@ -770,24 +863,62 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
             fixed: false,
             detail: "Run 'hanzo login' to query /v1/devices".into(),
         },
-        Ok(Err(e)) => DiagnosticCheck {
-            id: "devices.fleet".into(),
-            category: "devices".into(),
-            status: DiagnosticStatus::Warn,
-            summary: "Could not reach /v1/devices".into(),
-            fixable: false,
-            fixed: false,
-            detail: format!("{e:#}"),
-        },
-        Err(_) => DiagnosticCheck {
-            id: "devices.fleet".into(),
-            category: "devices".into(),
-            status: DiagnosticStatus::Warn,
-            summary: "Fleet worker probe timed out".into(),
-            fixable: false,
-            fixed: false,
-            detail: "GET /v1/devices timed out after 4s".into(),
-        },
+        Ok(Err(e)) => {
+            if let Some((cached, age)) = fleet_cache.get::<CachedFleet>(&fleet_key).into_any() {
+                DiagnosticCheck {
+                    id: "devices.fleet".into(),
+                    category: "devices".into(),
+                    status: DiagnosticStatus::Warn,
+                    summary: format!(
+                        "{}/{} linked fleet worker(s) online (cached {} ago)",
+                        cached.online.len(),
+                        cached.total,
+                        crate::dx_cache::format_age(age)
+                    ),
+                    fixable: false,
+                    fixed: false,
+                    detail: format!("Could not reach /v1/devices ({e:#}); showing cached fleet"),
+                }
+            } else {
+                DiagnosticCheck {
+                    id: "devices.fleet".into(),
+                    category: "devices".into(),
+                    status: DiagnosticStatus::Warn,
+                    summary: "Could not reach /v1/devices".into(),
+                    fixable: false,
+                    fixed: false,
+                    detail: format!("{e:#}"),
+                }
+            }
+        }
+        Err(_) => {
+            if let Some((cached, age)) = fleet_cache.get::<CachedFleet>(&fleet_key).into_any() {
+                DiagnosticCheck {
+                    id: "devices.fleet".into(),
+                    category: "devices".into(),
+                    status: DiagnosticStatus::Warn,
+                    summary: format!(
+                        "{}/{} linked fleet worker(s) online (cached {} ago)",
+                        cached.online.len(),
+                        cached.total,
+                        crate::dx_cache::format_age(age)
+                    ),
+                    fixable: false,
+                    fixed: false,
+                    detail: "GET /v1/devices timed out after 4s; showing cached fleet".into(),
+                }
+            } else {
+                DiagnosticCheck {
+                    id: "devices.fleet".into(),
+                    category: "devices".into(),
+                    status: DiagnosticStatus::Warn,
+                    summary: "Fleet worker probe timed out".into(),
+                    fixable: false,
+                    fixed: false,
+                    detail: "GET /v1/devices timed out after 4s".into(),
+                }
+            }
+        }
     }
 }
 

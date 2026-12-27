@@ -113,7 +113,7 @@ pub async fn token(cfg: &mut Config, brand: &str) -> Result<()> {
     // token with a 401 that program cannot explain. A session that could not be
     // refreshed ends here instead, saying how to sign in again.
     if store::spent(&tok.access_token) {
-        bail!("{}", store::signed_out(brand, &id));
+        bail!("{}", store::expired_token_message(cfg, brand, &id, &tok));
     }
     println!("{}", tok.access_token);
     Ok(())
@@ -166,7 +166,7 @@ pub async fn git_credential(cfg: &mut Config, brand: &str, op: GitCredentialOp) 
         .await?
         .ok_or_else(|| anyhow!("not signed in: run \"hanzo auth login\""))?;
     if store::spent(&tok.access_token) {
-        bail!("{}", store::signed_out(brand, &id));
+        bail!("{}", store::expired_token_message(cfg, brand, &id, &tok));
     }
     let mut out = std::io::stdout().lock();
     writeln!(out, "username={}", id.name)?;
@@ -174,8 +174,8 @@ pub async fn git_credential(cfg: &mut Config, brand: &str, op: GitCredentialOp) 
     Ok(())
 }
 
-/// Certificate lifetime asked for when none is named.
-pub const DEFAULT_SSH_CERT_TTL: &str = "4h";
+/// Certificate lifetime asked for when none is named (IAM clamps to server max if lower).
+pub const DEFAULT_SSH_CERT_TTL: &str = "8h";
 /// Audience a certificate is issued for when none is named.
 pub const DEFAULT_SSH_CERT_AUDIENCE: &str = "hanzo-git";
 
@@ -257,7 +257,7 @@ pub(crate) async fn mint_ssh_cert(
         .await?
         .ok_or_else(|| anyhow!("not signed in — run `hanzo auth login`"))?;
     if store::spent(&tok.access_token) {
-        bail!("{}", store::signed_out(brand, &id));
+        bail!("{}", store::expired_token_message(cfg, brand, &id, &tok));
     }
 
     let origin = resolve_ssh_ca_origin(brand, opts.issuer.as_deref())?;
@@ -268,6 +268,13 @@ pub(crate) async fn mint_ssh_cert(
         Some(p) => p.clone(),
         None => default_ssh_key_path()?,
     };
+    let cert_path = cert_path_for_key(&key_path);
+    let lock_subject = cert_path.clone();
+    let _cert_lock =
+        tokio::task::spawn_blocking(move || crate::config::Lock::acquire(&lock_subject))
+            .await
+            .context("waiting for SSH certificate lock")??;
+
     let pub_key = ensure_ssh_keypair(&key_path)?;
     let normalized_pub = validate_ssh_public_key(&pub_key)?;
 
@@ -285,8 +292,11 @@ pub(crate) async fn mint_ssh_cert(
     )
     .await?;
 
-    let cert_path = cert_path_for_key(&key_path);
     write_certificate_atomic(&cert_path, &resp.certificate)?;
+    if opts.key_path.is_none() {
+        let auth_cert = crate::paths::auth_dir().join("ssh-cert.pub");
+        let _ = write_certificate_atomic(&auth_cert, &resp.certificate);
+    }
     Ok(Minted {
         id,
         resp,
@@ -560,77 +570,142 @@ async fn request_ssh_certificate(
         .build()
         .context("building HTTP client for SSH CA")?;
 
-    let payload = SshCertRequest {
-        public_key,
-        ttl,
-        audience,
-        source_address,
-    };
+    let mut requested_ttl = ttl;
+    let mut attempt = 0usize;
+    let mut ttl_fallback_tried = false;
 
-    let resp = client
-        .post(endpoint)
-        .header(AUTHORIZATION, format!("Bearer {bearer_token}"))
-        .header(ACCEPT, "application/json")
-        .header(CONTENT_TYPE, "application/json")
-        .header(USER_AGENT, format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")))
-        .json(&payload)
-        .send()
-        .await
-        .with_context(|| format!("POST {endpoint}"))?;
+    loop {
+        let payload = SshCertRequest {
+            public_key,
+            ttl: requested_ttl,
+            audience,
+            source_address,
+        };
+        let sent = client
+            .post(endpoint)
+            .header(AUTHORIZATION, format!("Bearer {bearer_token}"))
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header(USER_AGENT, format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")))
+            .json(&payload)
+            .send()
+            .await;
 
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let detail = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| {
-                v.get("error")
-                    .or_else(|| v.get("msg"))
-                    .or_else(|| v.get("detail"))
-                    .and_then(|s| s.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| body.trim().to_string());
-        bail!(
-            "SSH certificate request failed ({}): {}",
-            status.as_u16(),
-            if detail.is_empty() {
-                status.canonical_reason().unwrap_or("unknown error")
-            } else {
-                detail.as_str()
+        let resp = match sent {
+            Ok(r) => r,
+            Err(e)
+                if attempt < crate::iam::oauth::RETRY_BACKOFF_MS.len()
+                    && (e.is_timeout() || e.is_connect() || e.is_request()) =>
+            {
+                let delay = crate::iam::oauth::jittered_backoff(
+                    crate::iam::oauth::RETRY_BACKOFF_MS[attempt],
+                );
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+                continue;
             }
-        );
-    }
+            Err(e) => return Err(e).with_context(|| format!("POST {endpoint}")),
+        };
 
-    let parsed: SshCertResponse = serde_json::from_str(&body)
-        .with_context(|| format!("decoding SSH CA response from {endpoint}"))?;
-    if !parsed.certificate.trim().contains("-cert-v01@openssh.com ") {
-        bail!("SSH CA response did not contain a valid OpenSSH certificate");
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let detail = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .or_else(|| v.get("msg"))
+                        .or_else(|| v.get("detail"))
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| body.trim().to_string());
+            let detail_lc = detail.to_ascii_lowercase();
+            // If IAM caps TTL below what was requested, retry once with server default/max.
+            if status.as_u16() == 400
+                && !requested_ttl.is_empty()
+                && !ttl_fallback_tried
+                && (detail_lc.contains("ttl")
+                    || detail_lc.contains("maximum")
+                    || detail_lc.contains("exceed"))
+            {
+                ttl_fallback_tried = true;
+                requested_ttl = "";
+                continue;
+            }
+            let retryable_5xx = matches!(status.as_u16(), 502 | 504)
+                || (status.as_u16() == 503 && !detail_lc.contains("not configured"));
+            if retryable_5xx && attempt < crate::iam::oauth::RETRY_BACKOFF_MS.len() {
+                let delay = crate::iam::oauth::jittered_backoff(
+                    crate::iam::oauth::RETRY_BACKOFF_MS[attempt],
+                );
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            bail!(
+                "SSH certificate request failed ({}): {}",
+                status.as_u16(),
+                if detail.is_empty() {
+                    status.canonical_reason().unwrap_or("unknown error")
+                } else {
+                    detail.as_str()
+                }
+            );
+        }
+
+        let parsed: SshCertResponse = serde_json::from_str(&body)
+            .with_context(|| format!("decoding SSH CA response from {endpoint}"))?;
+        if !parsed.certificate.trim().contains("-cert-v01@openssh.com ") {
+            bail!("SSH CA response did not contain a valid OpenSSH certificate");
+        }
+        return Ok(parsed);
     }
-    Ok(parsed)
 }
 
-fn write_certificate_atomic(cert_path: &Path, certificate: &str) -> Result<()> {
+pub(crate) fn write_certificate_atomic(cert_path: &Path, certificate: &str) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CERT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = cert_path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    let tmp_path = cert_path.with_extension(format!("pub.tmp.{}", std::process::id()));
+    let seq = CERT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cert_path.with_extension(format!("pub.tmp.{}.{seq}", std::process::id()));
     let content = format!("{}\n", certificate.trim());
-    fs::write(&tmp_path, content)
-        .with_context(|| format!("writing temporary certificate {}", tmp_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("writing temporary certificate {}", tmp_path.display()));
     }
-    fs::rename(&tmp_path, cert_path).with_context(|| {
-        format!(
-            "moving certificate {} into place at {}",
-            tmp_path.display(),
-            cert_path.display()
-        )
-    })?;
+    if let Err(e) = fs::rename(&tmp_path, cert_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "moving certificate {} into place at {}",
+                tmp_path.display(),
+                cert_path.display()
+            )
+        });
+    }
     Ok(())
 }
 
@@ -829,6 +904,12 @@ mod tests {
         write_certificate_atomic(&cert_path, &res.certificate).unwrap();
         let written = fs::read_to_string(&cert_path).unwrap();
         assert_eq!(written.trim(), res.certificate);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cert_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

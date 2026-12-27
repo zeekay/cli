@@ -18,6 +18,10 @@ use crate::commands::product::{enc, Seam};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
+mod cache;
+#[cfg(test)]
+pub(crate) use cache::fetch_gpus_cached;
+
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GpuBackend {
@@ -95,6 +99,10 @@ pub struct GpuArgs {
     #[arg(long = "min-memory-gb", value_name = "GB", value_parser = parse_positive_f64)]
     pub min_memory_gb: Option<f64>,
 
+    /// Return cached GPU inventory immediately when available (falls back to live API on miss)
+    #[arg(long)]
+    pub cached: bool,
+
     /// Emit raw JSON
     #[arg(long)]
     pub json: bool,
@@ -117,6 +125,9 @@ pub enum GpuCommand {
         /// Minimum GPU memory in GiB
         #[arg(long = "min-memory-gb", value_name = "GB", value_parser = parse_positive_f64)]
         min_memory_gb: Option<f64>,
+        /// Return cached GPU inventory immediately when available (falls back to live API on miss)
+        #[arg(long)]
+        cached: bool,
         /// Emit raw JSON
         #[arg(long)]
         json: bool,
@@ -305,6 +316,7 @@ pub async fn run(cfg: &mut Config, args: GpuArgs) -> Result<()> {
                 args.backend,
                 args.idle,
                 args.min_memory_gb,
+                args.cached,
                 args.json,
             )
             .await
@@ -314,8 +326,20 @@ pub async fn run(cfg: &mut Config, args: GpuArgs) -> Result<()> {
             backend,
             idle,
             min_memory_gb,
+            cached,
             json,
-        }) => list(cfg, device.as_deref(), backend, idle, min_memory_gb, json).await,
+        }) => {
+            list(
+                cfg,
+                device.as_deref(),
+                backend,
+                idle,
+                min_memory_gb,
+                cached,
+                json,
+            )
+            .await
+        }
         Some(GpuCommand::Show { gpu_id, json }) => show(cfg, &gpu_id, json).await,
         Some(GpuCommand::Queue {
             gpu,
@@ -691,15 +715,44 @@ async fn list(
     backend: Option<GpuBackend>,
     idle: bool,
     min_memory_gb: Option<f64>,
+    prefer_cached: bool,
     as_json: bool,
 ) -> Result<()> {
-    let seam = open(cfg).await?;
-    let (val, gpus) = fetch_gpus(&seam, device, backend, idle, min_memory_gb).await?;
+    let query = list_query(device, backend, idle, min_memory_gb);
+    let dx = crate::dx_cache::DxCache::default_dir();
+    let key = cache::gpu_list_cache_key(cfg, &query);
+    let res = match prefer_cached
+        .then(|| cache::read_cached_gpus(&dx, &key))
+        .flatten()
+    {
+        Some(hit) => hit,
+        None => {
+            let seam = open(cfg).await?;
+            cache::fetch_gpus_cached(
+                &seam, &dx, &key, device, backend, idle, min_memory_gb, false,
+            )
+            .await?
+        }
+    };
+    if let (Some(reason), Some(age)) = (&res.fallback_reason, res.cached_age_secs) {
+        crate::warn(&format!(
+            "API temporarily unreachable ({reason}) — showing last-known GPU inventory (cached {} ago)",
+            crate::dx_cache::format_age(age)
+        ));
+    }
     if as_json {
-        println!("{}", format_json(&val)?);
+        println!("{}", format_json(&res.raw)?);
         return Ok(());
     }
-    print!("{}", render_gpus_table(&gpus));
+    print!("{}", render_gpus_table(&res.gpus));
+    if res.fallback_reason.is_none() {
+        if let Some(age) = res.cached_age_secs {
+            eprintln!(
+                "{}",
+                format!("(cached {} ago)", crate::dx_cache::format_age(age)).dimmed()
+            );
+        }
+    }
     Ok(())
 }
 

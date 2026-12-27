@@ -1629,23 +1629,46 @@ fn parse_ed25519_user_cert(cert_line: &str) -> Result<ParsedUserCert> {
     })
 }
 
-/// The IAM identity: `~/.ssh/hanzo_ed25519` with the certificate
-/// `hanzo auth ssh-cert` wrote beside it, good for at least `margin` more seconds.
+/// The IAM identity: `~/.ssh/hanzo_ed25519` with its valid user certificate
+/// (checking `~/.ssh/hanzo_ed25519-cert.pub` and `~/.hanzo/auth/ssh-cert.pub`),
+/// good for at least `margin` more seconds and matching the private key.
 fn iam_signer(home: &Path, margin: u64, now: SystemTime) -> Result<AuthSigner> {
     let key = home.join(".ssh").join("hanzo_ed25519");
-    let cert_path = home.join(".ssh").join("hanzo_ed25519-cert.pub");
+    let primary_cert = home.join(".ssh").join("hanzo_ed25519-cert.pub");
+    let auth_cert = home.join(".hanzo").join("auth").join("ssh-cert.pub");
     let pem =
         Zeroizing::new(std::fs::read(&key).with_context(|| format!("reading {}", key.display()))?);
     let (signing_key, pub_bytes) = parse_openssh_ed25519_private_key(&pem)?;
-    let raw = std::fs::read_to_string(&cert_path)
-        .with_context(|| format!("reading {}", cert_path.display()))?;
-    let cert = parse_ed25519_user_cert(&raw)?;
-    if cert.pub_bytes != pub_bytes {
-        bail!("{} is for another key", cert_path.display());
-    }
-    if !is_cert_fresh(cert.valid_before, margin, now) {
-        bail!("{} has expired", cert_path.display());
-    }
+
+    let load_valid = |path: &Path| -> Result<(ParsedUserCert, String)> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let cert = parse_ed25519_user_cert(&raw)?;
+        if cert.pub_bytes != pub_bytes {
+            bail!("{} is for another key", path.display());
+        }
+        if !is_cert_fresh(cert.valid_before, margin, now) {
+            bail!("{} has expired", path.display());
+        }
+        Ok((cert, raw))
+    };
+
+    let cert = match load_valid(&primary_cert) {
+        Ok((cert, raw)) => {
+            // Keep `~/.hanzo/auth/ssh-cert.pub` synchronized atomically (`0600`) if missing/stale.
+            if load_valid(&auth_cert).is_err() {
+                let _ = crate::commands::auth::write_certificate_atomic(&auth_cert, &raw);
+            }
+            cert
+        }
+        Err(primary_err) => match load_valid(&auth_cert) {
+            Ok((cert, raw)) => {
+                let _ = crate::commands::auth::write_certificate_atomic(&primary_cert, &raw);
+                cert
+            }
+            Err(_) => return Err(primary_err),
+        },
+    };
     Ok(AuthSigner {
         algo: CERT_ALGO_ED25519_V01.to_string(),
         pubkey_blob: cert.cert_blob,
@@ -1654,14 +1677,26 @@ fn iam_signer(home: &Path, margin: u64, now: SystemTime) -> Result<AuthSigner> {
     })
 }
 
-/// [`iam_signer`], running `mint` first when the certificate is missing or
-/// within [`CERT_RENEW_SECS`] of its end. A failed mint is the answer: nothing
-/// older is offered in its place.
+/// [`iam_signer`], serialized under an OS file lock and running `mint` when
+/// the certificate is missing, malformed, or within [`CERT_RENEW_SECS`] (5 min)
+/// of expiry. Concurrent callers wait on the lock and reuse the newly minted cert.
 async fn fresh_signer(
     home: &Path,
     now: SystemTime,
     mint: impl std::future::Future<Output = Result<()>>,
 ) -> Result<AuthSigner> {
+    if let Ok(signer) = iam_signer(home, CERT_RENEW_SECS, now) {
+        return Ok(signer);
+    }
+    let lock_subject = home.join(".hanzo").join("auth").join("ssh-cert.pub");
+    if let Some(parent) = lock_subject.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _guard =
+        tokio::task::spawn_blocking(move || crate::config::Lock::acquire(&lock_subject))
+            .await
+            .context("waiting for SSH cert renewal lock")??;
+    // Re-check after acquiring the OS flock: a concurrent `hanzo git-ssh` may have just minted it.
     if let Ok(signer) = iam_signer(home, CERT_RENEW_SECS, now) {
         return Ok(signer);
     }
@@ -2917,6 +2952,50 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(signer.label, "cert:new");
+    }
+
+    #[tokio::test]
+    async fn concurrent_fresh_signer_callers_serialize_and_mint_once() {
+        let (home, now) = home_with_cert(Some(60)); // expiring within 5m
+        let home_path = Arc::new(home.path().to_path_buf());
+        let mint_calls = Arc::new(AtomicU32::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let hp = Arc::clone(&home_path);
+            let calls = Arc::clone(&mint_calls);
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let hp_mint = Arc::clone(&hp);
+                let calls_mint = Arc::clone(&calls);
+                fresh_signer(&hp, now, async move {
+                    calls_mint.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    write_cert(&hp_mint, [3u8; 32], SSH_CERT_TYPE_USER, "once", now, 3600);
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        for h in handles {
+            let signer = h.await.unwrap().unwrap();
+            assert_eq!(signer.label, "cert:once");
+        }
+        assert_eq!(
+            mint_calls.load(Ordering::SeqCst),
+            1,
+            "file lock must serialize concurrent renewals and prevent duplicate mints"
+        );
+        let auth_cert = home.path().join(".hanzo").join("auth").join("ssh-cert.pub");
+        assert!(auth_cert.is_file(), "fresh cert mirrored to ~/.hanzo/auth/ssh-cert.pub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&auth_cert).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]

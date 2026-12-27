@@ -345,7 +345,10 @@ async fn report(cfg: &Config, brand: &str, filed: &Filed, want: Option<&Wanted>)
         )
         .await
         {
-            Ok(Ok(who)) => who.email.or(who.preferred_username).unwrap_or(who.sub),
+            Ok(Ok(who)) => {
+                super::whoami_cache::seed(brand, id, &who);
+                who.email.or(who.preferred_username).unwrap_or(who.sub)
+            }
             _ => super::identity::email(&tokens.access_token).unwrap_or_else(|| id.name.clone()),
         },
         None => id.name.clone(),
@@ -437,8 +440,7 @@ async fn resolve_whoami(cfg: &mut Config, brand: &str) -> Result<ActiveWhoami> {
             None,
         )
     } else {
-        let who = oauth::userinfo(&brand, &tokens.access_token).await?;
-        (Some(who.sub), who.email, who.name)
+        super::whoami_cache::resolve_live(&brand, &id, &tokens.access_token).await?
     };
 
     Ok(ActiveWhoami {
@@ -600,6 +602,9 @@ pub async fn logout(
             })?;
             cfg.org = None;
         }
+        for r in &removed {
+            super::whoami_cache::invalidate(brand, &r.id);
+        }
         revoke_all(brand, &removed).await;
         let cleared = clear_providers(cfg, brand)?;
         if removed.is_empty() && cleared.is_empty() {
@@ -645,6 +650,7 @@ pub async fn logout(
         })?;
         cfg.org = None;
     }
+    super::whoami_cache::invalidate(brand, &removed.id);
     revoke_all(brand, std::slice::from_ref(&removed)).await;
     println!(
         "{} Signed out of {} as {}",

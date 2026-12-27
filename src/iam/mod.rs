@@ -28,6 +28,7 @@ pub mod pkce;
 pub mod provider;
 pub mod secret;
 pub mod store;
+pub(crate) mod whoami_cache;
 pub use hanzo_identity::{identity, token};
 
 pub(crate) mod run_credential;

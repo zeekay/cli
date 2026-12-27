@@ -98,6 +98,7 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
                 backend,
                 idle,
                 min_memory_gb,
+                cached,
                 json,
             }),
         ..
@@ -109,6 +110,7 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
     assert_eq!(backend, Some(GpuBackend::Rocm));
     assert!(!idle);
     assert_eq!(min_memory_gb, Some(64.5));
+    assert!(!cached);
     assert!(!json);
 
     // `hanzo gpu show`
@@ -684,4 +686,104 @@ fn gpu_help_has_zero_legacy_queue_strings_and_owns_top_level_name() {
             "`hanzo gpu {sub_name}` help must not mention legacy `-jobs` names:\n{sub_help}"
         );
     }
+}
+
+#[tokio::test]
+async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = crate::dx_cache::DxCache::at(tmp.path().join("dx"));
+    let cache_key = crate::dx_cache::DxCache::scope_key("gpu_list", "mainnet:hanzo", "");
+
+    // 1. Live fetch populates the disk cache.
+    let gpus_body = r#"{"gpus":[{"id":"dgx:0","name":"NVIDIA GB10","device_id":"dev_dgx01","backend":"cuda","status":"idle","memory_gb":128}]}"#;
+    let (base, srv) = spawn_mock_server("GET", "/v1/gpus", "200 OK", gpus_body).await;
+    let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
+    let live = fetch_gpus_cached(&seam, &cache, &cache_key, None, None, false, None, false)
+        .await
+        .unwrap();
+    assert_eq!(live.gpus.len(), 1);
+    assert!(live.cached_age_secs.is_none());
+    assert!(live.fallback_reason.is_none());
+    srv.await.unwrap();
+
+    // 2. `--cached` returns immediately without touching any network socket.
+    let closed_seam = Seam::for_http_test("http://127.0.0.1:9", "test-gpu-jwt", Some("hanzo".into()));
+    let t0 = std::time::Instant::now();
+    let hit = fetch_gpus_cached(
+        &closed_seam,
+        &cache,
+        &cache_key,
+        None,
+        None,
+        false,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+    assert_eq!(hit.gpus.len(), 1);
+    assert_eq!(hit.gpus[0].id, "dgx:0");
+    assert!(hit.cached_age_secs.is_some());
+    assert!(hit.fallback_reason.is_none());
+
+    // 3. Transient 502 on live fetch falls back gracefully to cached GPUs with reason + age.
+    // Loop-accepting mock because `hanzo_client` retries 502 internally before returning status 502.
+    let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_base = format!("http://{}", bad_listener.local_addr().unwrap());
+    let bad_srv = tokio::spawn(async move {
+        let body = r#"{"error":"upstream restarting"}"#;
+        let reply = format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        loop {
+            let Ok((mut sock, _)) = bad_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+    let bad_seam = Seam::for_http_test(&bad_base, "test-gpu-jwt", Some("hanzo".into()));
+    let fallback = fetch_gpus_cached(
+        &bad_seam,
+        &cache,
+        &cache_key,
+        None,
+        None,
+        false,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fallback.gpus.len(), 1);
+    assert_eq!(fallback.fallback_reason.as_deref(), Some("502"));
+    assert!(fallback.cached_age_secs.is_some());
+    bad_srv.abort();
+
+    // 4. Auth 401 is NEVER masked by stale cache.
+    let (auth_base, auth_srv) = spawn_mock_server(
+        "GET",
+        "/v1/gpus",
+        "401 Unauthorized",
+        r#"{"error":"invalid_token"}"#,
+    )
+    .await;
+    let auth_seam = Seam::for_http_test(&auth_base, "test-gpu-jwt", Some("hanzo".into()));
+    assert!(fetch_gpus_cached(
+        &auth_seam,
+        &cache,
+        &cache_key,
+        None,
+        None,
+        false,
+        None,
+        false,
+    )
+    .await
+    .is_err());
+    auth_srv.await.unwrap();
 }

@@ -202,10 +202,8 @@ async fn active_token_on(
                 if now.saturating_sub(prev.at) < TRANSIENT_COOLDOWN_SECS =>
             {
                 crate::warn(&format!(
-                    "skipping immediate retry for the {id} credential after a recent refresh \
-                     failure ({}) — sending the held token; `{}` if it is refused",
-                    prev.detail,
-                    relogin(brand, &id)
+                    "{} (using held {id} credential)",
+                    prev.detail
                 ));
                 return Ok(Some((id, tok)));
             }
@@ -230,10 +228,14 @@ async fn active_token_on(
             return Err(Ended(spent_message(brand, &id, &detail)).into());
         }
         Err(e) => {
-            // IAM did not answer (or returned 5xx/timeout). Record a bounded
-            // cooldown for this refresh token digest so queued waiters do not
-            // pile on retries or immediately replay a potentially rotated token.
-            let detail = format!("{e:#}");
+            // IAM did not answer (or returned 5xx/timeout). Preserve the stored
+            // refresh token intact and record a bounded cooldown for this digest
+            // so queued waiters do not pile on retries during an outage.
+            let detail = if e.is::<oauth::Transient>() || e.is::<oauth::Unsent>() {
+                e.to_string()
+            } else {
+                oauth::unreachable_message(&format!("{e:#}"))
+            };
             write_refresh_outcome(
                 &mut guard,
                 &RefreshOutcome {
@@ -243,11 +245,7 @@ async fn active_token_on(
                     detail: detail.clone(),
                 },
             );
-            crate::warn(&format!(
-                "could not refresh the {id} credential ({detail}) — sending the expired one; \
-                 `{}` if it is refused",
-                relogin(brand, &id)
-            ));
+            crate::warn(&format!("{detail} (using held {id} credential)"));
             return Ok(Some((id, tok)));
         }
     };
@@ -611,6 +609,48 @@ fn refused(at: Option<&Path>, brand: &str, id: &Identity, refresh_token: &str) -
         .is_some_and(|o| {
             matches!(o.kind, RefreshOutcomeKind::Spent) && o.rt_sha256 == sha256_hex(refresh_token)
         })
+}
+
+/// If the held refresh token's most recent failure was a transient gateway/network
+/// error (`502`/`503`/`504`/timeout/reset), return that clear message instead of
+/// misleadingly telling the user they are signed out.
+fn recent_transient_at(
+    at: Option<&Path>,
+    brand: &str,
+    id: &Identity,
+    refresh_token: &str,
+) -> Option<String> {
+    let at = at?;
+    let file = hanzo_identity::lock::lock_path(&token::refresh_subject_for(at, &slot_tag(brand, id)));
+    let outcome = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<RefreshOutcome>(raw.trim()).ok())?;
+    if matches!(outcome.kind, RefreshOutcomeKind::Transient)
+        && outcome.rt_sha256 == sha256_hex(refresh_token)
+    {
+        Some(outcome.detail)
+    } else {
+        None
+    }
+}
+
+/// Message for an access token that is still expired after [`active_token`]:
+/// surfaces the transient gateway outage message when refresh failed due to
+/// `502`/`503`/`504`/network error (preserving the session), and only reports
+/// `signed out` when no transient outage is responsible.
+pub(crate) fn expired_token_message(
+    cfg: &Config,
+    brand: &str,
+    id: &Identity,
+    held: &TokenSet,
+) -> String {
+    let resolved = realm(cfg, brand).unwrap_or_else(|_| brand.to_string());
+    if let Some(rt) = held.refresh_token.as_deref() {
+        if let Some(msg) = recent_transient_at(credentials().as_deref(), &resolved, id, rt) {
+            return msg;
+        }
+    }
+    signed_out(&resolved, id)
 }
 
 /// The identities of `brand` that are signed in: indexed, with a credential held
@@ -3309,10 +3349,31 @@ mod tests {
             assert_eq!(tok.refresh_token.as_deref(), Some("rt-0"));
         }
         let st = state.lock().unwrap();
+        let expected_attempts = 1 + oauth::RETRY_BACKOFF_MS.len();
         assert_eq!(
-            st.requests, 1,
-            "bounded cooldown must prevent queued callers from hammering IAM during outage"
+            st.requests, expected_attempts,
+            "only the lock leader should run the bounded backoff ladder ({expected_attempts} tries), not all 8 callers"
         );
+        // Refresh token stays preserved in the vault and surfaces a clear transient message.
+        let id = Identity {
+            owner: "hanzo".into(),
+            name: "z".into(),
+        };
+        let cfg = Config::load(Some(cfg_path)).unwrap();
+        let preserved = token_for_in(
+            &FileVault::at(creds_path.clone()),
+            &cfg,
+            "hanzo",
+            &id,
+        )
+        .unwrap()
+        .expect("stored session must never be deleted on 503");
+        assert_eq!(preserved.refresh_token.as_deref(), Some("rt-0"));
+        let resolved_realm = realm(&cfg, "hanzo").unwrap();
+        let msg = recent_transient_at(Some(&creds_path), &resolved_realm, &id, "rt-0")
+            .expect("transient outcome recorded");
+        assert!(msg.contains("API temporarily unreachable (503)"), "{msg}");
+        assert!(msg.contains("session preserved"), "{msg}");
     }
 
     /// When IAM refuses a refresh token as `Spent` (`400 invalid_grant`),

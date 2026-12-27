@@ -260,7 +260,7 @@ async fn resolve_api_auth(cfg: &mut Config, brand: &str) -> Result<(String, Opti
         .await?
         .ok_or_else(|| anyhow!("not signed in — run `hanzo auth login`"))?;
     if store::spent(&tok.access_token) {
-        bail!("{}", store::signed_out(brand, &id));
+        bail!("{}", store::expired_token_message(cfg, brand, &id, &tok));
     }
     let effective_org = org.or_else(|| {
         let o = id.owner.trim();
