@@ -310,9 +310,9 @@ async fn register(
             record_id(cfg, &record.id)?;
             let effective_scope = if opts.share_scope == "personal" {
                 "personal".to_string()
-            } else if record.share_scope == opts.share_scope {
-                opts.share_scope.to_string()
-            } else if set_machine_share_scope(seam, &record.id, opts.share_scope).await {
+            } else if record.share_scope == opts.share_scope
+                || set_machine_share_scope(seam, &record.id, opts.share_scope).await
+            {
                 opts.share_scope.to_string()
             } else if record.share_scope.is_empty() {
                 "personal".to_string()

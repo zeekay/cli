@@ -2063,8 +2063,7 @@ async fn nvidia_smi_single_flight_prevents_overlapping_probes_and_recovers_from_
         SMI_VAN.replace('\'', "'\\''")
     );
     std::fs::write(&fake_smi, script).expect("write fake-nvidia-smi");
-    std::fs::set_permissions(&fake_smi, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod +x");
+    std::fs::set_permissions(&fake_smi, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
     let prog = fake_smi.to_string_lossy().to_string();
 
     // Seed cache with one live probe first so overlapping callers can verify cached fallback.
@@ -2112,7 +2111,10 @@ async fn nvidia_smi_single_flight_prevents_overlapping_probes_and_recovers_from_
         .expect("read counter")
         .lines()
         .count();
-    assert_eq!(hits, 1, "only 1 subprocess may have been spawned, got {hits}");
+    assert_eq!(
+        hits, 1,
+        "only 1 subprocess may have been spawned, got {hits}"
+    );
     assert!(
         !nvidia_smi_in_flight(),
         "guard must reset cleanly once the in-flight probe exits"
@@ -2121,8 +2123,7 @@ async fn nvidia_smi_single_flight_prevents_overlapping_probes_and_recovers_from_
     // 3. Timeout: caller unblocks promptly with cached snapshot, child is killed & reaped, guard resets.
     let slow_smi = dir.path().join("slow-nvidia-smi");
     std::fs::write(&slow_smi, "#!/bin/sh\nsleep 10\n").expect("write slow-nvidia-smi");
-    std::fs::set_permissions(&slow_smi, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod +x");
+    std::fs::set_permissions(&slow_smi, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
     let slow_prog = slow_smi.to_string_lossy().to_string();
 
     let t0 = std::time::Instant::now();

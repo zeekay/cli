@@ -49,7 +49,7 @@ async fn p0_1_executes_all_24_items_and_rejects_nonempty_wrong_answers() {
         }
         let idx = c_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let reply = if idx < 18 {
-            if idx % 2 == 0 {
+            if idx.is_multiple_of(2) {
                 format!("{}", idx * 2)
             } else {
                 format!("The answer is {}.", idx * 2)
@@ -379,19 +379,21 @@ async fn p0_5_enforces_all_four_independent_consent_scopes() {
     assert!(!sub.shared_raw_samples);
     assert_eq!(sub.grant_status, Some(200));
 
-    let reqs = api_reqs.lock().unwrap();
-    let grant = reqs
-        .iter()
-        .find(|r| r.path == "/v1/research/grants")
-        .expect("grant posted for trainable scope");
-    assert_eq!(grant.body["visibility"], Value::Null);
-    assert_eq!(grant.body["publishable"], Value::Null);
-    assert_eq!(grant.body["trainable"], json!(true));
-    let exp = reqs
-        .iter()
-        .find(|r| r.path == "/v1/research/experiments")
-        .unwrap();
-    assert_eq!(exp.body["attempts"].as_array().map(Vec::len), Some(0));
+    {
+        let reqs = api_reqs.lock().unwrap();
+        let grant = reqs
+            .iter()
+            .find(|r| r.path == "/v1/research/grants")
+            .expect("grant posted for trainable scope");
+        assert_eq!(grant.body["visibility"], Value::Null);
+        assert_eq!(grant.body["publishable"], Value::Null);
+        assert_eq!(grant.body["trainable"], json!(true));
+        let exp = reqs
+            .iter()
+            .find(|r| r.path == "/v1/research/experiments")
+            .unwrap();
+        assert_eq!(exp.body["attempts"].as_array().map(Vec::len), Some(0));
+    }
 
     // Verified hanzod worker receipt probe requires authorized=true AND signed_manifests_only=true
     let client = reqwest::Client::builder()

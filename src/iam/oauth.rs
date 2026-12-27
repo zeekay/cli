@@ -159,13 +159,17 @@ fn is_connection_reset_err(err: &reqwest::Error) -> bool {
     while let Some(e) = cur {
         if let Some(ioe) = e.downcast_ref::<std::io::Error>() {
             use std::io::ErrorKind::*;
-            if matches!(ioe.kind(), ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof)
-            {
+            if matches!(
+                ioe.kind(),
+                ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof
+            ) {
                 return true;
             }
         }
         let s = e.to_string().to_ascii_lowercase();
-        if s.contains("connection reset") || s.contains("broken pipe") || s.contains("unexpected eof")
+        if s.contains("connection reset")
+            || s.contains("broken pipe")
+            || s.contains("unexpected eof")
         {
             return true;
         }
@@ -616,7 +620,7 @@ pub async fn refresh(origin: &str, held: &TokenSet) -> Result<TokenSet> {
     if status.as_u16() == 429 {
         return Err(Unsent(unreachable_message("429")).into());
     }
-    if matches!(status.as_u16(), 502 | 503 | 504) {
+    if matches!(status.as_u16(), 502..=504) {
         return Err(Transient(unreachable_message(&status.as_u16().to_string())).into());
     }
     if !status.is_success() {

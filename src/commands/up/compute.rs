@@ -2429,14 +2429,43 @@ const PEER_PATIENCE: Duration = Duration::from_millis(1500);
 /// How often the siblings are asked.
 const PEER_EVERY: Duration = Duration::from_secs(5);
 
+fn peer_client(is_loopback: bool) -> Option<&'static reqwest::Client> {
+    if is_loopback {
+        static LOOPBACK: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+        LOOPBACK
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(PEER_PATIENCE)
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    } else {
+        static REMOTE: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+        REMOTE
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(PEER_PATIENCE)
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
+}
+
 /// Asks one sibling's hanzod about itself (`GET /v1/events/snapshot`, which
 /// hanzod answers without a bearer). The address comes from a mesh card nobody
 /// signed, so no credential is sent.
 pub async fn probe_peer(base: &str) -> Option<Peer> {
-    let client = reqwest::Client::builder()
-        .timeout(PEER_PATIENCE)
-        .build()
-        .ok()?;
+    let is_loopback = reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| loopback(h) || h.eq_ignore_ascii_case("localhost"))
+        })
+        .unwrap_or(false);
+    let client = peer_client(is_loopback)?;
     let resp = client
         .get(format!("{}/v1/events/snapshot", base.trim_end_matches('/')))
         .send()
