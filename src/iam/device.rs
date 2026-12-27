@@ -113,13 +113,8 @@ pub async fn device_auth(origin: &str, client_id: &str, scope: &str) -> Result<D
     Ok(da)
 }
 
-/// Post the token endpoint once, returning the raw response WITHOUT mapping
-/// OAuth errors — the poll loop must inspect authorization_pending/slow_down.
-async fn request_token(
-    origin: &str,
-    client_id: &str,
-    device_code: &str,
-) -> Result<DeviceTokenResp> {
+/// Preserve explicit OAuth decisions even if an intermediary changes status.
+async fn request_token(origin: &str, client_id: &str, device_code: &str) -> Result<Poll> {
     let resp = tls_client()
         .post(paths::endpoint(origin, TOKEN))
         .header("Accept", "application/json")
@@ -132,8 +127,16 @@ async fn request_token(
         .await?;
     let status = resp.status();
     let body = resp.text().await?;
-    serde_json::from_str(&body)
-        .map_err(|_| anyhow!("iam device token: HTTP {}: {}", status, body.trim()))
+    Ok(token_response(status.as_u16(), &body))
+}
+
+fn token_response(status: u16, body: &str) -> Poll {
+    let parsed = serde_json::from_str::<DeviceTokenResp>(body);
+    match parsed {
+        Ok(tr) if !tr.error.is_empty() || (200..300).contains(&status) => classify(tr),
+        _ if matches!(status, 502..=504) => Poll::Gateway(status),
+        _ => Poll::Fail(format!("iam device token: HTTP {status}: invalid response")),
+    }
 }
 
 /// The decision for one token-endpoint response, decoupled from timing so the
@@ -143,6 +146,7 @@ enum Poll {
     Done(TokenSet),
     Pending,
     SlowDown,
+    Gateway(u16),
     Fail(String),
 }
 
@@ -177,19 +181,39 @@ async fn poll_loop(
     mut interval: Duration,
     deadline: Instant,
 ) -> Result<TokenSet> {
+    let mut failures = 0u32;
     loop {
-        tokio::time::sleep(interval).await;
-        if Instant::now() > deadline {
+        let wait = interval.saturating_mul(1 << failures);
+        tokio::time::sleep(wait.min(deadline.saturating_duration_since(Instant::now()))).await;
+        if Instant::now() >= deadline {
             return Err(anyhow!(
                 "device code expired before approval — run `hanzo auth login` again"
             ));
         }
-        match classify(request_token(origin, client_id, device_code).await?) {
+        let response = tokio::time::timeout_at(
+            deadline.into(),
+            request_token(origin, client_id, device_code),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!("device code expired before approval — run `hanzo auth login` again")
+        })??;
+        match response {
+            Poll::Gateway(status) => {
+                if failures >= 3 {
+                    return Err(anyhow!(
+                        "iam device token: HTTP {status} after three retries"
+                    ));
+                }
+                failures += 1;
+                continue;
+            }
             Poll::Done(tokens) => return Ok(tokens),
             Poll::Pending => {}
             Poll::SlowDown => interval += Duration::from_secs(5),
             Poll::Fail(msg) => return Err(anyhow!(msg)),
         }
+        failures = 0;
     }
 }
 
@@ -252,6 +276,15 @@ mod tests {
     // gets the next scripted JSON body; `Connection: close` makes reqwest open a
     // fresh connection per poll, so one connection == one scripted response.
     fn spawn_mock(responses: Vec<serde_json::Value>) -> String {
+        mock_http(
+            responses
+                .into_iter()
+                .map(|r| (200, r.to_string()))
+                .collect(),
+        )
+    }
+
+    fn mock_http(responses: Vec<(u16, String)>) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -259,13 +292,9 @@ mod tests {
                 let mut stream = stream.unwrap();
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
-                let body = responses
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}))
-                    .to_string();
+                let (status, body) = &responses[i];
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -420,5 +449,48 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("expired"), "{err}");
+    }
+
+    #[test]
+    fn gateway_never_accepts_tokens_or_retries_denial() {
+        assert!(matches!(
+            token_response(502, r#"{"access_token":"invalid"}"#),
+            Poll::Gateway(502)
+        ));
+        assert!(matches!(
+            token_response(503, r#"{"error":"access_denied"}"#),
+            Poll::Fail(_)
+        ));
+        assert!(matches!(token_response(401, "denied"), Poll::Fail(_)));
+    }
+
+    #[tokio::test]
+    async fn transient_gateway_recovers_and_persistent_failure_stops() {
+        let interval = Duration::from_millis(1);
+        let url = mock_http(vec![
+            (502, "bad gateway".into()),
+            (200, r#"{"access_token":"ok"}"#.into()),
+        ]);
+        let t = poll_loop(
+            &url,
+            "app",
+            "dc",
+            interval,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(t.access_token, "ok");
+        let url = mock_http(vec![(504, "timeout".into()); 4]);
+        let e = poll_loop(
+            &url,
+            "app",
+            "dc",
+            interval,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("three retries"));
     }
 }
