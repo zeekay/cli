@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 /// The Hanzo ZT controller every tunnel signs in to.
-pub const CONTROLLER: &str = "https://zt-api.hanzo.ai";
+pub const CONTROLLER: &str = "https://api.hanzo.ai/v1/zt";
 
 /// The hanzozt/zt release this CLI installs when no `zt` is on the machine.
 pub const VERSION: &str = "1.7.4";
@@ -419,7 +419,7 @@ mod tests {
                 "tunnel",
                 "host",
                 "--controller",
-                "https://zt-api.hanzo.ai",
+                "https://api.hanzo.ai/v1/zt",
                 "--token-command",
                 "/etc/hanzo/link/token"
             ]
