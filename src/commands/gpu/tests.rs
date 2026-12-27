@@ -501,6 +501,28 @@ fn json_formatting_and_decoding_preserve_contract() {
     assert!(q_table.contains("python3 eval.py"));
 }
 
+#[test]
+fn gpu_decode_handles_device_object_or_string_without_device_id() {
+    let only_obj = serde_json::json!({"id": "evo:0", "device": {"id": "dev_only"}, "name": "GPU"});
+    assert_eq!(decode_gpu(&only_obj).unwrap().device_id, "dev_only");
+
+    let str_dev = serde_json::json!({"id": "evo:0", "device": "dev_str"});
+    assert_eq!(decode_gpu(&str_dev).unwrap().device_id, "dev_str");
+
+    let list = serde_json::json!({"gpus": [
+        {"id": "a:0", "device": {"id": "dev_a"}},
+        {"id": "b:0", "device_id": "dev_b", "device": {"id": "ignored"}}
+    ]});
+    let gpus = decode_gpus(&list).unwrap();
+    assert_eq!(gpus[0].device_id, "dev_a");
+    assert_eq!(gpus[1].device_id, "dev_b");
+
+    let env1 = serde_json::json!({"gpu": only_obj});
+    assert_eq!(decode_gpu(&env1).unwrap().device_id, "dev_only");
+    let env2 = serde_json::json!({"data": {"gpu": str_dev}});
+    assert_eq!(decode_gpu(&env2).unwrap().device_id, "dev_str");
+}
+
 #[tokio::test]
 async fn endpoints_hit_v1_gpus_routes_with_auth_and_org_headers() {
     // 1. GET /v1/gpus
@@ -526,6 +548,21 @@ async fn endpoints_hit_v1_gpus_routes_with_auth_and_org_headers() {
     let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
     let (_, gpu) = fetch_gpu(&seam, "dgx:0").await.unwrap();
     assert_eq!(gpu.id, "dgx:0");
+    srv.await.unwrap();
+
+    // 2b. GET /v1/gpus/<id> with nested `device` summary object beside `device_id` (live API shape)
+    let nested_gpu_body = r#"{"id":"dev_1d46:0","device_id":"dev_1d46","index":0,"name":"Radeon 8060S Graphics","backend":"rocm","memory_gb":122,"status":"idle","queued":0,"source":"device","hostname":"evo","device":{"id":"dev_1d46","name":"evo","state":"offline","fleet":true},"queue_depth":0}"#;
+    let (base, srv) = spawn_mock_server(
+        "GET",
+        "/v1/gpus/dev_1d46%3A0",
+        "200 OK",
+        nested_gpu_body,
+    )
+    .await;
+    let seam = Seam::for_http_test(&base, "test-gpu-jwt", Some("hanzo".into()));
+    let (_, gpu) = fetch_gpu(&seam, "dev_1d46:0").await.unwrap();
+    assert_eq!(gpu.device_id, "dev_1d46");
+    assert_eq!(gpu.backend, "rocm");
     srv.await.unwrap();
 
     // 3. GET /v1/gpus/queue

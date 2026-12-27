@@ -198,7 +198,6 @@ pub struct Gpu {
     pub name: String,
     #[serde(
         default,
-        alias = "device",
         alias = "machine",
         alias = "machine_id",
         deserialize_with = "null_as_default"
@@ -518,42 +517,86 @@ pub(crate) fn format_json(val: &Value) -> Result<String> {
     serde_json::to_string_pretty(val).context("serializing JSON output")
 }
 
+fn fill_device_id_from_device(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            let missing = map
+                .get("device_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.is_empty())
+                .unwrap_or(true);
+            if missing {
+                if let Some(dev) = map.get("device") {
+                    let id = match dev {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Object(o) => o.get("id").and_then(|v| v.as_str()).map(str::to_owned),
+                        _ => None,
+                    };
+                    if let Some(id) = id {
+                        map.insert("device_id".to_string(), Value::String(id));
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                fill_device_id_from_device(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalized_one(mut v: Value) -> Value {
+    fill_device_id_from_device(&mut v);
+    v
+}
+
+fn normalized_list(arr: &Value) -> Value {
+    match arr {
+        Value::Array(items) => Value::Array(items.iter().cloned().map(normalized_one).collect()),
+        other => other.clone(),
+    }
+}
+
 pub(crate) fn decode_gpus(val: &Value) -> Result<Vec<Gpu>> {
     if let Some(arr) = val.get("gpus") {
-        return serde_json::from_value::<Vec<Gpu>>(arr.clone())
+        return serde_json::from_value::<Vec<Gpu>>(normalized_list(arr))
             .context("decoding GPUs list from response");
     }
     if let Some(data) = val.get("data") {
         if let Some(arr) = data.get("gpus") {
-            return serde_json::from_value::<Vec<Gpu>>(arr.clone())
+            return serde_json::from_value::<Vec<Gpu>>(normalized_list(arr))
                 .context("decoding GPUs list from data envelope");
         }
         if data.is_array() {
-            return serde_json::from_value::<Vec<Gpu>>(data.clone())
+            return serde_json::from_value::<Vec<Gpu>>(normalized_list(data))
                 .context("decoding GPUs array from data envelope");
         }
     }
     if val.is_array() {
-        return serde_json::from_value::<Vec<Gpu>>(val.clone()).context("decoding GPUs array");
+        return serde_json::from_value::<Vec<Gpu>>(normalized_list(val))
+            .context("decoding GPUs array");
     }
     Ok(Vec::new())
 }
 
 pub(crate) fn decode_gpu(val: &Value) -> Result<Gpu> {
     if let Some(obj) = val.get("gpu").filter(|v| v.is_object()) {
-        return serde_json::from_value::<Gpu>(obj.clone()).context("decoding GPU record");
+        return serde_json::from_value::<Gpu>(normalized_one(obj.clone()))
+            .context("decoding GPU record");
     }
     if let Some(data) = val.get("data") {
         if let Some(obj) = data.get("gpu").filter(|v| v.is_object()) {
-            return serde_json::from_value::<Gpu>(obj.clone())
+            return serde_json::from_value::<Gpu>(normalized_one(obj.clone()))
                 .context("decoding GPU record from data envelope");
         }
         if data.is_object() {
-            return serde_json::from_value::<Gpu>(data.clone())
+            return serde_json::from_value::<Gpu>(normalized_one(data.clone()))
                 .context("decoding GPU record from data envelope");
         }
     }
-    serde_json::from_value::<Gpu>(val.clone()).context("decoding GPU record")
+    serde_json::from_value::<Gpu>(normalized_one(val.clone())).context("decoding GPU record")
 }
 
 pub(crate) fn decode_queue(val: &Value) -> Result<Vec<GpuJob>> {
