@@ -1479,6 +1479,7 @@ mod tests {
             api: "https://api.example".into(),
             iam: None,
             explorer: None,
+            zap: None,
         });
         c.network.bound = Some("mine".into());
         assert!(active_token_in(&v, &mut c, "hanzo").is_err());
@@ -3172,6 +3173,7 @@ mod tests {
                 api: "http://127.0.0.1:1".into(),
                 iam: Some(origin.into()),
                 explorer: None,
+                zap: None,
             });
             Ok(())
         })

@@ -19,7 +19,7 @@ use chrono::Utc;
 use colored::*;
 use hanzo_client::Method;
 use rand::RngCore;
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -31,10 +31,16 @@ use std::path::{Path, PathBuf};
 const RECEIPT_VERSION: u32 = 1;
 const MAX_FUTURE_SKEW_SECS: i64 = 60;
 
+pub(crate) fn default_legacy_signature_alg() -> String {
+    host::LEGACY_SIGNATURE_ALGORITHM.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeCapabilities {
     pub node_id: String,
     pub public_key_b64: String,
+    #[serde(default = "default_legacy_signature_alg")]
+    pub signature_alg: String,
     pub hostname: String,
     pub os: String,
     pub arch: String,
@@ -48,6 +54,8 @@ pub struct AdmissionEnvelope {
     pub action: String,
     pub node_id: String,
     pub public_key_b64: String,
+    #[serde(default = "default_legacy_signature_alg")]
+    pub signature_alg: String,
     pub network: String,
     pub network_id: u64,
     pub chain_id: u64,
@@ -75,6 +83,8 @@ pub struct ComputeReceipt {
     pub receipt_id: String,
     pub node_id: String,
     pub public_key_b64: String,
+    #[serde(default = "default_legacy_signature_alg")]
+    pub signature_alg: String,
     pub network: String,
     pub workload_id: String,
     pub model: String,
@@ -202,11 +212,11 @@ fn detect_execution_classes(extra: &[String]) -> Vec<String> {
     detect_execution_classes_with(has_metal, has_cuda, has_rocm(), has_vulkan(), extra)
 }
 
-pub fn discover_capabilities_with_key(
-    kp: &Ed25519KeyPair,
+fn discover_capabilities_from_pubkey(
+    pub_bytes: &[u8],
+    signature_alg: &str,
     extra_classes: &[String],
 ) -> NodeCapabilities {
-    let pub_bytes = kp.public_key().as_ref();
     let node_id = host::node_id_for_public_key(pub_bytes);
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -221,6 +231,7 @@ pub fn discover_capabilities_with_key(
     NodeCapabilities {
         node_id,
         public_key_b64: B64.encode(pub_bytes),
+        signature_alg: signature_alg.to_string(),
         hostname: local_hostname(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -230,16 +241,40 @@ pub fn discover_capabilities_with_key(
     }
 }
 
+pub fn discover_capabilities_with_mldsa65(
+    kp: &host::MlDsa65KeyPair,
+    extra_classes: &[String],
+) -> NodeCapabilities {
+    discover_capabilities_from_pubkey(
+        kp.public_key_bytes(),
+        host::DEFAULT_SIGNATURE_ALGORITHM,
+        extra_classes,
+    )
+}
+
+#[allow(dead_code)]
+pub fn discover_capabilities_with_key(
+    kp: &Ed25519KeyPair,
+    extra_classes: &[String],
+) -> NodeCapabilities {
+    discover_capabilities_from_pubkey(
+        kp.public_key().as_ref(),
+        host::LEGACY_SIGNATURE_ALGORITHM,
+        extra_classes,
+    )
+}
+
 pub fn discover(json_out: bool) -> Result<()> {
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let caps = discover_capabilities_with_key(&kp, &[]);
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let caps = discover_capabilities_with_mldsa65(&kp, &[]);
     if json_out {
         println!("{}", serde_json::to_string_pretty(&caps)?);
         return Ok(());
     }
     println!("{}", "Node Identity & Capabilities".bold());
     println!("  node_id   {}", caps.node_id.cyan().bold());
+    println!("  sig_alg   {}", caps.signature_alg.green());
     println!("  pubkey    {}", caps.public_key_b64.dimmed());
     println!("  host      {} ({}/{})", caps.hostname, caps.os, caps.arch);
     println!("  cpu_cores {}", caps.cpu_cores);
@@ -256,6 +291,48 @@ pub fn discover(json_out: bool) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn sign_admission_mldsa65(
+    kp: &host::MlDsa65KeyPair,
+    action: &str,
+    network_name: &str,
+    network_id: u64,
+    chain_id: u64,
+    execution_classes: Vec<String>,
+    available_hours_per_day: Option<f64>,
+    issued_at_unix: i64,
+    nonce: String,
+) -> Result<AdmissionEnvelope> {
+    let pub_bytes = kp.public_key_bytes();
+    let node_id = host::node_id_for_public_key(pub_bytes);
+    let public_key_b64 = B64.encode(pub_bytes);
+    let preimage = format!(
+        "hanzo-admission-v1\n{action}\n{node_id}\n{network_name}\n{network_id}\n{chain_id}\n{}\n{}\n{issued_at_unix}\n{nonce}",
+        execution_classes.join(","),
+        available_hours_per_day
+            .map(|h| format!("{h:.2}"))
+            .unwrap_or_default()
+    );
+    let digest = Sha256::digest(preimage.as_bytes());
+    let payload_sha256 = hex_lower(&digest);
+    let sig = kp.sign(payload_sha256.as_bytes())?;
+    Ok(AdmissionEnvelope {
+        action: action.to_string(),
+        node_id,
+        public_key_b64,
+        signature_alg: host::DEFAULT_SIGNATURE_ALGORITHM.to_string(),
+        network: network_name.to_string(),
+        network_id,
+        chain_id,
+        execution_classes,
+        available_hours_per_day,
+        issued_at_unix,
+        nonce,
+        payload_sha256,
+        signature_b64: B64.encode(sig),
+    })
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn sign_admission(
     kp: &Ed25519KeyPair,
     action: &str,
@@ -284,6 +361,7 @@ pub fn sign_admission(
         action: action.to_string(),
         node_id,
         public_key_b64,
+        signature_alg: host::LEGACY_SIGNATURE_ALGORITHM.to_string(),
         network: network_name.to_string(),
         network_id,
         chain_id,
@@ -329,9 +407,18 @@ pub fn verify_admission(env: &AdmissionEnvelope) -> Result<()> {
     let sig_bytes = B64
         .decode(&env.signature_b64)
         .context("invalid base64 signature_b64")?;
-    UnparsedPublicKey::new(&ED25519, &pub_bytes)
-        .verify(env.payload_sha256.as_bytes(), &sig_bytes)
-        .map_err(|_| anyhow!("invalid Ed25519 signature on admission envelope"))
+    host::verify_signature_by_alg(
+        &env.signature_alg,
+        &pub_bytes,
+        env.payload_sha256.as_bytes(),
+        &sig_bytes,
+    )
+    .with_context(|| {
+        format!(
+            "invalid {} signature on admission envelope",
+            env.signature_alg
+        )
+    })
 }
 
 pub async fn join(
@@ -347,10 +434,10 @@ pub async fn join(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let caps = discover_capabilities_with_key(&kp, &classes);
-    let envelope = sign_admission(
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let caps = discover_capabilities_with_mldsa65(&kp, &classes);
+    let envelope = sign_admission_mldsa65(
         &kp,
         "join",
         &net.name,
@@ -360,7 +447,7 @@ pub async fn join(
         hours_per_day,
         Utc::now().timestamp(),
         random_nonce(),
-    );
+    )?;
     verify_admission(&envelope)?;
 
     if dry_run {
@@ -375,52 +462,75 @@ pub async fn join(
             );
         } else {
             println!(
-                "{} dry-run join for {} on {} (node_id={}, classes={})",
+                "{} dry-run join for {} on {} (node_id={}, alg={}, classes={})",
                 "✓".green(),
                 caps.hostname,
                 net.name.cyan().bold(),
                 envelope.node_id.cyan(),
+                envelope.signature_alg,
                 envelope.execution_classes.join(",")
             );
         }
         return Ok(());
     }
 
-    let api = net.api.trim_end_matches('/');
-    if api.is_empty() {
-        bail!("active network {} has no API endpoint", net.name);
-    }
     let (_id, tok) = store::active_token(cfg, paths::DEFAULT_BRAND)
         .await?
         .ok_or_else(|| {
             anyhow!("not signed in — run `hanzo auth login` first (or pass `--dry-run`)")
         })?;
 
-    let url = format!("{api}/v1/network/mesh/nodes/{}", envelope.node_id);
+    let route = format!("/v1/network/mesh/nodes/{}", envelope.node_id);
     let mut body = json!({
         "displayName": caps.hostname,
         "platform": format!("{}/{}", caps.os, caps.arch),
         "executionClasses": caps.execution_classes,
         "publicKey": envelope.public_key_b64,
+        "signatureAlg": envelope.signature_alg,
         "admission": envelope,
     });
     if let Some(h) = hours_per_day {
         body["availableHoursPerDay"] = json!(h);
     }
 
-    let client = reqwest::Client::new();
-    let mut req = client.put(&url).bearer_auth(&tok.access_token).json(&body);
-    if let Some(org) = cfg.org.as_deref() {
-        req = req.header("X-Org-Id", org);
-    }
-    let resp = req
-        .send()
+    if let Some(zap_ep) = crate::zap::configured_endpoint_for_network(&net)? {
+        let reply = crate::zap::send_endpoint_with_org(
+            &zap_ep,
+            &Method::PUT,
+            &route,
+            &tok.access_token,
+            cfg.org.as_deref(),
+            Some(&body),
+        )
         .await
-        .with_context(|| format!("PUT {url} failed"))?;
-    let status = resp.status();
-    let resp_text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!("network admission refused ({status}): {resp_text}");
+        .with_context(|| format!("ZAP PUT {} {route} failed", zap_ep.display_uri()))?;
+        if !(200..300).contains(&reply.status) {
+            bail!(
+                "network admission refused via ZAP ({}): {}",
+                reply.status,
+                reply.body
+            );
+        }
+    } else {
+        let api = net.api.trim_end_matches('/');
+        if api.is_empty() {
+            bail!("active network {} has no API endpoint", net.name);
+        }
+        let url = format!("{api}{route}");
+        let client = reqwest::Client::new();
+        let mut req = client.put(&url).bearer_auth(&tok.access_token).json(&body);
+        if let Some(org) = cfg.org.as_deref() {
+            req = req.header("X-Org-Id", org);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("PUT {url} failed"))?;
+        let status = resp.status();
+        let resp_text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("network admission refused ({status}): {resp_text}");
+        }
     }
 
     let record = ParticipationRecord {
@@ -460,9 +570,9 @@ pub async fn leave(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let node_id = host::node_id(&kp);
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let node_id = kp.node_id();
 
     let mut drained = false;
     if drain {
@@ -473,25 +583,44 @@ pub async fn leave(
     }
 
     let mut remote_revoked = false;
-    let api = net.api.trim_end_matches('/');
-    if !api.is_empty() {
-        if let Some((_id, tok)) = store::active_token(cfg, paths::DEFAULT_BRAND).await? {
-            let url = format!("{api}/v1/network/mesh/nodes/{node_id}");
-            let client = reqwest::Client::new();
-            let mut req = client.delete(&url).bearer_auth(&tok.access_token);
-            if let Some(org) = cfg.org.as_deref() {
-                req = req.header("X-Org-Id", org);
-            }
-            let resp = req
-                .send()
-                .await
-                .with_context(|| format!("DELETE {url} failed"))?;
-            let status = resp.status();
-            if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+    let route = format!("/v1/network/mesh/nodes/{node_id}");
+    if let Some((_id, tok)) = store::active_token(cfg, paths::DEFAULT_BRAND).await? {
+        if let Some(zap_ep) = crate::zap::configured_endpoint_for_network(&net)? {
+            let reply = crate::zap::send_endpoint_with_org(
+                &zap_ep,
+                &Method::DELETE,
+                &route,
+                &tok.access_token,
+                cfg.org.as_deref(),
+                None,
+            )
+            .await
+            .with_context(|| format!("ZAP DELETE {} {route} failed", zap_ep.display_uri()))?;
+            if (200..300).contains(&reply.status) || reply.status == 404 {
                 remote_revoked = true;
             } else {
-                let body = resp.text().await.unwrap_or_default();
-                bail!("network leave refused ({status}): {body}");
+                bail!("network leave refused via ZAP ({}): {}", reply.status, reply.body);
+            }
+        } else {
+            let api = net.api.trim_end_matches('/');
+            if !api.is_empty() {
+                let url = format!("{api}{route}");
+                let client = reqwest::Client::new();
+                let mut req = client.delete(&url).bearer_auth(&tok.access_token);
+                if let Some(org) = cfg.org.as_deref() {
+                    req = req.header("X-Org-Id", org);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .with_context(|| format!("DELETE {url} failed"))?;
+                let status = resp.status();
+                if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+                    remote_revoked = true;
+                } else {
+                    let body = resp.text().await.unwrap_or_default();
+                    bail!("network leave refused ({status}): {body}");
+                }
             }
         }
     }
@@ -547,12 +676,13 @@ pub async fn mine_start(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let caps = discover_capabilities_with_key(&kp, &["inference".to_string()]);
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let caps = discover_capabilities_with_mldsa65(&kp, &["inference".to_string()]);
     let mut payload = json!({
         "node_id": caps.node_id,
         "public_key": caps.public_key_b64,
+        "signature_alg": caps.signature_alg,
         "network": net.name,
         "model": model,
         "max_concurrency": max_concurrency,
@@ -643,6 +773,55 @@ fn receipt_preimage(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn create_signed_receipt_mldsa65(
+    kp: &host::MlDsa65KeyPair,
+    network: &str,
+    workload_id: &str,
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    compute_ms: u64,
+    issued_at_unix: i64,
+    nonce: String,
+) -> Result<ComputeReceipt> {
+    let pub_bytes = kp.public_key_bytes();
+    let node_id = host::node_id_for_public_key(pub_bytes);
+    let public_key_b64 = B64.encode(pub_bytes);
+    let preimage = receipt_preimage(
+        RECEIPT_VERSION,
+        &node_id,
+        network,
+        workload_id,
+        model,
+        input_tokens,
+        output_tokens,
+        compute_ms,
+        issued_at_unix,
+        &nonce,
+    );
+    let payload_sha256 = hex_lower(&Sha256::digest(preimage.as_bytes()));
+    let receipt_id = format!("rcpt-{}", &payload_sha256[..16]);
+    let sig = kp.sign(payload_sha256.as_bytes())?;
+    Ok(ComputeReceipt {
+        version: RECEIPT_VERSION,
+        receipt_id,
+        node_id,
+        public_key_b64,
+        signature_alg: host::DEFAULT_SIGNATURE_ALGORITHM.to_string(),
+        network: network.to_string(),
+        workload_id: workload_id.to_string(),
+        model: model.to_string(),
+        input_tokens,
+        output_tokens,
+        compute_ms,
+        issued_at_unix,
+        nonce,
+        payload_sha256,
+        signature_b64: B64.encode(sig),
+    })
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn create_signed_receipt(
     kp: &Ed25519KeyPair,
     network: &str,
@@ -677,6 +856,7 @@ pub fn create_signed_receipt(
         receipt_id,
         node_id,
         public_key_b64,
+        signature_alg: host::LEGACY_SIGNATURE_ALGORITHM.to_string(),
         network: network.to_string(),
         workload_id: workload_id.to_string(),
         model: model.to_string(),
@@ -756,13 +936,17 @@ pub fn verify_receipt_at(
     let sig_bytes = B64
         .decode(&receipt.signature_b64)
         .context("invalid base64 signature_b64")?;
-    UnparsedPublicKey::new(&ED25519, &pub_bytes)
-        .verify(receipt.payload_sha256.as_bytes(), &sig_bytes)
-        .map_err(|_| {
-            anyhow::Error::from(ReceiptRejected(
-                "fraud check failed: invalid Ed25519 signature".to_string(),
-            ))
-        })?;
+    host::verify_signature_by_alg(
+        &receipt.signature_alg,
+        &pub_bytes,
+        receipt.payload_sha256.as_bytes(),
+        &sig_bytes,
+    )
+    .map_err(|e| {
+        anyhow::Error::from(ReceiptRejected(format!(
+            "fraud check failed: {e}"
+        )))
+    })?;
 
     if receipt.issued_at_unix > now_unix + MAX_FUTURE_SKEW_SECS {
         reject!(
@@ -822,9 +1006,9 @@ pub fn proof_generate(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let receipt = create_signed_receipt(
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let receipt = create_signed_receipt_mldsa65(
         &kp,
         &net.name,
         &workload_id,
@@ -834,7 +1018,7 @@ pub fn proof_generate(
         compute_ms,
         Utc::now().timestamp(),
         random_nonce(),
-    );
+    )?;
 
     if let Some(path) = out_file {
         std::fs::write(&path, serde_json::to_vec_pretty(&receipt)?)
@@ -965,9 +1149,9 @@ pub fn proof_receipts(limit: usize, json_out: bool) -> Result<()> {
 }
 
 pub fn proof_status(json_out: bool) -> Result<()> {
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let caps = discover_capabilities_with_key(&kp, &[]);
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let caps = discover_capabilities_with_mldsa65(&kp, &[]);
     let items = load_receipts().unwrap_or_default();
     let total_input: u64 = items.iter().map(|r| r.input_tokens).sum();
     let total_output: u64 = items.iter().map(|r| r.output_tokens).sum();
@@ -1149,5 +1333,59 @@ mod tests {
 
         let discrete = "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n\tdeviceName = RTX\n";
         assert!(has_hardware_vulkan_summary(discrete));
+    }
+
+    #[test]
+    fn mldsa65_admission_and_receipt_roundtrip_and_reject_tamper_or_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = host::load_or_create_mldsa65_keypair(&dir.path().join("source-key.mldsa65"))
+            .unwrap();
+        assert_eq!(kp.public_key_bytes().len(), host::MLDSA65_PUBLIC_KEY_BYTES);
+
+        let mut env = sign_admission_mldsa65(
+            &kp,
+            "join",
+            "mainnet",
+            36963,
+            36963,
+            vec!["cpu".into(), "inference".into()],
+            Some(24.0),
+            1_798_000_000,
+            "pq-nonce-1".into(),
+        )
+        .unwrap();
+        assert_eq!(env.signature_alg, host::DEFAULT_SIGNATURE_ALGORITHM);
+        verify_admission(&env).expect("ML-DSA-65 admission verifies");
+
+        // Algorithm downgrade attempt must fail closed.
+        env.signature_alg = host::LEGACY_SIGNATURE_ALGORITHM.to_string();
+        assert!(verify_admission(&env).is_err());
+        env.signature_alg = host::DEFAULT_SIGNATURE_ALGORITHM.to_string();
+
+        // Tampering payload fails closed.
+        env.network = "testnet".into();
+        assert!(verify_admission(&env).is_err());
+
+        let ledger = dir.path().join("pq-nonces.json");
+        let now = 1_798_000_100;
+        let receipt = create_signed_receipt_mldsa65(
+            &kp,
+            "mainnet",
+            "wl-pq-1",
+            "zen7-35b",
+            512,
+            1024,
+            320,
+            now - 5,
+            "pq-rcpt-nonce".into(),
+        )
+        .unwrap();
+        assert_eq!(receipt.signature_alg, host::DEFAULT_SIGNATURE_ALGORITHM);
+        verify_receipt_at(&receipt, now, 300, Some(&ledger)).expect("ML-DSA-65 receipt verifies");
+        assert!(verify_receipt_at(&receipt, now, 300, Some(&ledger)).is_err());
+
+        let mut bad_sig = receipt.clone();
+        bad_sig.signature_b64 = B64.encode(vec![0u8; host::MLDSA65_SIGNATURE_BYTES]);
+        assert!(verify_receipt_at(&bad_sig, now, 300, None).is_err());
     }
 }

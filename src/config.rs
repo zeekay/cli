@@ -280,6 +280,9 @@ pub struct StoredNetwork {
     /// Block explorer, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explorer: Option<String>,
+    /// Optional native Pure-PQ ZAP endpoint (`zap+pq://host:port` or loopback `zap://127.0.0.1:port`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zap: Option<String>,
 }
 
 /// Wallet metadata + the active wallet address. Key material is in the keychain.

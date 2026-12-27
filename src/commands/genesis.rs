@@ -19,7 +19,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::Utc;
 use colored::*;
 use hanzo_client::Method;
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -141,6 +141,8 @@ pub struct ContributionPolicy {
     pub version: u32,
     pub node_id: String,
     pub public_key_b64: String,
+    #[serde(default = "participation::default_legacy_signature_alg")]
+    pub signature_alg: String,
     pub network: String,
     pub enabled: bool,
     pub consent_granted: bool,
@@ -266,6 +268,70 @@ fn contribution_preimage(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn sign_contribution_policy_mldsa65_with_zen8(
+    kp: &host::MlDsa65KeyPair,
+    network_name: &str,
+    enabled: bool,
+    consent_granted: bool,
+    execution_classes: Vec<String>,
+    max_cpu_cores: Option<usize>,
+    max_memory_gb: Option<u32>,
+    max_gpu_percent: Option<u8>,
+    hours_per_day: Option<f64>,
+    schedule: Option<String>,
+    zen8: Zen8ContributionOptions,
+    issued_at_unix: i64,
+    nonce: String,
+) -> Result<ContributionPolicy> {
+    let pub_bytes = kp.public_key_bytes();
+    let node_id = host::node_id_for_public_key(pub_bytes);
+    let public_key_b64 = B64.encode(pub_bytes);
+    let preimage = contribution_preimage(
+        1,
+        &node_id,
+        network_name,
+        enabled,
+        consent_granted,
+        &execution_classes,
+        max_cpu_cores,
+        max_memory_gb,
+        max_gpu_percent,
+        hours_per_day,
+        schedule.as_deref(),
+        &zen8,
+        issued_at_unix,
+        &nonce,
+    );
+    let payload_sha256 = participation::hex_lower(&Sha256::digest(preimage.as_bytes()));
+    let sig = kp.sign(payload_sha256.as_bytes())?;
+    Ok(ContributionPolicy {
+        version: 1,
+        node_id,
+        public_key_b64,
+        signature_alg: host::DEFAULT_SIGNATURE_ALGORITHM.to_string(),
+        network: network_name.to_string(),
+        enabled,
+        consent_granted,
+        execution_classes,
+        max_cpu_cores,
+        max_memory_gb,
+        max_gpu_percent,
+        hours_per_day,
+        schedule,
+        zen8_beta_opt_in: zen8.zen8_beta_opt_in,
+        min_availability_pct: zen8.min_availability_pct,
+        qualification_hours: zen8.qualification_hours,
+        committed_epoch_hours: zen8.committed_epoch_hours,
+        when_idle_only: zen8.when_idle_only,
+        stake_amount: zen8.stake_amount,
+        issued_at_unix,
+        nonce,
+        payload_sha256,
+        signature_b64: B64.encode(sig),
+    })
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn sign_contribution_policy(
     kp: &Ed25519KeyPair,
     network_name: &str,
@@ -297,7 +363,7 @@ pub fn sign_contribution_policy(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn sign_contribution_policy_with_zen8(
     kp: &Ed25519KeyPair,
     network_name: &str,
@@ -338,6 +404,7 @@ pub fn sign_contribution_policy_with_zen8(
         version: 1,
         node_id,
         public_key_b64,
+        signature_alg: host::LEGACY_SIGNATURE_ALGORITHM.to_string(),
         network: network_name.to_string(),
         enabled,
         consent_granted,
@@ -406,9 +473,18 @@ pub fn verify_contribution_policy(policy: &ContributionPolicy) -> Result<()> {
     let sig_bytes = B64
         .decode(&policy.signature_b64)
         .context("invalid base64 signature_b64")?;
-    UnparsedPublicKey::new(&ED25519, &pub_bytes)
-        .verify(policy.payload_sha256.as_bytes(), &sig_bytes)
-        .map_err(|_| anyhow!("invalid Ed25519 signature on contribution policy"))
+    host::verify_signature_by_alg(
+        &policy.signature_alg,
+        &pub_bytes,
+        policy.payload_sha256.as_bytes(),
+        &sig_bytes,
+    )
+    .with_context(|| {
+        format!(
+            "invalid {} signature on contribution policy",
+            policy.signature_alg
+        )
+    })
 }
 
 fn validate_contribution_bounds(
@@ -450,9 +526,9 @@ pub fn contribute_status_with_options(
             bail!("--stake must be a finite non-negative number (got {s})");
         }
     }
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let caps = participation::discover_capabilities_with_key(&kp, &[]);
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let caps = participation::discover_capabilities_with_mldsa65(&kp, &[]);
     let policy = load_contribution_policy()?;
 
     if let Some(ref p) = policy {
@@ -581,9 +657,9 @@ pub async fn contribute_enable_with_zen8(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let caps = participation::discover_capabilities_with_key(&kp, &classes);
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let caps = participation::discover_capabilities_with_mldsa65(&kp, &classes);
 
     let zen8_opts = if zen8_beta {
         Zen8ContributionOptions::zen8_beta(stake_amount)
@@ -596,7 +672,7 @@ pub async fn contribute_enable_with_zen8(
         Zen8ContributionOptions::default()
     };
 
-    let policy = sign_contribution_policy_with_zen8(
+    let policy = sign_contribution_policy_mldsa65_with_zen8(
         &kp,
         &net.name,
         true,
@@ -610,7 +686,7 @@ pub async fn contribute_enable_with_zen8(
         zen8_opts,
         Utc::now().timestamp(),
         participation::random_nonce(),
-    );
+    )?;
     verify_contribution_policy(&policy)?;
 
     let path = contribution_path()?;
@@ -677,8 +753,8 @@ pub async fn contribute_enable_with_zen8(
 }
 
 pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
     let existing = load_contribution_policy()?;
     let net_name = existing
         .as_ref()
@@ -689,7 +765,7 @@ pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
         .map(|p| p.execution_classes.clone())
         .unwrap_or_else(|| vec!["cpu".to_string()]);
 
-    let policy = sign_contribution_policy(
+    let policy = sign_contribution_policy_mldsa65_with_zen8(
         &kp,
         &net_name,
         false,
@@ -700,9 +776,10 @@ pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
         None,
         None,
         None,
+        Zen8ContributionOptions::default(),
         Utc::now().timestamp(),
         participation::random_nonce(),
-    );
+    )?;
     let path = contribution_path()?;
     std::fs::write(&path, serde_json::to_vec_pretty(&policy)?)
         .with_context(|| format!("writing contribution policy {}", path.display()))?;
@@ -753,6 +830,8 @@ pub struct ValidatorStakeEnvelope {
     pub action: String,
     pub node_id: String,
     pub public_key_b64: String,
+    #[serde(default = "participation::default_legacy_signature_alg")]
+    pub signature_alg: String,
     pub network: String,
     pub chain_id: u64,
     pub amount: String,
@@ -781,6 +860,59 @@ fn validator_stake_preimage(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn sign_validator_stake_mldsa65(
+    kp: &host::MlDsa65KeyPair,
+    network_name: &str,
+    chain_id: u64,
+    amount: &str,
+    commission_bps: u16,
+    issued_at_unix: i64,
+    nonce: String,
+) -> Result<ValidatorStakeEnvelope> {
+    let parsed: f64 = amount.trim().parse().map_err(|_| {
+        anyhow!("invalid stake amount {amount:?}: expected positive decimal number")
+    })?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        bail!("stake amount must be positive (got {amount:?})");
+    }
+    if commission_bps > 10_000 {
+        bail!("commission_bps must be <= 10000 (100%), got {commission_bps}");
+    }
+    let pub_bytes = kp.public_key_bytes();
+    let node_id = host::node_id_for_public_key(pub_bytes);
+    let public_key_b64 = B64.encode(pub_bytes);
+    let norm_amount = amount.trim().to_string();
+    let preimage = validator_stake_preimage(
+        1,
+        "stake",
+        &node_id,
+        network_name,
+        chain_id,
+        &norm_amount,
+        commission_bps,
+        issued_at_unix,
+        &nonce,
+    );
+    let payload_sha256 = participation::hex_lower(&Sha256::digest(preimage.as_bytes()));
+    let sig = kp.sign(payload_sha256.as_bytes())?;
+    Ok(ValidatorStakeEnvelope {
+        version: 1,
+        action: "stake".to_string(),
+        node_id,
+        public_key_b64,
+        signature_alg: host::DEFAULT_SIGNATURE_ALGORITHM.to_string(),
+        network: network_name.to_string(),
+        chain_id,
+        amount: norm_amount,
+        commission_bps,
+        issued_at_unix,
+        nonce,
+        payload_sha256,
+        signature_b64: B64.encode(sig),
+    })
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn sign_validator_stake(
     kp: &Ed25519KeyPair,
     network_name: &str,
@@ -821,6 +953,7 @@ pub fn sign_validator_stake(
         action: "stake".to_string(),
         node_id,
         public_key_b64,
+        signature_alg: host::LEGACY_SIGNATURE_ALGORITHM.to_string(),
         network: network_name.to_string(),
         chain_id,
         amount: norm_amount,
@@ -868,9 +1001,18 @@ pub fn verify_validator_stake(env: &ValidatorStakeEnvelope) -> Result<()> {
     let sig_bytes = B64
         .decode(&env.signature_b64)
         .context("invalid base64 signature_b64")?;
-    UnparsedPublicKey::new(&ED25519, &pub_bytes)
-        .verify(env.payload_sha256.as_bytes(), &sig_bytes)
-        .map_err(|_| anyhow!("invalid Ed25519 signature on validator stake envelope"))
+    host::verify_signature_by_alg(
+        &env.signature_alg,
+        &pub_bytes,
+        env.payload_sha256.as_bytes(),
+        &sig_bytes,
+    )
+    .with_context(|| {
+        format!(
+            "invalid {} signature on validator stake envelope",
+            env.signature_alg
+        )
+    })
 }
 
 pub async fn validate_start(
@@ -894,9 +1036,9 @@ pub async fn validate_start(
             net.name
         );
     }
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let node_id = host::node_id(&kp);
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let node_id = kp.node_id();
 
     let chain_resp = daemon::node(
         Method::PUT,
@@ -905,6 +1047,7 @@ pub async fn validate_start(
             "network": net.name,
             "validator": true,
             "node_id": node_id,
+            "signature_alg": host::DEFAULT_SIGNATURE_ALGORITHM,
             "commission_bps": commission_bps,
         })),
     )
@@ -944,9 +1087,9 @@ pub async fn validate_stop(json_out: bool) -> Result<()> {
 }
 
 pub async fn validate_status(cfg: &Config, json_out: bool) -> Result<()> {
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let node_id = host::node_id(&kp);
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let node_id = kp.node_id();
     let net = network::active(cfg);
     let resp = daemon::node(Method::GET, "/v1/chain", None).await?;
 
@@ -999,9 +1142,9 @@ pub async fn validate_stake(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let envelope = sign_validator_stake(
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let envelope = sign_validator_stake_mldsa65(
         &kp,
         &net.name,
         net.chain_id,
@@ -1023,18 +1166,19 @@ pub async fn validate_stake(
             );
         } else {
             println!(
-                "{} dry-run stake {} on {} (node_id={}, commission={:.2}%)",
+                "{} dry-run stake {} on {} (node_id={}, alg={}, commission={:.2}%)",
                 "✓".green(),
                 envelope.amount.cyan().bold(),
                 net.name.cyan(),
                 envelope.node_id.cyan(),
+                envelope.signature_alg,
                 f64::from(envelope.commission_bps) / 100.0
             );
         }
         return Ok(());
     }
 
-    // Prefer local hanzod `/v1/chain/stake`, then fall back to Cloud validator stake API.
+    // Prefer local hanzod `/v1/chain/stake`, then configured Pure-PQ ZAP endpoint, then Cloud HTTP API.
     if let Ok(val) = serde_json::to_value(&envelope) {
         if let Ok(resp) = daemon::node(Method::POST, "/v1/chain/stake", Some(&val)).await {
             if json_out {
@@ -1051,38 +1195,64 @@ pub async fn validate_stake(
         }
     }
 
-    let api = net.api.trim_end_matches('/');
-    if api.is_empty() {
-        bail!(
-            "active network {} has no API endpoint and local hanzod is not running",
-            net.name
-        );
-    }
     let (_id, tok) = store::active_token(cfg, paths::DEFAULT_BRAND)
         .await?
         .ok_or_else(|| {
             anyhow!("not signed in and local hanzod is unavailable — run `hanzo auth login` or pass `--dry-run`")
         })?;
-    let url = format!("{api}/v1/network/validators/{}/stake", envelope.node_id);
-    let client = hanzo_client::shared_http_client();
-    let mut req = client
-        .post(&url)
-        .bearer_auth(&tok.access_token)
-        .json(&envelope);
-    if let Some(org) = cfg.org.as_deref() {
-        req = req.header("X-Org-Id", org);
-    }
-    let resp = req
-        .send()
+    let route = format!("/v1/network/validators/{}/stake", envelope.node_id);
+    let out: Value = if let Some(zap_ep) = crate::zap::configured_endpoint_for_network(&net)? {
+        let env_val = serde_json::to_value(&envelope)?;
+        let reply = crate::zap::send_endpoint_with_org(
+            &zap_ep,
+            &Method::POST,
+            &route,
+            &tok.access_token,
+            cfg.org.as_deref(),
+            Some(&env_val),
+        )
         .await
-        .with_context(|| format!("POST {url} failed"))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!("validator stake refused ({status}): {text}");
-    }
-
-    let out: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "stake": envelope }));
+        .with_context(|| format!("ZAP POST {} {route} failed", zap_ep.display_uri()))?;
+        if !(200..300).contains(&reply.status) {
+            bail!(
+                "validator stake refused via ZAP ({}): {}",
+                reply.status,
+                reply.body
+            );
+        }
+        if reply.body.is_null() {
+            json!({ "stake": envelope })
+        } else {
+            reply.body
+        }
+    } else {
+        let api = net.api.trim_end_matches('/');
+        if api.is_empty() {
+            bail!(
+                "active network {} has no API endpoint and local hanzod is not running",
+                net.name
+            );
+        }
+        let url = format!("{api}{route}");
+        let client = hanzo_client::shared_http_client();
+        let mut req = client
+            .post(&url)
+            .bearer_auth(&tok.access_token)
+            .json(&envelope);
+        if let Some(org) = cfg.org.as_deref() {
+            req = req.header("X-Org-Id", org);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!("validator stake refused ({status}): {text}");
+        }
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({ "stake": envelope }))
+    };
     if json_out {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
@@ -1117,9 +1287,9 @@ pub async fn earnings(
     local_only: bool,
     json_out: bool,
 ) -> Result<()> {
-    let key_path = host::machine_key_path()?;
-    let kp = host::load_or_create_keypair(&key_path)?;
-    let node_id = host::node_id(&kp);
+    let key_path = host::machine_mldsa65_key_path()?;
+    let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
+    let node_id = kp.node_id();
     let net = match network_filter.as_deref() {
         Some(name) => network::resolve(cfg, name)
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
@@ -1158,23 +1328,42 @@ pub async fn earnings(
     let mut remote_earnings: Option<Value> = None;
     let mut source = "local";
     if !local_only {
-        let api = net.api.trim_end_matches('/');
-        if !api.is_empty() {
-            if let Ok(Some((_id, tok))) = store::active_token(cfg, paths::DEFAULT_BRAND).await {
-                let url = format!("{api}/v1/network/mesh/nodes/{node_id}/earnings");
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build()
-                    .unwrap_or_default();
-                let mut req = client.get(&url).bearer_auth(&tok.access_token);
-                if let Some(org) = cfg.org.as_deref() {
-                    req = req.header("X-Org-Id", org);
+        if let Ok(Some((_id, tok))) = store::active_token(cfg, paths::DEFAULT_BRAND).await {
+            let route = format!("/v1/network/mesh/nodes/{node_id}/earnings");
+            if let Ok(Some(zap_ep)) = crate::zap::configured_endpoint_for_network(&net) {
+                if let Ok(reply) = crate::zap::send_endpoint_with_org(
+                    &zap_ep,
+                    &Method::GET,
+                    &route,
+                    &tok.access_token,
+                    cfg.org.as_deref(),
+                    None,
+                )
+                .await
+                {
+                    if (200..300).contains(&reply.status) && !reply.body.is_null() {
+                        remote_earnings = Some(reply.body);
+                        source = "zap+local";
+                    }
                 }
-                if let Ok(resp) = req.send().await {
-                    if resp.status().is_success() {
-                        if let Ok(val) = resp.json::<Value>().await {
-                            remote_earnings = Some(val);
-                            source = "cloud+local";
+            } else {
+                let api = net.api.trim_end_matches('/');
+                if !api.is_empty() {
+                    let url = format!("{api}{route}");
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(5))
+                        .build()
+                        .unwrap_or_default();
+                    let mut req = client.get(&url).bearer_auth(&tok.access_token);
+                    if let Some(org) = cfg.org.as_deref() {
+                        req = req.header("X-Org-Id", org);
+                    }
+                    if let Ok(resp) = req.send().await {
+                        if resp.status().is_success() {
+                            if let Ok(val) = resp.json::<Value>().await {
+                                remote_earnings = Some(val);
+                                source = "cloud+local";
+                            }
                         }
                     }
                 }
@@ -1528,16 +1717,16 @@ pub async fn verify(
 
     let mut checks: Vec<VerifyCheck> = Vec::new();
 
-    // 1. Machine Ed25519 identity binding
-    match host::machine_key_path().and_then(|p| host::load_or_create_keypair(&p)) {
+    // 1. Machine FIPS 204 ML-DSA-65 identity binding
+    match host::machine_mldsa65_key_path().and_then(|p| host::load_or_create_mldsa65_keypair(&p)) {
         Ok(kp) => {
-            let pub_bytes = kp.public_key().as_ref();
-            let nid = host::node_id_for_public_key(pub_bytes);
-            let ok = nid.starts_with("node-") && pub_bytes.len() == 32;
+            let pub_bytes = kp.public_key_bytes();
+            let nid = kp.node_id();
+            let ok = nid.starts_with("node-") && pub_bytes.len() == host::MLDSA65_PUBLIC_KEY_BYTES;
             checks.push(VerifyCheck {
                 name: "node_identity".into(),
                 passed: ok,
-                detail: format!("Ed25519 keypair valid ({nid})"),
+                detail: format!("ML-DSA-65 keypair valid ({nid})"),
             });
         }
         Err(err) => checks.push(VerifyCheck {
@@ -2074,5 +2263,51 @@ mod tests {
         // Hard cap at +150% (2.5x): 10 * 1.10 * 2.50 = 27.5
         assert_eq!(zen8_stake_multiplier(1e12), ZEN8_MAX_STAKE_MULTIPLIER);
         assert!((compute_zen8_si_weight(10.0, 1.0, 1e12) - 27.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mldsa65_contribution_and_validator_stake_envelopes_verify_and_reject_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp = host::load_or_create_mldsa65_keypair(&dir.path().join("source-key.mldsa65"))
+            .unwrap();
+
+        let mut policy = sign_contribution_policy_mldsa65_with_zen8(
+            &kp,
+            "mainnet",
+            true,
+            true,
+            vec!["cpu".into(), ZEN8_EXECUTION_CLASS.into()],
+            Some(8),
+            Some(32),
+            Some(80),
+            Some(24.0),
+            Some("always".into()),
+            Zen8ContributionOptions::zen8_beta(Some(1000.0)),
+            1_798_000_000,
+            "pq-contrib-1".into(),
+        )
+        .unwrap();
+        assert_eq!(policy.signature_alg, host::DEFAULT_SIGNATURE_ALGORITHM);
+        verify_contribution_policy(&policy).expect("ML-DSA-65 contribution policy verifies");
+        policy.max_gpu_percent = Some(99);
+        assert!(verify_contribution_policy(&policy).is_err());
+
+        let mut stake = sign_validator_stake_mldsa65(
+            &kp,
+            "mainnet",
+            36963,
+            "5000.0",
+            250,
+            1_798_000_000,
+            "pq-stake-1".into(),
+        )
+        .unwrap();
+        assert_eq!(stake.signature_alg, host::DEFAULT_SIGNATURE_ALGORITHM);
+        verify_validator_stake(&stake).expect("ML-DSA-65 validator stake verifies");
+        stake.signature_alg = host::LEGACY_SIGNATURE_ALGORITHM.to_string();
+        assert!(verify_validator_stake(&stake).is_err());
+        stake.signature_alg = host::DEFAULT_SIGNATURE_ALGORITHM.to_string();
+        stake.commission_bps = 100;
+        assert!(verify_validator_stake(&stake).is_err());
     }
 }

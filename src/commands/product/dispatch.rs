@@ -9,7 +9,6 @@ use crate::commands::cloud_sessions::finished;
 use crate::commands::host::{self, Origin};
 use crate::config::Config;
 use crate::iam::{paths, store};
-#[cfg(unix)]
 use crate::zap;
 
 use super::{
@@ -789,6 +788,7 @@ impl Seam {
         }
         match &self.origin {
             Origin::Http(base) => base.trim_end_matches('/').to_string(),
+            Origin::Zap(ep) => ep.http_fallback_base(),
             #[cfg(unix)]
             Origin::Local(_) => format!("http://{}", host::http_addr()),
             #[cfg(not(unix))]
@@ -889,6 +889,18 @@ impl Seam {
     ) -> Result<Reply> {
         let target = target(path, query)?;
         match &self.origin {
+            Origin::Zap(ep) => {
+                let token = self.current_token()?;
+                zap::send_endpoint_with_org(
+                    ep,
+                    &method,
+                    &target,
+                    &token,
+                    self.org.as_deref(),
+                    body.as_ref(),
+                )
+                .await
+            }
             #[cfg(unix)]
             Origin::Local(sock) => {
                 let token = self.current_token()?;
@@ -925,6 +937,18 @@ impl Seam {
             .filter(|u| !u.is_empty());
         let base = match (&override_base, &self.origin) {
             (Some(base), _) => base.clone(),
+            (None, Origin::Zap(ep)) => {
+                let token = self.current_token()?;
+                return zap::send_endpoint_bytes_with_org(
+                    ep,
+                    &Method::GET,
+                    &target,
+                    &token,
+                    self.org.as_deref(),
+                    None,
+                )
+                .await;
+            }
             #[cfg(unix)]
             (None, Origin::Local(sock)) => {
                 return zap::send_bytes_with_org(

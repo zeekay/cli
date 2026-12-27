@@ -880,7 +880,131 @@ pub fn machine_key_path() -> Result<PathBuf> {
     crate::paths::machine_key_path()
 }
 
-/// Deterministic node identifier derived from the machine's Ed25519 public key.
+pub fn machine_mldsa65_key_path() -> Result<PathBuf> {
+    crate::paths::machine_mldsa65_key_path()
+}
+
+/// Canonical FIPS 204 ML-DSA-65 signature algorithm identifier (default for new envelopes/receipts).
+pub const DEFAULT_SIGNATURE_ALGORITHM: &str = "ML-DSA-65";
+/// Legacy Ed25519 signature algorithm identifier (accepted on verify for backwards compatibility).
+pub const LEGACY_SIGNATURE_ALGORITHM: &str = "Ed25519";
+/// FIPS 204 ML-DSA-65 verifying key size in bytes.
+pub const MLDSA65_PUBLIC_KEY_BYTES: usize = 1952;
+/// FIPS 204 ML-DSA-65 signature size in bytes.
+pub const MLDSA65_SIGNATURE_BYTES: usize = 3309;
+
+/// Persistent FIPS 204 ML-DSA-65 machine keypair backed by a 32-byte zeroizing seed.
+pub struct MlDsa65KeyPair {
+    seed: zeroize::Zeroizing<[u8; 32]>,
+    public_key: Vec<u8>,
+}
+
+impl MlDsa65KeyPair {
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        use ml_dsa::{MlDsa65, Seed, SigningKey};
+        let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(seed));
+        let public_key = sk.expanded_key().verifying_key().encode().to_vec();
+        Self {
+            seed: zeroize::Zeroizing::new(seed),
+            public_key,
+        }
+    }
+
+    pub fn public_key_bytes(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    pub fn node_id(&self) -> String {
+        node_id_for_public_key(&self.public_key)
+    }
+
+    /// Produce a deterministic FIPS 204 ML-DSA-65 signature (empty context, matching `hanzoai/node` & `hanzoai/engine`).
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        use ml_dsa::{MlDsa65, Seed, SigningKey};
+        let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(*self.seed));
+        let sig = sk
+            .expanded_key()
+            .sign_deterministic(message, b"")
+            .map_err(|_| anyhow!("FIPS 204 ML-DSA-65 signing failed"))?;
+        Ok(sig.encode().to_vec())
+    }
+}
+
+/// Load or generate a persistent FIPS 204 ML-DSA-65 machine keypair (`0600`, 32-byte seed).
+pub fn load_or_create_mldsa65_keypair(path: &Path) -> Result<MlDsa65KeyPair> {
+    let _guard = crate::config::Lock::acquire(path)?;
+    if path.is_file() {
+        let raw = std::fs::read(path)
+            .with_context(|| format!("reading ML-DSA-65 machine key {}", path.display()))?;
+        let seed: [u8; 32] = raw.try_into().map_err(|_| {
+            anyhow!(
+                "invalid ML-DSA-65 seed length in {} (expected 32 bytes)",
+                path.display()
+            )
+        })?;
+        return Ok(MlDsa65KeyPair::from_seed(seed));
+    }
+    let mut seed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_private(path, &seed)?;
+    Ok(MlDsa65KeyPair::from_seed(seed))
+}
+
+/// Verify a FIPS 204 ML-DSA-65 signature over `message` (fail-closed on length or verification error).
+pub fn verify_mldsa65_signature(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<()> {
+    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
+    let pk_enc = EncodedVerifyingKey::<MlDsa65>::try_from(public_key).map_err(|_| {
+        anyhow!(
+            "invalid ML-DSA-65 public key length: expected {MLDSA65_PUBLIC_KEY_BYTES}, got {}",
+            public_key.len()
+        )
+    })?;
+    let vk = VerifyingKey::<MlDsa65>::decode(&pk_enc);
+    let sig_enc = EncodedSignature::<MlDsa65>::try_from(signature).map_err(|_| {
+        anyhow!(
+            "invalid ML-DSA-65 signature length: expected {MLDSA65_SIGNATURE_BYTES}, got {}",
+            signature.len()
+        )
+    })?;
+    let sig = Signature::<MlDsa65>::decode(&sig_enc)
+        .ok_or_else(|| anyhow!("malformed ML-DSA-65 signature encoding"))?;
+    if !vk.verify_with_context(message, b"", &sig) {
+        bail!("invalid ML-DSA-65 signature");
+    }
+    Ok(())
+}
+
+/// Verify a signature dispatching strictly on `alg` (`ML-DSA-65` or legacy `Ed25519`), failing closed on mismatch.
+pub fn verify_signature_by_alg(
+    alg: &str,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    let norm = alg.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "ml-dsa-65" | "mldsa65" | "fips204-ml-dsa-65" => {
+            verify_mldsa65_signature(public_key, message, signature)
+        }
+        "ed25519" | "" => {
+            if public_key.len() != 32 {
+                bail!(
+                    "invalid Ed25519 public key length: expected 32, got {}",
+                    public_key.len()
+                );
+            }
+            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+                .verify(message, signature)
+                .map_err(|_| anyhow!("invalid Ed25519 signature"))
+        }
+        other => bail!("unsupported signature algorithm `{other}` (expected ML-DSA-65 or Ed25519)"),
+    }
+}
+
+/// Deterministic node identifier derived from the machine's public key (ML-DSA-65 or Ed25519).
 pub fn node_id_for_public_key(public_key: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(public_key);

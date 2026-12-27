@@ -225,3 +225,85 @@ async fn send_bytes_with_org_forwards_x_org_id_header() {
     assert!(hdr_str.contains("lux"), "missing org slug in {hdr_str:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parse_endpoint_accepts_pq_tls_and_loopback_and_rejects_remote_plaintext() {
+    assert_eq!(
+        parse_endpoint("zap+pq://zap.hanzo.ai").unwrap(),
+        ZapEndpoint::Tls {
+            host: "zap.hanzo.ai".into(),
+            port: DEFAULT_ZAP_TLS_PORT,
+            sni: "zap.hanzo.ai".into(),
+        }
+    );
+    assert_eq!(
+        parse_endpoint("zaps://zap.hanzo.ai:8443/").unwrap(),
+        ZapEndpoint::Tls {
+            host: "zap.hanzo.ai".into(),
+            port: 8443,
+            sni: "zap.hanzo.ai".into(),
+        }
+    );
+    assert_eq!(
+        parse_endpoint("zap://127.0.0.1:9650").unwrap(),
+        ZapEndpoint::TcpLoopback {
+            host: "127.0.0.1".into(),
+            port: 9650,
+        }
+    );
+    assert_eq!(
+        parse_endpoint("zap://[::1]:9655").unwrap(),
+        ZapEndpoint::TcpLoopback {
+            host: "::1".into(),
+            port: 9655,
+        }
+    );
+    assert!(
+        parse_endpoint("zap://api.hanzo.ai:9650").is_err(),
+        "remote plaintext zap:// must fail closed"
+    );
+    assert!(
+        parse_endpoint("zap+tcp://10.0.0.5:9650").is_err(),
+        "non-loopback plaintext zap+tcp:// must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn send_endpoint_roundtrips_over_loopback_tcp() {
+    use tokio::net::TcpListener;
+    const GOLDEN: &[u8] = &[
+        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00,
+        0x00, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x28,
+        0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x4f, 0x4b, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x01,
+        0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d,
+        0x54, 0x79, 0x70, 0x65, 0x10, 0x00, 0x00, 0x00, 0x61, 0x70, 0x70, 0x6c, 0x69, 0x63, 0x61,
+        0x74, 0x69, 0x6f, 0x6e, 0x2f, 0x6a, 0x73, 0x6f, 0x6e, 0x7b, 0x22, 0x73, 0x74, 0x61, 0x74,
+        0x75, 0x73, 0x22, 0x3a, 0x22, 0x6f, 0x6b, 0x22, 0x7d,
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let req = read_frame(&mut conn).await.unwrap();
+        write_frame(&mut conn, GOLDEN).await.unwrap();
+        req
+    });
+    let ep = parse_endpoint(&format!("zap://127.0.0.1:{}", addr.port())).unwrap();
+    let reply = send_endpoint_with_org(
+        &ep,
+        &Method::GET,
+        "/v1/dns/health",
+        "tok-tcp",
+        Some("hanzo"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["status"], "ok");
+    let req_frame = srv.await.unwrap();
+    let target = read_var(&req_frame, req_frame.len(), HEADER + REQ_TARGET).unwrap();
+    assert_eq!(target, b"/v1/dns/health");
+}

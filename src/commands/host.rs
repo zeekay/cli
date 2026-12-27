@@ -67,18 +67,22 @@ pub enum Origin {
     Local(PathBuf),
     #[cfg(not(unix))]
     Local(String),
-    /// A published `api.*` origin over HTTPS. TLS terminates at the ingress and
-    /// zaphttp has no handshake of its own yet, so a remote host is reached the
-    /// way third parties reach it. This is the EXCEPTION, kept only until the ZAP
-    /// transport carries its own session crypto.
+    /// A configured Pure-PQ ZAP endpoint (`HANZO_ZAP_ENDPOINT`, `HANZO_ZAP_URL`,
+    /// or network `zap`), spoken natively over TLS 1.3 or loopback TCP/Unix.
+    Zap(crate::zap::ZapEndpoint),
+    /// A published `api.*` origin over HTTPS (fallback when no ZAP endpoint is configured).
     Http(String),
 }
 
-/// The ONE origin resolver for every cloud call. A loopback network resolves to
-/// the local host, guaranteed to be listening by the time this returns; anything
-/// else is passed through as HTTP — nothing started, nothing probed.
+/// The ONE origin resolver for every cloud call. Prefers a configured ZAP endpoint
+/// when present; otherwise resolves loopback networks to the local `hanzod` ZAP host
+/// and published networks to HTTPS.
 pub async fn origin(cfg: &Config) -> Result<Origin> {
-    let api = network::active(cfg).api.trim_end_matches('/').to_string();
+    let net = network::active(cfg);
+    if let Some(ep) = crate::zap::configured_endpoint_for_network(&net)? {
+        return Ok(Origin::Zap(ep));
+    }
+    let api = net.api.trim_end_matches('/').to_string();
     match loopback_addr(&api) {
         Some(addr) => {
             ensure(&addr).await?;

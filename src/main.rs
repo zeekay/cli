@@ -16,7 +16,6 @@ mod image;
 mod paths;
 mod runtime;
 mod telemetry;
-#[cfg(unix)]
 mod zap;
 
 #[cfg(test)]

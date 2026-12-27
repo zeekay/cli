@@ -1183,34 +1183,36 @@ pub(crate) async fn node(method: Method, route: &str, body: Option<&Value>) -> R
     Ok(reply.body)
 }
 
-#[cfg(unix)]
 async fn send_node(
     method: Method,
     route: &str,
     body: Option<&Value>,
 ) -> Result<hanzo_client::Reply> {
-    let sock = crate::commands::host::zap_socket()?;
-    crate::zap::send(&sock, &method, route, "", body)
-        .await
-        .context("hanzod is not running; start it with `hanzo host start`")
-}
-
-#[cfg(not(unix))]
-async fn send_node(
-    method: Method,
-    route: &str,
-    body: Option<&Value>,
-) -> Result<hanzo_client::Reply> {
-    use hanzo_client::{Http, Request, Transport};
-    let addr = crate::commands::host::http_addr();
-    let mut req = Request::new(method, format!("http://{addr}{route}"));
-    if let Some(b) = body {
-        req = req.body(b.clone());
+    if let Some(ep) = crate::zap::configured_env_endpoint()? {
+        return crate::zap::send_endpoint_with_org(&ep, &method, route, "", None, body)
+            .await
+            .with_context(|| format!("ZAP node endpoint {} unreachable", ep.display_uri()));
     }
-    Http::default()
-        .send(req)
-        .await
-        .context("hanzod is not running; start it with `hanzo host start`")
+    #[cfg(unix)]
+    {
+        let sock = crate::commands::host::zap_socket()?;
+        crate::zap::send(&sock, &method, route, "", body)
+            .await
+            .context("hanzod is not running; start it with `hanzo host start`")
+    }
+    #[cfg(not(unix))]
+    {
+        use hanzo_client::{Http, Request, Transport};
+        let addr = crate::commands::host::http_addr();
+        let mut req = Request::new(method, format!("http://{addr}{route}"));
+        if let Some(b) = body {
+            req = req.body(b.clone());
+        }
+        Http::default()
+            .send(req)
+            .await
+            .context("hanzod is not running; start it with `hanzo host start`")
+    }
 }
 
 // ---------------------------------------------------------------------------

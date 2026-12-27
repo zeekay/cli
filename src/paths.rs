@@ -258,6 +258,13 @@ pub(crate) fn machine_key_path() -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Canonical machine FIPS 204 ML-DSA-65 seed path (`~/.hanzo/auth/source-key.mldsa65`, mode `0600`).
+pub(crate) fn machine_mldsa65_key_path() -> Result<PathBuf> {
+    let dir = auth_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir.join("source-key.mldsa65"))
+}
+
 /// Canonical cache directory (`~/.hanzo/cache`).
 pub(crate) fn cache_dir() -> PathBuf {
     hanzo_home().join("cache")

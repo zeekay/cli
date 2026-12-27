@@ -38,6 +38,7 @@ pub fn builtins() -> Vec<StoredNetwork> {
             api: "https://api.hanzo.ai".into(),
             iam: Some("https://hanzo.ai".into()),
             explorer: Some("https://explorer.hanzo.network".into()),
+            zap: None,
         },
         StoredNetwork {
             name: "testnet".into(),
@@ -48,6 +49,7 @@ pub fn builtins() -> Vec<StoredNetwork> {
             api: "https://api-test.hanzo.ai".into(),
             iam: Some("https://hanzo.ai".into()),
             explorer: Some("https://explorer.testnet.hanzo.network".into()),
+            zap: None,
         },
         StoredNetwork {
             name: "devnet".into(),
@@ -58,6 +60,7 @@ pub fn builtins() -> Vec<StoredNetwork> {
             api: "https://api-dev.hanzo.ai".into(),
             iam: Some("https://id-dev.hanzo.ai".into()),
             explorer: Some("https://explorer.devnet.hanzo.network".into()),
+            zap: None,
         },
         StoredNetwork {
             name: "local".into(),
@@ -68,6 +71,7 @@ pub fn builtins() -> Vec<StoredNetwork> {
             api: "http://localhost:3690".into(),
             iam: Some("https://hanzo.ai".into()),
             explorer: None,
+            zap: None,
         },
     ]
 }
@@ -108,6 +112,7 @@ pub fn active(cfg: &Config) -> StoredNetwork {
             api: String::new(),
             iam: None,
             explorer: None,
+            zap: None,
         });
     }
     let name = cfg.network.active.as_deref().unwrap_or(DEFAULT);
@@ -161,6 +166,9 @@ fn print_row(n: &StoredNetwork, active_name: &str) {
     );
     println!("             rpc {}", n.rpc.dimmed());
     println!("             api {}", n.api.dimmed());
+    if let Some(z) = crate::zap::configured_endpoint_raw_for_network(n) {
+        println!("             zap {}", z.dimmed());
+    }
     println!("             iam {}", issuer(n).dimmed());
 }
 
@@ -193,6 +201,9 @@ pub fn current(cfg: &Config) -> Result<()> {
     println!("  chain_id   {}", n.chain_id);
     println!("  rpc        {}", n.rpc);
     println!("  api        {}", n.api);
+    if let Some(z) = crate::zap::configured_endpoint_raw_for_network(&n) {
+        println!("  zap        {}", z);
+    }
     println!("  iam        {}", issuer(&n));
     if let Some(e) = &n.explorer {
         println!("  explorer   {}", e);
@@ -260,6 +271,7 @@ pub fn add(
         api,
         iam,
         explorer,
+        zap: None,
     };
     // Upsert by name, against fresh on-disk state (`update` re-reads, so an edit
     // out here would just be discarded).
@@ -355,6 +367,7 @@ mod tests {
             api: "https://api.hanzo.ai".into(),
             iam: Some("https://hanzo.ai".into()),
             explorer: None,
+            zap: None,
         });
         let n = resolve(&cfg, "devnet").unwrap();
         assert_eq!(
