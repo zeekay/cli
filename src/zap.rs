@@ -78,7 +78,19 @@ pub(crate) async fn send(
     token: &str,
     body: Option<&Value>,
 ) -> Result<Reply> {
-    let (status, body) = send_bytes(sock, method, target, token, body).await?;
+    send_with_org(sock, method, target, token, None, body).await
+}
+
+/// Same as [`send`], additionally forwarding `X-Org-Id` when an org selection is active.
+pub(crate) async fn send_with_org(
+    sock: &Path,
+    method: &Method,
+    target: &str,
+    token: &str,
+    org: Option<&str>,
+    body: Option<&Value>,
+) -> Result<Reply> {
+    let (status, body) = send_bytes_with_org(sock, method, target, token, org, body).await?;
     if body.is_empty() {
         return Ok(Reply {
             status,
@@ -97,11 +109,24 @@ pub(crate) async fn send(
 
 /// The same exchange with the response body left as the exact bytes the frame
 /// carried: for an answer that is data, not JSON.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn send_bytes(
     sock: &Path,
     method: &Method,
     target: &str,
     token: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Vec<u8>)> {
+    send_bytes_with_org(sock, method, target, token, None, body).await
+}
+
+/// Same as [`send_bytes`], additionally forwarding `X-Org-Id` when an org selection is active.
+pub(crate) async fn send_bytes_with_org(
+    sock: &Path,
+    method: &Method,
+    target: &str,
+    token: &str,
+    org: Option<&str>,
     body: Option<&Value>,
 ) -> Result<(u16, Vec<u8>)> {
     let payload = match body {
@@ -115,6 +140,9 @@ pub(crate) async fn send_bytes(
     let mut headers: Vec<(&str, String)> = Vec::new();
     if !token.is_empty() {
         headers.push(("Authorization", format!("Bearer {token}")));
+    }
+    if let Some(o) = org.filter(|s| !s.is_empty()) {
+        headers.push(("X-Org-Id", o.to_string()));
     }
     if !payload.is_empty() {
         headers.push(("Content-Type", "application/json".to_string()));

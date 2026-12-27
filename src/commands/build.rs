@@ -289,7 +289,7 @@ async fn client() -> Result<PathBuf> {
         "installing buildctl v{BUILDKIT} ({platform}) → {} …",
         bin.display()
     );
-    let bytes = vm::fetch(&reqwest::Client::new(), &url).await?;
+    let bytes = vm::fetch(&hanzo_client::shared_http_client(), &url).await?;
     vm::verify_sha256(&bytes, digest, &asset)?;
     let dir = bin.parent().context("buildctl has no directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;

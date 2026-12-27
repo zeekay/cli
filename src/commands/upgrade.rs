@@ -512,7 +512,7 @@ pub async fn run(names: Vec<String>) -> Result<()> {
 
     if !plan.native.is_empty() {
         let dir = here()?;
-        let client = reqwest::Client::new();
+        let client = hanzo_client::shared_http_client();
         let script = fetch_installer(&client, &[INSTALLER_SCRIPT, INSTALLER]).await?;
         let tools = table(&script);
         // Built-in / unavailable names are warned about and skipped rather than
@@ -543,7 +543,7 @@ pub async fn run(names: Vec<String>) -> Result<()> {
             );
         }
         if cfg!(windows) {
-            let client = reqwest::Client::new();
+            let client = hanzo_client::shared_http_client();
             for tool in native
                 .iter()
                 .filter_map(|n| tools.iter().find(|t| &t.name == n))

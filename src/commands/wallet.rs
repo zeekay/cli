@@ -156,7 +156,7 @@ async fn cloud_provision(cfg: &mut Config, name: &str, custody: &str) -> Result<
                 "not signed in — run `hanzo auth login` first (or `hanzo wallet create --local`)"
             )
         })?;
-    let client = reqwest::Client::new();
+    let client = hanzo_client::shared_http_client();
 
     // 1) Ensure an account exists (the wallet owner).
     let acct: Value = client
