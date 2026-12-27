@@ -14,7 +14,11 @@ use crate::{
 };
 
 fn print_subcommand_help(name: &str) -> Result<()> {
-    let merged = commands::product::augment(Cli::command());
+    let merged = if name == "cloud" {
+        commands::product::augment(Cli::command())
+    } else {
+        commands::product::augment_for_product(Cli::command(), name)
+    };
     if let Some(mut sub) = merged.find_subcommand(name).cloned() {
         sub.print_help()?;
         println!();

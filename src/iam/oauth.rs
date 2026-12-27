@@ -22,7 +22,7 @@
 //! was meant to prevent.
 
 use anyhow::{anyhow, bail, Context, Result};
-use hanzo_client::{tls_builder, tls_client};
+use hanzo_client::shared_http_client;
 use reqwest::Url;
 use serde::Deserialize;
 use std::io::IsTerminal;
@@ -67,7 +67,7 @@ pub async fn served(origin: &str, org: Option<&str>) -> Result<bool> {
         grants: Vec<String>,
     }
     let id = client(org);
-    let resp = tls_client()
+    let resp = shared_http_client()
         .get(paths::iam_url(origin, APPLICATION))
         .query(&[("clientId", id.as_str()), ("responseType", "code")])
         .send()
@@ -477,11 +477,9 @@ pub async fn userinfo(brand: &str, access_token: &str) -> Result<UserInfo> {
 }
 
 pub(crate) async fn userinfo_at(origin: &str, access_token: &str) -> Result<UserInfo> {
-    let resp = tls_builder()
-        .timeout(USERINFO_TIMEOUT)
-        .build()
-        .context("building the IAM client")?
+    let resp = shared_http_client()
         .get(paths::endpoint(origin, USERINFO))
+        .timeout(USERINFO_TIMEOUT)
         .bearer_auth(access_token)
         .send()
         .await
@@ -547,7 +545,7 @@ async fn exchange_code(
     redirect_uri: &str,
     verifier: &str,
 ) -> Result<TokenSet> {
-    let resp = tls_client()
+    let resp = shared_http_client()
         .post(paths::endpoint(origin, TOKEN))
         .form(&[
             ("grant_type", "authorization_code"),
@@ -586,11 +584,9 @@ pub async fn refresh(origin: &str, held: &TokenSet) -> Result<TokenSet> {
         .as_deref()
         .context("the stored credential holds no refresh token")?;
     let client = issued(held).map_err(|e| Spent(e.to_string()))?;
-    let resp = tls_builder()
-        .timeout(REFRESH_TIMEOUT)
-        .build()
-        .context("building the IAM client")?
+    let resp = shared_http_client()
         .post(paths::endpoint(origin, TOKEN))
+        .timeout(REFRESH_TIMEOUT)
         .form(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
@@ -674,7 +670,7 @@ pub async fn revoke(origin: &str, held: &TokenSet) -> Result<()> {
         return Ok(());
     };
     let client = issued(held)?;
-    let resp = tls_client()
+    let resp = shared_http_client()
         .post(paths::endpoint(origin, REVOKE))
         .form(&[
             ("token", refresh_token),

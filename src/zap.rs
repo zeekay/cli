@@ -348,16 +348,16 @@ pub(crate) async fn send_endpoint_with_org(
     org: Option<&str>,
     body: Option<&Value>,
 ) -> Result<Reply> {
-    let (status, body) =
-        send_endpoint_bytes_with_org(endpoint, method, target, token, org, body).await?;
+    let reply = exchange_endpoint_raw(endpoint, method, target, token, org, body).await?;
+    let (status, body) = decode_response(&reply)?;
     if body.is_empty() {
         return Ok(Reply {
             status,
             body: Value::Null,
         });
     }
-    let value = serde_json::from_slice(&body)
-        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+    let value = serde_json::from_slice(body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()));
     Ok(Reply {
         status,
         body: value,
@@ -373,6 +373,19 @@ pub(crate) async fn send_endpoint_bytes_with_org(
     org: Option<&str>,
     body: Option<&Value>,
 ) -> Result<(u16, Vec<u8>)> {
+    let reply = exchange_endpoint_raw(endpoint, method, target, token, org, body).await?;
+    let (status, body) = decode_response(&reply)?;
+    Ok((status, body.to_vec()))
+}
+
+async fn exchange_endpoint_raw(
+    endpoint: &ZapEndpoint,
+    method: &Method,
+    target: &str,
+    token: &str,
+    org: Option<&str>,
+    body: Option<&Value>,
+) -> Result<Vec<u8>> {
     let payload = match body {
         Some(v) => serde_json::to_vec(v).context("encoding the request body")?,
         None => Vec::new(),
@@ -380,33 +393,34 @@ pub(crate) async fn send_endpoint_bytes_with_org(
 
     // Host, Content-Length and Trailer are FRAME-OWNED — the reference encoder
     // skips them because the frame already carries that information.
-    let mut headers: Vec<(&str, String)> = Vec::new();
-    if !token.is_empty() {
-        headers.push(("Authorization", format!("Bearer {token}")));
+    let auth_header = (!token.is_empty()).then(|| format!("Bearer {token}"));
+    let mut headers: Vec<(&str, &str)> = Vec::with_capacity(3);
+    if let Some(auth) = auth_header.as_deref() {
+        headers.push(("Authorization", auth));
     }
     if let Some(o) = org.filter(|s| !s.is_empty()) {
-        headers.push(("X-Org-Id", o.to_string()));
+        headers.push(("X-Org-Id", o));
     }
     if !payload.is_empty() {
-        headers.push(("Content-Type", "application/json".to_string()));
+        headers.push(("Content-Type", "application/json"));
     }
 
-    let frame = encode_request(method.as_str(), target, &headers, &payload);
+    let framed = encode_framed_request(method.as_str(), target, &headers, &payload);
 
-    let reply = match endpoint {
+    match endpoint {
         #[cfg(unix)]
         ZapEndpoint::Unix(sock) => {
             let mut conn = UnixStream::connect(sock).await.with_context(|| {
                 format!("connecting to the local cloud host at {}", sock.display())
             })?;
-            exchange_frame(&mut conn, &frame).await?
+            exchange_framed(&mut conn, &framed).await
         }
         ZapEndpoint::TcpLoopback { host, port } => {
             let mut conn = TcpStream::connect((host.as_str(), *port))
                 .await
                 .with_context(|| format!("connecting to local ZAP host at {host}:{port}"))?;
             let _ = conn.set_nodelay(true);
-            exchange_frame(&mut conn, &frame).await?
+            exchange_framed(&mut conn, &framed).await
         }
         ZapEndpoint::Tls { host, port, sni } => {
             let tcp = TcpStream::connect((host.as_str(), *port))
@@ -420,21 +434,19 @@ pub(crate) async fn send_endpoint_bytes_with_org(
                 .connect(server_name, tcp)
                 .await
                 .with_context(|| format!("TLS 1.3 handshake failed for ZAP host {host}:{port}"))?;
-            exchange_frame(&mut tls, &frame).await?
+            exchange_framed(&mut tls, &framed).await
         }
-    };
-
-    let (status, body) = decode_response(&reply)?;
-    Ok((status, body.to_vec()))
+    }
 }
 
-async fn exchange_frame<S: AsyncRead + AsyncWrite + Unpin>(
+async fn exchange_framed<S: AsyncRead + AsyncWrite + Unpin>(
     conn: &mut S,
-    frame: &[u8],
+    framed: &[u8],
 ) -> Result<Vec<u8>> {
-    write_frame(conn, frame)
+    conn.write_all(framed)
         .await
         .context("sending the request frame")?;
+    conn.flush().await.context("flushing the request frame")?;
     read_frame(conn)
         .await
         .context("reading the response frame")
@@ -442,11 +454,14 @@ async fn exchange_frame<S: AsyncRead + AsyncWrite + Unpin>(
 
 // ---- framing ----------------------------------------------------------------
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn write_frame<W: AsyncWrite + Unpin>(conn: &mut W, frame: &[u8]) -> Result<()> {
     // BIG endian, and only here: the length prefix is the transport's, the frame
     // body is the codec's, and they disagree on byte order by design.
-    conn.write_all(&(frame.len() as u32).to_be_bytes()).await?;
-    conn.write_all(frame).await?;
+    let mut framed = Vec::with_capacity(4 + frame.len());
+    framed.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+    framed.extend_from_slice(frame);
+    conn.write_all(&framed).await?;
     conn.flush().await?;
     Ok(())
 }
@@ -468,8 +483,14 @@ async fn read_frame<R: AsyncRead + Unpin>(conn: &mut R) -> Result<Vec<u8>> {
 
 // ---- codec ------------------------------------------------------------------
 
-fn encode_request(method: &str, target: &str, headers: &[(&str, String)], body: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(HEADER + SLOTS + target.len() + body.len() + 64);
+fn encode_request_into<V: AsRef<str>>(
+    f: &mut Vec<u8>,
+    method: &str,
+    target: &str,
+    headers: &[(&str, V)],
+    body: &[u8],
+) {
+    let base = f.len();
     f.extend_from_slice(MAGIC);
     f.extend_from_slice(&VERSION.to_le_bytes());
     f.extend_from_slice(&(FRAME_REQUEST << 8).to_le_bytes());
@@ -479,28 +500,67 @@ fn encode_request(method: &str, target: &str, headers: &[(&str, String)], body: 
     let obj = f.len();
     f.resize(obj + SLOTS, 0);
 
-    put_var(&mut f, obj + REQ_METHOD, method.as_bytes());
-    put_var(&mut f, obj + REQ_TARGET, target.as_bytes());
+    put_var(f, obj + REQ_METHOD, method.as_bytes());
+    put_var(f, obj + REQ_TARGET, target.as_bytes());
     // The reference encoder writes whatever the request reports, which is
     // HTTP/1.1 for one built the ordinary way. The golden vectors pin it.
-    put_var(&mut f, obj + REQ_PROTO, b"HTTP/1.1");
+    put_var(f, obj + REQ_PROTO, b"HTTP/1.1");
 
     if !headers.is_empty() {
         let start = f.len();
         f.extend_from_slice(&(headers.len() as u32).to_le_bytes());
         for (k, v) in headers {
+            let v = v.as_ref();
             f.extend_from_slice(&(k.len() as u32).to_le_bytes());
             f.extend_from_slice(k.as_bytes());
             f.extend_from_slice(&(v.len() as u32).to_le_bytes());
             f.extend_from_slice(v.as_bytes());
         }
-        patch(&mut f, obj + REQ_HEADERS, start);
+        patch(f, obj + REQ_HEADERS, start);
     }
-    put_var(&mut f, obj + REQ_BODY, body);
+    put_var(f, obj + REQ_BODY, body);
     // The trailer slot stays {0,0}: a CLI request has no trailers.
 
-    let size = f.len() as u32;
-    f[12..16].copy_from_slice(&size.to_le_bytes());
+    let size = (f.len() - base) as u32;
+    f[base + 12..base + 16].copy_from_slice(&size.to_le_bytes());
+}
+
+fn encode_framed_request(
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Vec<u8> {
+    let hdr_bytes: usize = if headers.is_empty() {
+        0
+    } else {
+        4 + headers
+            .iter()
+            .map(|(k, v)| 8 + k.len() + v.len())
+            .sum::<usize>()
+    };
+    let mut f =
+        Vec::with_capacity(4 + HEADER + SLOTS + method.len() + target.len() + 8 + hdr_bytes + body.len());
+    f.extend_from_slice(&[0u8; 4]);
+    encode_request_into(&mut f, method, target, headers, body);
+    let frame_len = (f.len() - 4) as u32;
+    f[0..4].copy_from_slice(&frame_len.to_be_bytes());
+    f
+}
+
+#[cfg(test)]
+fn encode_request(method: &str, target: &str, headers: &[(&str, String)], body: &[u8]) -> Vec<u8> {
+    let hdr_bytes: usize = if headers.is_empty() {
+        0
+    } else {
+        4 + headers
+            .iter()
+            .map(|(k, v)| 8 + k.len() + v.len())
+            .sum::<usize>()
+    };
+    let mut f =
+        Vec::with_capacity(HEADER + SLOTS + method.len() + target.len() + 8 + hdr_bytes + body.len());
+    encode_request_into(&mut f, method, target, headers, body);
     f
 }
 

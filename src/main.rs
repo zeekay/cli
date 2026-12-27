@@ -354,62 +354,41 @@ fn install_broken_pipe_quiet() {
     }));
 }
 
-#[cfg(not(windows))]
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    entry().await
-}
-
-/// Windows defaults to a 1 MiB PE main-thread stack, whereas Linux/macOS give
-/// 8 MiB. Spawning the entry thread with an 8 MiB stack avoids debug-build stack
-/// overflows when polling the top-level CLI dispatch future.
-#[cfg(windows)]
-fn main() -> std::process::ExitCode {
-    std::thread::Builder::new()
-        .name("hanzo-main".into())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_stack_size(8 * 1024 * 1024)
-                .build()
-                .expect("Failed building the Runtime")
-                .block_on(entry())
-        })
-        .expect("Failed spawning main thread")
-        .join()
-        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-}
-
-async fn entry() -> std::process::ExitCode {
-    install_broken_pipe_quiet();
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
-
-    // Early busybox / subcommand intercept for embedded pure-Rust `hanzo git-ssh`
-    // (and `hanzo-git-ssh -> hanzo` symlink) so SSH flags (`-o`, `-p`, `-i`, `-G`,
-    // `-v`, `-4`, `-6`, `--`) never collide with clap global flags and remote
-    // exit codes propagate byte-for-byte.
+fn run_async<F, Fut, T>(make_fut: F) -> T
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T>,
+    T: Send + 'static,
+{
+    #[cfg(windows)]
     {
-        let raw_args: Vec<String> = std::env::args().collect();
-        let argv0_name = raw_args
-            .first()
-            .and_then(|s| std::path::Path::new(s).file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if matches!(argv0_name, "hanzo-git-ssh" | "hanzo-git-ssh.exe") {
-            let code = commands::git_ssh::run_cli(&raw_args[1..]).await;
-            return std::process::ExitCode::from((code & 0xff) as u8);
-        }
-        if raw_args.get(1).map(String::as_str) == Some("git-ssh") {
-            let code = commands::git_ssh::run_cli(&raw_args[2..]).await;
-            return std::process::ExitCode::from((code & 0xff) as u8);
-        }
+        std::thread::Builder::new()
+            .name("hanzo-main".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_stack_size(8 * 1024 * 1024)
+                    .build()
+                    .expect("Failed building the Runtime")
+                    .block_on(make_fut())
+            })
+            .expect("Failed spawning main thread")
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     }
+    #[cfg(not(windows))]
+    {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Failed building the Runtime")
+            .block_on(make_fut())
+    }
+}
 
-    match run().await {
+fn report_outcome(res: Result<()>) -> std::process::ExitCode {
+    match res {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             if let Some(child) = err.downcast_ref::<commands::launch::ChildExited>() {
@@ -428,32 +407,74 @@ async fn entry() -> std::process::ExitCode {
     }
 }
 
-async fn run() -> Result<()> {
-    {
-        let argv: Vec<String> = std::env::args().skip(1).collect();
-        if matches!(argv.as_slice(), [dev, exec, ..] if dev == "dev" && exec == "exec") {
-            let host = commands::dev::Store::host(config::Config::load(None)?);
-            return hanzo_gen::exec::run_argv(&argv[2..], hanzo_gen::Root::need()?, host).await;
-        }
-        if let [dev, server, tail @ ..] = argv.as_slice() {
-            if dev == "dev" && server == "app-server" {
-                let root = hanzo_gen::Root::need()?;
-                let host = commands::dev::Store::host(config::Config::load(None)?);
-                return hanzo_gen::app_server::run_argv(tail, root, host).await;
-            }
-        }
-        if argv.first().map(String::as_str) == Some("__mcp") {
-            return hanzo_gen::mcp::main(hanzo_gen::Root::user(), &argv[1..]).await;
-        }
-        if argv == ["--help"] || argv == ["-h"] {
-            print!("{}", commands::man::page(&Cli::command()));
-            return Ok(());
-        }
+fn main() -> std::process::ExitCode {
+    install_broken_pipe_quiet();
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
+    let raw_args: Vec<String> = std::env::args().collect();
+
+    // Early busybox / subcommand intercept for embedded pure-Rust `hanzo git-ssh`
+    // (and `hanzo-git-ssh -> hanzo` symlink) so SSH flags (`-o`, `-p`, `-i`, `-G`,
+    // `-v`, `-4`, `-6`, `--`) never collide with clap global flags and remote
+    // exit codes propagate byte-for-byte.
+    let argv0_name = raw_args
+        .first()
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if matches!(argv0_name, "hanzo-git-ssh" | "hanzo-git-ssh.exe") {
+        let args = raw_args[1..].to_vec();
+        let code = run_async(move || async move { commands::git_ssh::run_cli(&args).await });
+        return std::process::ExitCode::from((code & 0xff) as u8);
+    }
+    if raw_args.get(1).map(String::as_str) == Some("git-ssh") {
+        let args = raw_args[2..].to_vec();
+        let code = run_async(move || async move { commands::git_ssh::run_cli(&args).await });
+        return std::process::ExitCode::from((code & 0xff) as u8);
+    }
+
+    let tail = &raw_args[1..];
+    if tail.len() == 1 && matches!(tail[0].as_str(), "--version" | "-V") {
+        commands::version::run();
+        return std::process::ExitCode::SUCCESS;
+    }
+    if tail.len() == 1 && matches!(tail[0].as_str(), "--help" | "-h") {
+        print!("{}", commands::man::page(&Cli::command()));
+        return std::process::ExitCode::SUCCESS;
+    }
+    if matches!(tail, [dev, exec, ..] if dev == "dev" && exec == "exec") {
+        let args = tail[2..].to_vec();
+        return report_outcome(run_async(move || async move {
+            let host = commands::dev::Store::host(config::Config::load(None)?);
+            hanzo_gen::exec::run_argv(&args, hanzo_gen::Root::need()?, host).await
+        }));
+    }
+    if matches!(tail, [dev, server, ..] if dev == "dev" && server == "app-server") {
+        let args = tail[2..].to_vec();
+        return report_outcome(run_async(move || async move {
+            let root = hanzo_gen::Root::need()?;
+            let host = commands::dev::Store::host(config::Config::load(None)?);
+            hanzo_gen::app_server::run_argv(&args, root, host).await
+        }));
+    }
+    if tail.first().map(String::as_str) == Some("__mcp") {
+        let args = tail[1..].to_vec();
+        return report_outcome(run_async(move || async move {
+            hanzo_gen::mcp::main(hanzo_gen::Root::user(), &args).await
+        }));
+    }
+
+    report_outcome(run_parsed(raw_args))
+}
+
+fn run_parsed(raw_args: Vec<String>) -> Result<()> {
     let hand = Cli::command();
-    let merged = commands::product::augment(hand.clone());
-    let argv = backend_flags(&merged, hoist(&merged, std::env::args().collect()));
+    let first_non_global = leading_globals(&raw_args);
+    let merged = commands::product::augment_for_argv(hand.clone(), &raw_args, first_non_global);
+    let argv = backend_flags(&merged, hoist(&merged, raw_args));
     if let Some(message) = misspelled(&merged, &argv) {
         clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, message).exit();
     }
@@ -487,78 +508,106 @@ async fn run() -> Result<()> {
         (None, None, None) => (None, None),
     };
     config.network.bound = Some(commands::network::active(&config).name);
-    let telemetry = if matches
-        .subcommand_matches("doctor")
-        .is_some_and(|args| args.get_flag("offline"))
-    {
-        hanzo_event::Telemetry::disabled()
-    } else {
-        let t = telemetry::build(&config);
-        telemetry::install_panic_hook(&t);
-        t
-    };
+    let telemetry_disabled = hanzo_event::opted_out()
+        || matches
+            .subcommand_matches("doctor")
+            .is_some_and(|args| args.get_flag("offline"));
 
     if let Some(resolved) = commands::product::resolve(&hand, &matches) {
-        let started = std::time::Instant::now();
-        let outcome = commands::product::dispatch(&mut config, resolved).await;
-        if let Err(ref err) = outcome {
-            if telemetry::should_capture_error(err) {
-                telemetry.capture_error(
-                    "CommandError",
-                    &err.to_string(),
-                    None,
-                    true,
-                    Some("product"),
-                );
+        return run_async(move || async move {
+            let telemetry = if telemetry_disabled {
+                hanzo_event::Telemetry::disabled()
+            } else {
+                let t = telemetry::build(&config);
+                telemetry::install_panic_hook(&t);
+                t
+            };
+            let started = std::time::Instant::now();
+            let outcome = commands::product::dispatch(&mut config, resolved).await;
+            if let Err(ref err) = outcome {
+                if telemetry::should_capture_error(err) {
+                    telemetry.capture_error(
+                        "CommandError",
+                        &err.to_string(),
+                        None,
+                        true,
+                        Some("product"),
+                    );
+                }
             }
-        }
-        telemetry.command("product", started.elapsed(), outcome.is_ok());
-        telemetry.flush().await;
-        return outcome;
+            telemetry.command("product", started.elapsed(), outcome.is_ok());
+            telemetry.flush().await;
+            outcome
+        });
     }
 
     let cli = Cli::from_arg_matches(&matches)?;
-    match cli.command {
-        Some(command) => {
-            let command_label = telemetry::label(&command);
-            let started = std::time::Instant::now();
-            let outcome = cli_dispatch::dispatch(command, config).await;
-            if let Err(ref err) = outcome {
-                if telemetry::should_capture_error(err) {
-                    telemetry.capture_error(
-                        "CommandError",
-                        &err.to_string(),
-                        None,
-                        true,
-                        Some(command_label),
-                    );
-                }
-            }
-            telemetry.command(command_label, started.elapsed(), outcome.is_ok());
-            telemetry.flush().await;
-            outcome
-        }
-        None => {
-            let mut code = cli.code;
-            code.link = true;
-            let started = std::time::Instant::now();
-            let outcome = commands::dev::session(&mut config, code, Target::Repo).await;
-            if let Err(ref err) = outcome {
-                if telemetry::should_capture_error(err) {
-                    telemetry.capture_error(
-                        "CommandError",
-                        &err.to_string(),
-                        None,
-                        true,
-                        Some("dev"),
-                    );
-                }
-            }
-            telemetry.command("dev", started.elapsed(), outcome.is_ok());
-            telemetry.flush().await;
-            outcome
+    // Purely synchronous config subcommands with telemetry disabled skip Tokio startup entirely.
+    if telemetry_disabled {
+        if let Some(Commands::Config { command }) = cli.command {
+            return match command {
+                ConfigCommands::List => commands::config::list(&config),
+                ConfigCommands::Get { key } => commands::config::get(&config, &key),
+                ConfigCommands::Set { key, value } => commands::config::set(&mut config, &key, &value),
+                ConfigCommands::Schema {
+                    format,
+                    capabilities,
+                } => commands::config::schema(format, &capabilities),
+                ConfigCommands::Profile => commands::dev::profile(&config),
+            };
         }
     }
+
+    run_async(move || async move {
+        let telemetry = if telemetry_disabled {
+            hanzo_event::Telemetry::disabled()
+        } else {
+            let t = telemetry::build(&config);
+            telemetry::install_panic_hook(&t);
+            t
+        };
+        match cli.command {
+            Some(command) => {
+                let command_label = telemetry::label(&command);
+                let started = std::time::Instant::now();
+                let outcome = cli_dispatch::dispatch(command, config).await;
+                if let Err(ref err) = outcome {
+                    if telemetry::should_capture_error(err) {
+                        telemetry.capture_error(
+                            "CommandError",
+                            &err.to_string(),
+                            None,
+                            true,
+                            Some(command_label),
+                        );
+                    }
+                }
+                telemetry.command(command_label, started.elapsed(), outcome.is_ok());
+                telemetry.flush().await;
+                outcome
+            }
+            None => {
+                let mut code = cli.code;
+                code.link = true;
+                let started = std::time::Instant::now();
+                let outcome = commands::dev::session(&mut config, code, Target::Repo).await;
+                if let Err(ref err) = outcome {
+                    if telemetry::should_capture_error(err) {
+                        telemetry.capture_error(
+                            "CommandError",
+                            &err.to_string(),
+                            None,
+                            true,
+                            Some("dev"),
+                        );
+                    }
+                }
+                telemetry.command("dev", started.elapsed(), outcome.is_ok());
+                telemetry.flush().await;
+                outcome
+            }
+        }
+    })
 }
 
 const VALUED: [&str; 3] = ["--config", "-c", "--as"];

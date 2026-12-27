@@ -140,6 +140,17 @@ fn add_pem_bundle(
     builder
 }
 
+fn native_root_certs() -> &'static [reqwest::Certificate] {
+    static CERTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
+    CERTS.get_or_init(|| {
+        rustls_native_certs::load_native_certs()
+            .certs
+            .into_iter()
+            .filter_map(|cert| reqwest::Certificate::from_der(cert.as_ref()).ok())
+            .collect()
+    })
+}
+
 /// An HTTPS client that trusts the web's roots, Hanzo's local dev Root CA, AND
 /// this machine's own.
 ///
@@ -155,10 +166,8 @@ fn add_pem_bundle(
 /// Added roots are trusted in addition to, never instead of, the built-ins.
 pub fn tls_builder() -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder();
-    for cert in rustls_native_certs::load_native_certs().certs {
-        if let Ok(root) = reqwest::Certificate::from_der(cert.as_ref()) {
-            builder = builder.add_root_certificate(root);
-        }
+    for root in native_root_certs() {
+        builder = builder.add_root_certificate(root.clone());
     }
     if let Some(local_ca) = local_ca_path() {
         builder = add_pem_bundle(builder, &local_ca);

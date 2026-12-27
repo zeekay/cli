@@ -225,22 +225,30 @@ fn verdict_of(run: &Value) -> &str {
 
 /// The newest run of each repository, broken ones first.
 fn latest(runs: &[Value]) -> Vec<Value> {
-    let stamp = |r: &Value| {
+    fn stamp(r: &Value) -> (&str, i64) {
         (
-            r.get("startedAt")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            r.get("startedAt").and_then(Value::as_str).unwrap_or(""),
             r.get("id").and_then(Value::as_i64).unwrap_or(0),
         )
-    };
-    let mut newest: Vec<(String, &Value)> = Vec::new();
+    }
+    let mut index: std::collections::HashMap<(&str, &str), usize> =
+        std::collections::HashMap::with_capacity(runs.len().min(64));
+    let mut newest: Vec<&Value> = Vec::new();
     for r in runs {
-        let repo = repo_of(r);
-        match newest.iter_mut().find(|(name, _)| *name == repo) {
-            Some((_, held)) if stamp(r) > stamp(held) => *held = r,
-            Some(_) => {}
-            None => newest.push((repo, r)),
+        let key = (
+            r.get("org").and_then(Value::as_str).unwrap_or(""),
+            r.get("repo").and_then(Value::as_str).unwrap_or(""),
+        );
+        match index.get(&key).copied() {
+            Some(pos) => {
+                if stamp(r) > stamp(newest[pos]) {
+                    newest[pos] = r;
+                }
+            }
+            None => {
+                index.insert(key, newest.len());
+                newest.push(r);
+            }
         }
     }
     let rank = |r: &Value| match verdict_of(r) {
@@ -248,8 +256,8 @@ fn latest(runs: &[Value]) -> Vec<Value> {
         "queued" | "waiting" | "in_progress" | "running" => 1,
         _ => 2,
     };
-    newest.sort_by_key(|(_, r)| rank(r));
-    newest.into_iter().map(|(_, r)| r.clone()).collect()
+    newest.sort_by_key(|r| rank(r));
+    newest.into_iter().cloned().collect()
 }
 
 /// The page: each surface's answer or why it has none. Never a zero for a
@@ -382,7 +390,10 @@ async fn runs(cfg: &mut Config, repo: Option<&str>, limit: usize, json: bool) ->
         .cloned()
         .unwrap_or_default();
     if let Some((owner, name)) = &repo {
-        list.retain(|r| repo_of(r) == format!("{owner}/{name}"));
+        list.retain(|r| {
+            r.get("org").and_then(Value::as_str).unwrap_or("") == owner.as_str()
+                && r.get("repo").and_then(Value::as_str).unwrap_or("") == name.as_str()
+        });
     }
     list.truncate(limit);
     if json {

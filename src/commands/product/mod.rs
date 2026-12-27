@@ -39,6 +39,8 @@
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
 mod generated;
 pub(crate) use generated::{OPS, PRODUCTS};
@@ -111,42 +113,115 @@ pub(crate) fn mounted(cmd: &Command) -> Vec<&'static str> {
 /// it is an arrangement of it — so it is settled here, by arranging, and
 /// `src/curation.rs` no longer carries an entry that says "taken".
 pub fn augment(mut cmd: Command) -> Command {
-    if product_names().contains(&"help") {
+    if is_product("help") {
         cmd = cmd.disable_help_subcommand(true);
     }
     let has_cloud = cmd.find_subcommand("cloud").is_some();
-    for product in product_names() {
-        if cmd.find_subcommand(product).is_some() {
-            cmd = cmd.mut_subcommand(product, |local| absorb(local, product));
-        } else if has_cloud {
-            cmd = cmd.mut_subcommand("cloud", |cloud| {
-                if cloud.find_subcommand(product).is_some() {
-                    cloud.mut_subcommand(product, |local| absorb(local, product))
-                } else {
-                    cloud.subcommand(build_product(product))
-                }
-            });
-        } else {
-            cmd = cmd.subcommand(build_product(product));
+    let mut order: Vec<&'static str> = Vec::with_capacity(PRODUCTS.len());
+    let mut tries: HashMap<&'static str, Node> = HashMap::with_capacity(PRODUCTS.len());
+    for op in OPS {
+        let root = tries.entry(op.product).or_insert_with(|| {
+            order.push(op.product);
+            Node::default()
+        });
+        let mut n = root;
+        for &g in op.nodes {
+            n = n.children.entry(g).or_default();
         }
+        n.children.entry(op.verb).or_default().leaf = Some(op);
+    }
+
+    let mut cloud_products: Vec<(&'static str, Node)> = Vec::new();
+    for product in order {
+        let node = tries.remove(product).unwrap_or_default();
+        if cmd.find_subcommand(product).is_some() {
+            cmd = cmd.mut_subcommand(product, |local| absorb_node(local, &node));
+        } else if has_cloud {
+            cloud_products.push((product, node));
+        } else {
+            cmd = cmd.subcommand(build_product_from_node(product, &node));
+        }
+    }
+    if has_cloud && !cloud_products.is_empty() {
+        cmd = cmd.mut_subcommand("cloud", |mut cloud| {
+            for (product, node) in cloud_products {
+                if cloud.find_subcommand(product).is_some() {
+                    cloud = cloud.mut_subcommand(product, |local| absorb_node(local, &node));
+                } else {
+                    cloud = cloud.subcommand(build_product_from_node(product, &node));
+                }
+            }
+            cloud
+        });
     }
     cmd
 }
 
-/// Merge a generated product into the local command that owns its bare name: each
-/// of the product's own top-level nodes becomes a subcommand of it, EXCEPT one the
-/// local command already declares — that one is the local command's, all the way
-/// down, and [`resolve`] reads the same tree to route it back to the derive
-/// dispatch. One predicate, both halves; they cannot disagree.
-fn absorb(local: Command, product: &'static str) -> Command {
-    absorb_node(local, &trie(product))
+/// Augment ONLY the single generated product `product` into `cmd` (absorbing into
+/// a matching top-level command or mounting under `cloud`), avoiding building
+/// clap trees for the other ~163 products when the target command is already known.
+pub fn augment_for_product(mut cmd: Command, product: &str) -> Command {
+    let Some(canonical) = canonical_product_name(product) else {
+        return cmd;
+    };
+    let node = trie(canonical);
+    if cmd.find_subcommand(canonical).is_some() {
+        cmd = cmd.mut_subcommand(canonical, |local| absorb_node(local, &node));
+    } else if cmd.find_subcommand("cloud").is_some() {
+        cmd = cmd.mut_subcommand("cloud", |cloud| {
+            if cloud.find_subcommand(canonical).is_some() {
+                cloud.mut_subcommand(canonical, |local| absorb_node(local, &node))
+            } else {
+                cloud.subcommand(build_product_from_node(canonical, &node))
+            }
+        });
+    } else {
+        cmd = cmd.subcommand(build_product_from_node(canonical, &node));
+    }
+    cmd
+}
+
+/// Lazily augment `cmd` for a concrete `argv`, building ONLY the product needed
+/// for this invocation (zero products for pure local commands like `factory`,
+/// `run`, `ps`, `config`, `doctor`, or a bare coding session; one product for
+/// `git`/`ci`/`cd`/`agent`/`model`/`data`/`memory`/`auth` or `cloud <product>`).
+/// Falls back to full [`augment`] whenever `cloud --help` or a lone misspelled
+/// word requires inspecting the full generated surface.
+pub fn augment_for_argv(cmd: Command, argv: &[String], first_non_global: usize) -> Command {
+    let Some(word) = argv.get(first_non_global).map(String::as_str) else {
+        return cmd;
+    };
+    if word.starts_with('-') {
+        return cmd;
+    }
+    if word == "cloud" {
+        if let Some(prod) = argv.get(first_non_global + 1).map(String::as_str) {
+            if !prod.starts_with('-') && is_product(prod) {
+                return augment_for_product(cmd, prod);
+            }
+        }
+        return augment(cmd);
+    }
+    let canonical_sub = cmd
+        .get_subcommands()
+        .find(|c| c.get_name() == word || c.get_all_aliases().any(|a| a == word))
+        .map(|c| c.get_name().to_string());
+    if let Some(canonical_sub) = canonical_sub {
+        return augment_for_product(cmd, &canonical_sub);
+    }
+    // Lone unknown word: `misspelled()` walks nested generated subcommands to
+    // suggest `hanzo cloud <product> <verb>` — build full tree on this typo path.
+    if argv.len() == first_non_global + 1 && !word.contains(char::is_whitespace) {
+        return augment(cmd);
+    }
+    cmd
 }
 
 /// Recursively merge a generated trie node into a hand-written local command.
 /// Local terminal subcommands keep their names (including aliases); local groups
 /// descend so generated siblings under the same group remain reachable.
 fn absorb_node(mut local: Command, node: &Node) -> Command {
-    let owned: std::collections::HashSet<String> = local
+    let owned: HashSet<String> = local
         .get_subcommands()
         .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
         .map(str::to_string)
@@ -174,8 +249,9 @@ fn absorb_node(mut local: Command, node: &Node) -> Command {
 }
 
 /// Distinct product names in `OPS`, stable order.
+#[cfg(test)]
 fn product_names() -> Vec<&'static str> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     OPS.iter()
         .map(|o| o.product)
         .filter(|p| seen.insert(*p))
@@ -205,20 +281,23 @@ pub(crate) fn catalog(cmd: &Command) -> Vec<(&'static str, String)> {
 /// a RUNNABLE GROUP: bare it runs the leaf, with a subcommand it descends.
 #[derive(Default)]
 struct Node {
-    children: std::collections::BTreeMap<&'static str, Node>,
+    children: BTreeMap<&'static str, Node>,
     leaf: Option<&'static Op>,
 }
 
 /// The product's own prose — its package doc synopsis, when it has one.
 fn product_about(name: &str) -> Option<&'static str> {
-    PRODUCTS.iter().find(|(n, _)| *n == name).map(|(_, d)| *d)
+    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| PRODUCTS.iter().copied().collect())
+        .get(name)
+        .copied()
 }
 
 /// One product's whole operation set as a trie — the shape both a first-class
 /// product command and an absorbed one are built from.
 fn trie(product: &'static str) -> Node {
     let mut root = Node::default();
-    for op in OPS.iter().filter(|o| o.product == product) {
+    for op in ops_for_product(product) {
         let mut n = &mut root;
         for &g in op.nodes {
             n = n.children.entry(g).or_default();
@@ -228,9 +307,8 @@ fn trie(product: &'static str) -> Node {
     root
 }
 
-fn build_product(product: &'static str) -> Command {
-    let root = trie(product);
-    let c = to_command(product, &root);
+fn build_product_from_node(product: &'static str, root: &Node) -> Command {
+    let c = to_command(product, root);
     // The product describes ITSELF: its package doc synopsis is the about line
     // in `hanzo --help` and `hanzo <product> --help`. A runnable root keeps its
     // op's prose in long help; a product with no doc keeps the plain fallback —
@@ -838,8 +916,30 @@ fn scalar(v: &Value) -> String {
     }
 }
 
+fn ops_by_product() -> &'static HashMap<&'static str, Vec<&'static Op>> {
+    static BY_PRODUCT: OnceLock<HashMap<&'static str, Vec<&'static Op>>> = OnceLock::new();
+    BY_PRODUCT.get_or_init(|| {
+        let mut map: HashMap<&'static str, Vec<&'static Op>> = HashMap::with_capacity(PRODUCTS.len());
+        for op in OPS {
+            map.entry(op.product).or_default().push(op);
+        }
+        map
+    })
+}
+
+fn canonical_product_name(name: &str) -> Option<&'static str> {
+    ops_by_product().get_key_value(name).map(|(&k, _)| k)
+}
+
+fn ops_for_product(product: &str) -> &'static [&'static Op] {
+    ops_by_product()
+        .get(product)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
 fn is_product(name: &str) -> bool {
-    OPS.iter().any(|o| o.product == name)
+    ops_by_product().contains_key(name)
 }
 
 fn find_op(chain: &[&str]) -> Option<&'static Op> {
@@ -849,8 +949,10 @@ fn find_op(chain: &[&str]) -> Option<&'static Op> {
         return None;
     }
     let nodes = &chain[1..chain.len() - 1];
-    OPS.iter()
-        .find(|o| o.product == product && o.verb == verb && o.nodes == nodes)
+    ops_for_product(product)
+        .iter()
+        .copied()
+        .find(|o| o.verb == verb && o.nodes == nodes)
 }
 
 /// Bind the resolved call to a concrete request and send it through the one seam.
@@ -960,5 +1062,32 @@ mod membership_query_tests {
             err.contains("declares more than one secret field"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn augment_for_argv_matches_full_augment_resolution() {
+        use clap::CommandFactory;
+        let cases: &[&[&str]] = &[
+            &["hanzo", "factory", "status"],
+            &["hanzo", "git", "repos", "list"],
+            &["hanzo", "cloud", "billing", "balance"],
+            &["hanzo", "auth", "list"],
+            &["hanzo", "--as", "hanzo", "cloud", "iam", "users", "list"],
+        ];
+        let hand = crate::Cli::command();
+        let full = super::augment(hand.clone());
+        for argv in cases {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            let first = crate::leading_globals(&owned);
+            let lazy = super::augment_for_argv(hand.clone(), &owned, first);
+            let a_full = crate::backend_flags(&full, crate::hoist(&full, owned.clone()));
+            let a_lazy = crate::backend_flags(&lazy, crate::hoist(&lazy, owned));
+            assert_eq!(a_full, a_lazy, "argv diverged for {argv:?}");
+            let m_full = full.clone().try_get_matches_from(&a_full).unwrap();
+            let m_lazy = lazy.clone().try_get_matches_from(&a_lazy).unwrap();
+            let r_full = super::resolve(&hand, &m_full).map(|super::Resolved::Leaf { op, .. }| op.path);
+            let r_lazy = super::resolve(&hand, &m_lazy).map(|super::Resolved::Leaf { op, .. }| op.path);
+            assert_eq!(r_full, r_lazy, "resolve diverged for {argv:?}");
+        }
     }
 }
