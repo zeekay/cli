@@ -12,37 +12,29 @@ use std::time::Duration;
 const HANZO: &str = env!("CARGO_BIN_EXE_hanzo");
 
 struct Home {
-    root: PathBuf,
+    dir: tempfile::TempDir,
 }
 
 impl Home {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "hanzo-auth-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        Self { root }
+        let dir = tempfile::Builder::new()
+            .prefix("hanzo-auth-")
+            .tempdir()
+            .expect("create isolated TempDir");
+        std::fs::create_dir_all(dir.path().join(".hanzo")).unwrap();
+        Self { dir }
     }
 
     fn path(&self) -> &Path {
-        &self.root
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        self.dir.path()
     }
 }
 
 fn hanzo(home: &Home) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::new(HANZO);
     cmd.env("HOME", home.path());
+    cmd.env("HANZO_HOME", home.path().join(".hanzo"));
+    cmd.env_remove("HANZO_DATA_DIR");
     cmd.env_remove("XDG_CONFIG_HOME");
     cmd.env_remove("XDG_DATA_HOME");
     cmd.env("NO_COLOR", "1");
