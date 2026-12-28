@@ -399,6 +399,10 @@ pub enum ScienceCommand {
     },
     /// 6-checkpoint improvement curve, matched 4-suite evaluator, and pure SSE orchestration
     Curve(crate::commands::science_curve::CurveArgs),
+    /// Emit a live agent heartbeat (`POST /v1/zoo/agents/heartbeat`, `--done` -> `DELETE /v1/zoo/agents/<id>`)
+    Heartbeat(Box<crate::commands::science_fleet::HeartbeatArgs>),
+    /// Show the live Zoo Science agent fleet table and active collision/stale alerts (`GET /v1/zoo/fleet`)
+    Fleet(crate::commands::science_fleet::FleetArgs),
     /// Recorded research artifacts (`artifacts get <sha256>`)
     Artifacts {
         #[command(subcommand)]
@@ -4270,6 +4274,12 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
         Some(ScienceCommand::Curve(opts)) => {
             crate::commands::science_curve::run(&seam, opts, default_json).await
         }
+        Some(ScienceCommand::Heartbeat(opts)) => {
+            crate::commands::science_fleet::run_heartbeat(&seam, *opts, default_json).await
+        }
+        Some(ScienceCommand::Fleet(opts)) => {
+            crate::commands::science_fleet::run_fleet(&seam, opts, default_json).await
+        }
         Some(ScienceCommand::Artifacts {
             command: ArtifactsCommand::Get { sha256, out },
         }) => {
@@ -4659,6 +4669,20 @@ mod tests {
             ],
             &["hanzo", "cancel", "disp-123"],
             &["hanzo", "ledger", "--limit", "5", "--json"],
+            &[
+                "hanzo",
+                "heartbeat",
+                "--agent",
+                "dgx-1",
+                "--phase",
+                "train",
+                "--step",
+                "10/100",
+                "--ttl",
+                "300",
+            ],
+            &["hanzo", "heartbeat", "--agent", "dgx-1", "--done"],
+            &["hanzo", "fleet", "--json"],
         ];
         for argv in cases {
             if let Err(err) = TestCli::try_parse_from(*argv) {
@@ -5212,7 +5236,6 @@ mod tests {
             "start",
             "watch",
             "machine",
-            "fleet",
             "job",
             "queue",
             "get",

@@ -63,6 +63,7 @@ pub mod machines;
 pub mod prompt;
 pub mod science;
 pub mod science_curve;
+pub mod science_fleet;
 pub mod science_highlevel;
 
 // Kept resources reachable in the additive model (money, network, provider
