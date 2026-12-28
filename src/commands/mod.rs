@@ -65,6 +65,7 @@ pub mod science;
 pub mod science_curve;
 pub mod science_fleet;
 pub mod science_highlevel;
+pub mod science_who;
 
 // Kept resources reachable in the additive model (money, network, provider
 // connectors, local dev helpers, and the TS SDK proxies).

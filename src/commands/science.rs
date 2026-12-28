@@ -231,8 +231,8 @@ pub struct JobsArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct StatusArgs {
-    /// Run, study, or workflow job ID
-    pub id: String,
+    /// Run, study, or workflow job ID (omit to show live fleet & scientist status)
+    pub id: Option<String>,
     /// Optional workflow run ID when resolving a job
     #[arg(long = "run-id")]
     pub run_id: Option<String>,
@@ -265,6 +265,8 @@ pub struct CancelArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ScienceCommand {
+    /// Live fleet GPU workers, active scientist agents, GPU queue, and attribution health
+    Who(crate::commands::science_who::WhoArgs),
     /// List Hanzo Science research programs (`GET /v1/science/programs`)
     Programs(ProgramListArgs),
     /// List recorded studies (`GET /v1/science/studies`)
@@ -3919,6 +3921,20 @@ pub async fn fetch_artifact(seam: &Seam, sha256: &str) -> Result<Vec<u8>> {
 pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
     let default_json = args.json;
     match args.command {
+        Some(ScienceCommand::Who(who_args)) => {
+            return crate::commands::science_who::run(cfg, who_args, default_json).await;
+        }
+        Some(ScienceCommand::Status(StatusArgs { id: None, json, .. })) => {
+            return crate::commands::science_who::run(
+                cfg,
+                crate::commands::science_who::WhoArgs {
+                    json,
+                    ..Default::default()
+                },
+                default_json,
+            )
+            .await;
+        }
         Some(ScienceCommand::Eval(eval_args)) => {
             return crate::commands::eval::run(cfg, *eval_args).await;
         }
@@ -4595,7 +4611,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             }
         },
         Some(ScienceCommand::Status(StatusArgs {
-            id,
+            id: Some(id),
             run_id,
             namespace,
             json,
@@ -4603,6 +4619,8 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             let val = lookup_status(&seam, &id, run_id.as_deref(), &namespace).await?;
             emit(&val, json || default_json)
         }
+        Some(ScienceCommand::Status(StatusArgs { id: None, .. }))
+        | Some(ScienceCommand::Who(_)) => unreachable!(),
         Some(ScienceCommand::Ledger(LedgerArgs { limit, json })) => {
             let val = seam
                 .send_json(
