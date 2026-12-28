@@ -63,7 +63,7 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 17 canonical nouns + 8 universal lifecycle verbs + 5 onboarding/connection verbs (30 total).
+/// 17 canonical nouns + 10 universal lifecycle verbs + 5 onboarding/connection verbs (32 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
@@ -153,7 +153,13 @@ enum Commands {
         command: ConfigCommands,
     },
 
-    // ── 8 Universal Lifecycle Verbs ──────────────────────────────────────────
+    // ── 10 Universal Lifecycle Verbs ─────────────────────────────────────────
+    /// Native polyglot build (Rust, Go, C++, TypeScript, or BuildKit container via `--image`)
+    Build(commands::native_build_test::BuildArgs),
+
+    /// Native polyglot test & spec corpus validator (`cargo-nextest`, `go1.27.1 -race`, `ctest`, `bun test`, HIPs/ZIPs)
+    Test(commands::native_build_test::TestArgs),
+
     /// Execute an application, model, agent, or workload
     Run {
         /// Model ID/alias, project directory, registered app name, script, or image

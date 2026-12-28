@@ -33,6 +33,7 @@ pub mod mcp;
 pub mod memory;
 pub mod model;
 pub mod monitor;
+pub mod native_build_test;
 pub mod native_tools;
 pub mod preview;
 pub mod raw;

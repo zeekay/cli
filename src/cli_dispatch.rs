@@ -60,7 +60,11 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             ConfigCommands::Profile => commands::dev::profile(&config)?,
         },
 
-        // ── 8 Universal Lifecycle Verbs ──────────────────────────────────────
+        // ── 10 Universal Lifecycle Verbs ─────────────────────────────────────
+        Commands::Build(args) => {
+            commands::native_build_test::run_build(&mut config, args).await?
+        }
+        Commands::Test(args) => commands::native_build_test::run_test(args).await?,
         Commands::Run { target, exec, args } => {
             if exec.has_placement_override() {
                 let req = exec.to_request("run", Some(target.clone()), true)?;

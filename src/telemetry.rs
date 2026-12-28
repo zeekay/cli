@@ -125,6 +125,8 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Cloud { .. } => "cloud",
         Commands::Auth { .. } => "auth",
         Commands::Config { .. } => "config",
+        Commands::Build(..) => "build",
+        Commands::Test(..) => "test",
         Commands::Run { .. } => "run",
         Commands::Ps { .. } => "ps",
         Commands::Logs { .. } => "logs",
