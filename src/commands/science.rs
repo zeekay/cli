@@ -583,6 +583,177 @@ pub struct RunCreateArgs {
     pub exec: ExecFlags,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ResolvedAgentAttribution {
+    agent_model: Option<String>,
+    agent_harness: Option<String>,
+    mcp_client: String,
+    experiment_group: Option<String>,
+}
+
+fn first_non_empty_env(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+fn infer_agent_harness_from_env() -> Option<String> {
+    if let Some(h) = first_non_empty_env(&["HANZO_AGENT_HARNESS", "AGENT_HARNESS"]) {
+        return Some(h);
+    }
+    for (env_key, canonical) in [
+        ("CLAUDECODE", "claude-code"),
+        ("CLAUDE_CODE_ENTRYPOINT", "claude-code"),
+        ("CODEX_CI", "codex"),
+        ("CODEX_THREAD_ID", "codex"),
+        ("ANTIGRAVITY_AGENT", "antigravity"),
+        ("ANTIGRAVITY_SESSION_ID", "antigravity"),
+        ("OPENCODE", "opencode"),
+        ("CURSOR_TRACE_ID", "cursor"),
+    ] {
+        if first_non_empty_env(&[env_key]).is_some() {
+            return Some(canonical.to_string());
+        }
+    }
+    None
+}
+
+fn infer_agent_model_from_env() -> Option<String> {
+    first_non_empty_env(&[
+        "HANZO_AGENT_MODEL",
+        "AGENT_MODEL",
+        "ANTHROPIC_MODEL",
+        "OPENAI_MODEL",
+    ])
+}
+
+fn resolve_agent_attribution(
+    agent_model: Option<String>,
+    agent_harness: Option<String>,
+    mcp_client: Option<String>,
+    experiment_group: Option<String>,
+) -> ResolvedAgentAttribution {
+    let model = non_empty_opt(agent_model).or_else(infer_agent_model_from_env);
+    let harness = non_empty_opt(agent_harness).or_else(infer_agent_harness_from_env);
+    let mcp = non_empty_opt(mcp_client)
+        .or_else(|| first_non_empty_env(&["HANZO_MCP_CLIENT"]))
+        .unwrap_or_else(|| format!("hanzo-cli@{}", env!("CARGO_PKG_VERSION")));
+    let group = non_empty_opt(experiment_group)
+        .or_else(|| first_non_empty_env(&["HANZO_EXPERIMENT_GROUP"]));
+    ResolvedAgentAttribution {
+        agent_model: model,
+        agent_harness: harness,
+        mcp_client: mcp,
+        experiment_group: group,
+    }
+}
+
+fn build_scientist_v1_by(
+    agent_model: Option<&str>,
+    agent_harness: Option<&str>,
+    mcp_client: Option<&str>,
+    experiment_group: Option<&str>,
+) -> Option<String> {
+    let model = agent_model.map(str::trim).filter(|s| !s.is_empty());
+    let harness = agent_harness.map(str::trim).filter(|s| !s.is_empty());
+    if model.is_none() && harness.is_none() {
+        return None;
+    }
+    let agent_id = match (harness, model) {
+        (Some(h), Some(m)) => format!("{h}:{m}"),
+        (Some(h), None) => h.to_string(),
+        (None, Some(m)) => format!("agent:{m}"),
+        (None, None) => return None,
+    };
+    let mut obj = Map::new();
+    obj.insert("schema".into(), json!("scientist/v1"));
+    obj.insert("agent_id".into(), json!(agent_id));
+    if let Some(m) = model {
+        obj.insert("model".into(), json!(m));
+        obj.insert("agent_model".into(), json!(m));
+    }
+    if let Some(h) = harness {
+        obj.insert("harness".into(), json!(h));
+        obj.insert("agent_harness".into(), json!(h));
+    }
+    if let Some(c) = mcp_client.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("mcp_client".into(), json!(c));
+    }
+    if let Some(g) = experiment_group.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("experiment_group".into(), json!(g));
+    }
+    if let Some(host) = first_non_empty_env(&["HOSTNAME"]) {
+        obj.insert("machine".into(), json!(host));
+    }
+    Some(Value::Object(obj).to_string())
+}
+
+struct ScienceOperationRecord<'a> {
+    run_id: &'a str,
+    study_id: Option<&'a str>,
+    benchmark_id: Option<&'a str>,
+    candidate_id: Option<&'a str>,
+    attr: &'a ResolvedAgentAttribution,
+    kind: &'a str,
+    surface: &'a str,
+    status: &'a str,
+    summary: Option<String>,
+}
+
+async fn record_science_operation_best_effort(seam: &Seam, rec: ScienceOperationRecord<'_>) {
+    let rid = rec.run_id.trim();
+    if rid.is_empty() {
+        return;
+    }
+    let mut run_ref = Map::new();
+    run_ref.insert("runId".into(), json!(rid));
+    if let Some(s) = rec.study_id.map(str::trim).filter(|s| !s.is_empty()) {
+        run_ref.insert("studyId".into(), json!(s));
+    }
+    if let Some(b) = rec.benchmark_id.map(str::trim).filter(|s| !s.is_empty()) {
+        run_ref.insert("benchmarkId".into(), json!(b));
+    }
+    if let Some(c) = rec.candidate_id.map(str::trim).filter(|s| !s.is_empty()) {
+        run_ref.insert("candidateId".into(), json!(c));
+    }
+    if let Some(ref m) = rec.attr.agent_model {
+        run_ref.insert("agentModel".into(), json!(m));
+    }
+    if let Some(ref h) = rec.attr.agent_harness {
+        run_ref.insert("agentHarness".into(), json!(h));
+    }
+    if !rec.attr.mcp_client.trim().is_empty() {
+        run_ref.insert("mcpClient".into(), json!(rec.attr.mcp_client));
+    }
+    if let Some(ref g) = rec.attr.experiment_group {
+        run_ref.insert("experimentGroup".into(), json!(g));
+    }
+    let mut body = Map::new();
+    body.insert("kind".into(), json!(rec.kind));
+    body.insert("surface".into(), json!(rec.surface));
+    body.insert(
+        "upstreamRef".into(),
+        json!(format!("/v1/research/runs?id={rid}")),
+    );
+    body.insert("runRef".into(), Value::Object(run_ref));
+    body.insert("status".into(), json!(rec.status));
+    if let Some(sum) = rec.summary.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        body.insert("summary".into(), json!(sum));
+    }
+    let _ = seam
+        .send_json(
+            Method::POST,
+            "/v1/science/operations",
+            &[],
+            Some(Value::Object(body)),
+            "record science operation pointer",
+        )
+        .await;
+}
+
 #[derive(Args, Debug, Clone, Default)]
 pub struct DispatchJobArgs {
     /// Workload kind (`build`, `test`, `train`, or `bench`) for `/v1/research/dispatch`
@@ -639,6 +810,18 @@ pub struct DispatchJobArgs {
     /// Bypass duplicate detection and launch a fresh job
     #[arg(long = "force-new")]
     pub force_new: bool,
+    /// Autonomous agent model driving this dispatch (e.g. `claude-opus-4-6`, `gpt-5.2`)
+    #[arg(long = "agent-model")]
+    pub agent_model: Option<String>,
+    /// Agent harness name (e.g. `claude-code`, `codex`, `antigravity`, `hanzo-dev`)
+    #[arg(long = "agent-harness")]
+    pub agent_harness: Option<String>,
+    /// MCP client identifier
+    #[arg(long = "mcp-client")]
+    pub mcp_client: Option<String>,
+    /// Experiment cohort identifier for cross-agent comparison
+    #[arg(long = "experiment-group")]
+    pub experiment_group: Option<String>,
     /// Subscribe to live SSE stream (`/v1/flow/events`) until terminal completion
     #[arg(long)]
     pub wait: bool,
@@ -660,6 +843,10 @@ pub struct GpuQueueDispatchOptions {
     pub namespace: Option<String>,
     pub study_id: Option<String>,
     pub experiment_id: Option<String>,
+    pub agent_model: Option<String>,
+    pub agent_harness: Option<String>,
+    pub mcp_client: Option<String>,
+    pub experiment_group: Option<String>,
     pub idempotency_key: Option<String>,
     pub force_new: bool,
     pub dry_run: bool,
@@ -668,7 +855,7 @@ pub struct GpuQueueDispatchOptions {
     pub reproducibility: Option<runtime::ReproducibilityPin>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResearchDispatchRequest {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -686,6 +873,16 @@ pub struct ResearchDispatchRequest {
     pub timeout_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -764,6 +961,12 @@ impl DispatchJobArgs {
             .ok()
             .flatten()
             .and_then(|p| p.reproducibility_pin(self.exec.model.as_deref(), None));
+        let attr = resolve_agent_attribution(
+            self.agent_model,
+            self.agent_harness,
+            self.mcp_client,
+            self.experiment_group,
+        );
         Ok(GpuQueueDispatchOptions {
             command,
             target,
@@ -776,6 +979,10 @@ impl DispatchJobArgs {
             namespace: non_empty_opt(self.namespace),
             study_id: non_empty_opt(self.study_id),
             experiment_id: non_empty_opt(self.experiment_id),
+            agent_model: attr.agent_model,
+            agent_harness: attr.agent_harness,
+            mcp_client: Some(attr.mcp_client),
+            experiment_group: attr.experiment_group,
             idempotency_key: non_empty_opt(self.idempotency_key),
             force_new: self.force_new,
             dry_run: self.exec.dry_run,
@@ -802,6 +1009,18 @@ impl DispatchJobArgs {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("--command is required for science dispatch"))?
             .to_string();
+        let attr = resolve_agent_attribution(
+            self.agent_model,
+            self.agent_harness,
+            self.mcp_client,
+            self.experiment_group,
+        );
+        let by = build_scientist_v1_by(
+            attr.agent_model.as_deref(),
+            attr.agent_harness.as_deref(),
+            Some(attr.mcp_client.as_str()),
+            attr.experiment_group.as_deref(),
+        );
         let req = ResearchDispatchRequest {
             kind,
             repo: non_empty_opt(self.repo),
@@ -812,6 +1031,11 @@ impl DispatchJobArgs {
             budget_micro_usd: self.budget_micro_usd.or(self.exec.budget_micro_usd()?),
             timeout_seconds: self.timeout_seconds.or(self.exec.timeout_secs()?),
             idempotency_key: non_empty_opt(self.idempotency_key),
+            agent_model: attr.agent_model,
+            agent_harness: attr.agent_harness,
+            mcp_client: Some(attr.mcp_client),
+            experiment_group: attr.experiment_group,
+            by,
         };
         validate_dispatch_request(&req)?;
         Ok(req)
@@ -2719,6 +2943,34 @@ async fn dispatch_single_gpu_activity(
             enriched_input.insert("experiment_id".into(), json!(exp.trim()));
         }
     }
+    if let Some(ref model) = opts.agent_model {
+        if !model.trim().is_empty() {
+            enriched_input.insert("agent_model".into(), json!(model.trim()));
+        }
+    }
+    if let Some(ref harness) = opts.agent_harness {
+        if !harness.trim().is_empty() {
+            enriched_input.insert("agent_harness".into(), json!(harness.trim()));
+        }
+    }
+    if let Some(ref mcp) = opts.mcp_client {
+        if !mcp.trim().is_empty() {
+            enriched_input.insert("mcp_client".into(), json!(mcp.trim()));
+        }
+    }
+    if let Some(ref group) = opts.experiment_group {
+        if !group.trim().is_empty() {
+            enriched_input.insert("experiment_group".into(), json!(group.trim()));
+        }
+    }
+    if let Some(by) = build_scientist_v1_by(
+        opts.agent_model.as_deref(),
+        opts.agent_harness.as_deref(),
+        opts.mcp_client.as_deref(),
+        opts.experiment_group.as_deref(),
+    ) {
+        enriched_input.insert("by".into(), json!(by));
+    }
     if let Some(ref pin) = opts.reproducibility {
         enriched_input.insert("reproducibility".into(), json!(pin));
     }
@@ -2952,6 +3204,37 @@ async fn dispatch_single_gpu_activity(
             .as_deref()
             .unwrap_or(DEFAULT_ACTIVITY_TYPE),
     );
+    let has_science_tracking = opts.study_id.is_some()
+        || opts.experiment_id.is_some()
+        || opts.agent_model.is_some()
+        || opts.agent_harness.is_some()
+        || opts.experiment_group.is_some();
+    if has_science_tracking {
+        let track_attr = ResolvedAgentAttribution {
+            agent_model: opts.agent_model.clone(),
+            agent_harness: opts.agent_harness.clone(),
+            mcp_client: opts
+                .mcp_client
+                .clone()
+                .unwrap_or_else(|| format!("hanzo-cli@{}", env!("CARGO_PKG_VERSION"))),
+            experiment_group: opts.experiment_group.clone(),
+        };
+        record_science_operation_best_effort(
+            seam,
+            ScienceOperationRecord {
+                run_id: &resolved_run,
+                study_id: opts.study_id.as_deref(),
+                benchmark_id: Some(act_type),
+                candidate_id: None,
+                attr: &track_attr,
+                kind: "execute",
+                surface: "/v1/eval",
+                status: "running",
+                summary: Some(format!("dispatched {act_type} to {queue}")),
+            },
+        )
+        .await;
+    }
     Ok(Value::Object(out))
 }
 
@@ -3968,6 +4251,19 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
+            let attr = resolve_agent_attribution(
+                agent_model,
+                agent_harness,
+                mcp_client,
+                experiment_group,
+            );
+            let scientist_by = build_scientist_v1_by(
+                attr.agent_model.as_deref(),
+                attr.agent_harness.as_deref(),
+                Some(attr.mcp_client.as_str()),
+                attr.experiment_group.as_deref(),
+            );
+
             // High-level ergonomic `hanzo science run <target>` (e.g. `hanzo science run satori`)
             if let (Some(tgt), None, None) = (&target_opt, &study_opt, &bench_opt) {
                 crate::commands::science_highlevel::ensure_valid_study_mode(&mode)?;
@@ -3992,6 +4288,10 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         activity_type: Some("research.bench".to_string()),
                         namespace: Some(DEFAULT_JOBS_NAMESPACE.to_string()),
                         study_id: Some(tgt.clone()),
+                        agent_model: attr.agent_model.clone(),
+                        agent_harness: attr.agent_harness.clone(),
+                        mcp_client: Some(attr.mcp_client.clone()),
+                        experiment_group: attr.experiment_group.clone(),
                         idempotency_key: non_empty_opt(idempotency_key),
                         wait: plan.watch && !plan.detach,
                         wait_timeout_seconds: timeout_seconds.or(plan.timeout_secs),
@@ -4026,7 +4326,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     target_opt
                         .clone()
                         .or_else(|| candidate.clone())
-                        .or_else(|| agent_model.clone()),
+                        .or_else(|| attr.agent_model.clone()),
                     false,
                 )?;
                 let (plan, _) = runtime::resolve_placement_live(cfg, &req).await?;
@@ -4034,17 +4334,10 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             }
             let budget_micro_usd = budget_micro_usd.or(exec.budget_micro_usd()?);
             let timeout_seconds = timeout_seconds.or(exec.timeout_secs()?);
-            let env_or = |opt: Option<String>, keys: &[&str]| -> Option<String> {
-                opt.filter(|s| !s.trim().is_empty()).or_else(|| {
-                    keys.iter()
-                        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-                })
-            };
-            let agent_model = env_or(agent_model, &["HANZO_AGENT_MODEL", "AGENT_MODEL"]);
-            let agent_harness = env_or(agent_harness, &["HANZO_AGENT_HARNESS", "AGENT_HARNESS"]);
-            let mcp_client = env_or(mcp_client, &["HANZO_MCP_CLIENT"])
-                .unwrap_or_else(|| format!("hanzo-cli@{}", env!("CARGO_PKG_VERSION")));
-            let experiment_group = env_or(experiment_group, &["HANZO_EXPERIMENT_GROUP"]);
+            let agent_model = attr.agent_model.clone();
+            let agent_harness = attr.agent_harness.clone();
+            let mcp_client = attr.mcp_client.clone();
+            let experiment_group = attr.experiment_group.clone();
 
             let run_id = id.unwrap_or_else(|| {
                 let ts_ms = chrono::Utc::now().timestamp_millis();
@@ -4083,7 +4376,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     ),
                 }
             });
-            let science_body = json!({
+            let mut science_body = json!({
                 "run_id": run_id,
                 "study_id": study,
                 "benchmark_id": benchmark,
@@ -4102,6 +4395,9 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "command": command,
                 "notes": notes,
             });
+            if let Some(ref by) = scientist_by {
+                science_body["by"] = json!(by);
+            }
             let completion = if dispatch {
                 "pending"
             } else if expected_questions > 0 && answered >= expected_questions {
@@ -4109,6 +4405,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
             } else {
                 "partial"
             };
+            let op_status = if dispatch { "running" } else { completion };
             let mut fb_run = json!({
                 "id": run_id,
                 "study": study,
@@ -4120,18 +4417,22 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 "mcp_client": mcp_client,
                 "notes": format!("mode={mode} | {}", notes.unwrap_or_default()),
             });
-            if let Some(c) = candidate {
+            if let Some(ref c) = candidate {
                 fb_run["candidate"] = json!(c);
             }
-            if let Some(m) = agent_model {
+            if let Some(ref m) = agent_model {
                 fb_run["agent_model"] = json!(m);
             }
-            if let Some(h) = agent_harness {
+            if let Some(ref h) = agent_harness {
                 fb_run["agent_harness"] = json!(h);
             }
-            if let Some(g) = experiment_group {
+            if let Some(ref g) = experiment_group {
                 fb_run["experiment_group"] = json!(g);
             }
+            if let Some(ref by) = scientist_by {
+                fb_run["by"] = json!(by);
+            }
+            let candidate_opt = non_empty_opt(candidate);
             if dispatch {
                 let live_token = seam.current_token()?;
                 if confined_science_route(&live_token, "/v1/research/dispatch") {
@@ -4155,6 +4456,11 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         budget_micro_usd,
                         timeout_seconds,
                         idempotency_key: non_empty_opt(idempotency_key),
+                        agent_model: agent_model.clone(),
+                        agent_harness: agent_harness.clone(),
+                        mcp_client: Some(mcp_client.clone()),
+                        experiment_group: experiment_group.clone(),
+                        by: scientist_by.clone(),
                     };
                     let receipt = dispatch_research_job(&seam, &req).await?;
                     let _ = runtime::jobs::record_last_run(
@@ -4163,6 +4469,21 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                         None,
                         "science.run",
                     );
+                    record_science_operation_best_effort(
+                        &seam,
+                        ScienceOperationRecord {
+                            run_id: &receipt.id,
+                            study_id: Some(&study),
+                            benchmark_id: Some(&benchmark),
+                            candidate_id: candidate_opt.as_deref(),
+                            attr: &attr,
+                            kind: "execute",
+                            surface: "/v1/eval",
+                            status: "running",
+                            summary: Some(format!("dispatched research run {}", receipt.id)),
+                        },
+                    )
+                    .await;
                     return emit(&serde_json::to_value(receipt)?, as_json || j);
                 }
                 let val = seam
@@ -4180,6 +4501,21 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     None,
                     "science.run",
                 );
+                record_science_operation_best_effort(
+                    &seam,
+                    ScienceOperationRecord {
+                        run_id: &run_id,
+                        study_id: Some(&study),
+                        benchmark_id: Some(&benchmark),
+                        candidate_id: candidate_opt.as_deref(),
+                        attr: &attr,
+                        kind: "execute",
+                        surface: "/v1/eval",
+                        status: op_status,
+                        summary: None,
+                    },
+                )
+                .await;
                 return emit(&val, as_json || j);
             }
             let fallback_body = json!({ "runs": [fb_run] });
@@ -4201,6 +4537,21 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                 None,
                 "science.run",
             );
+            record_science_operation_best_effort(
+                &seam,
+                ScienceOperationRecord {
+                    run_id: &run_id,
+                    study_id: Some(&study),
+                    benchmark_id: Some(&benchmark),
+                    candidate_id: candidate_opt.as_deref(),
+                    attr: &attr,
+                    kind: "execute",
+                    surface: "/v1/eval",
+                    status: op_status,
+                    summary: None,
+                },
+            )
+            .await;
             emit(&val, as_json || j)
         }
         Some(ScienceCommand::Machines(MachinesArgs {
@@ -4998,6 +5349,7 @@ mod tests {
             budget_micro_usd: Some(500_000),
             timeout_seconds: Some(900),
             idempotency_key: Some("idem-bench-1".to_string()),
+            ..Default::default()
         };
         let receipt = dispatch_research_job(&seam, &req).await.unwrap();
         assert_eq!(receipt.id, "disp-001");
@@ -5498,6 +5850,14 @@ mod tests {
             "runs",
             "--idempotency-key",
             "eval-gpqa-1",
+            "--agent-model",
+            "claude-opus-4-6",
+            "--agent-harness",
+            "antigravity",
+            "--mcp-client",
+            "hanzo-mcp@test",
+            "--experiment-group",
+            "zen7-final",
             "--force-new",
             "--dry-run",
             "--wait",
@@ -5518,6 +5878,10 @@ mod tests {
                 assert_eq!(opts.activity_type.as_deref(), Some("research.bench"));
                 assert_eq!(opts.namespace.as_deref(), Some("runs"));
                 assert_eq!(opts.idempotency_key.as_deref(), Some("eval-gpqa-1"));
+                assert_eq!(opts.agent_model.as_deref(), Some("claude-opus-4-6"));
+                assert_eq!(opts.agent_harness.as_deref(), Some("antigravity"));
+                assert_eq!(opts.mcp_client.as_deref(), Some("hanzo-mcp@test"));
+                assert_eq!(opts.experiment_group.as_deref(), Some("zen7-final"));
                 assert!(opts.force_new);
                 assert!(opts.dry_run);
                 assert!(opts.wait);
@@ -6089,5 +6453,115 @@ mod tests {
         write_artifact_atomic(&out, b"\x00new").unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"\x00new");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn scientist_v1_attribution_matches_cloud_correlate_contract() {
+        let attr = ResolvedAgentAttribution {
+            agent_model: Some("claude-opus-4-6".to_string()),
+            agent_harness: Some("antigravity".to_string()),
+            mcp_client: "hanzo-cli@test".to_string(),
+            experiment_group: Some("zen7-final".to_string()),
+        };
+        let raw = build_scientist_v1_by(
+            attr.agent_model.as_deref(),
+            attr.agent_harness.as_deref(),
+            Some(attr.mcp_client.as_str()),
+            attr.experiment_group.as_deref(),
+        )
+        .expect("scientist/v1 payload must build");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["schema"], json!("scientist/v1"));
+        assert_eq!(parsed["agent_id"], json!("antigravity:claude-opus-4-6"));
+        assert_eq!(parsed["model"], json!("claude-opus-4-6"));
+        assert_eq!(parsed["agent_model"], json!("claude-opus-4-6"));
+        assert_eq!(parsed["harness"], json!("antigravity"));
+        assert_eq!(parsed["agent_harness"], json!("antigravity"));
+        assert_eq!(parsed["experiment_group"], json!("zen7-final"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_job_stamps_scientist_attribution_and_records_science_operation() {
+        let (base_url, reqs) = spawn_mock_dispatch_server(|req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/devices") => (
+                    200,
+                    json!({
+                        "devices": [{
+                            "id": "dgx",
+                            "hostname": "dgx",
+                            "status": "online",
+                            "busy": false,
+                            "memory": "128 GiB",
+                            "gpus": [{"name": "NVIDIA GB10", "memoryTotal": "128 GiB"}]
+                        }]
+                    }),
+                ),
+                ("GET", "/v1/agent/targets") => (200, json!({"targets": []})),
+                ("GET", p) if p.starts_with("/v1/workflow/namespaces/gpu-jobs/activities?") => {
+                    (200, json!({"activities": []}))
+                }
+                ("POST", "/v1/workflow/namespaces/gpu-jobs/activities") => (
+                    200,
+                    json!({
+                        "activityId": req.body["activityId"],
+                        "runId": req.body["runId"],
+                        "status": "ACTIVITY_TASK_STATE_SCHEDULED",
+                        "taskQueue": req.body["taskQueue"]
+                    }),
+                ),
+                ("POST", "/v1/science/operations") => (201, json!({"id": "sciop_test"})),
+                _ => (404, json!({"error": "not found"})),
+            }
+        })
+        .await;
+
+        let seam = Seam::for_http_test(&base_url, "test-token", None);
+        let opts = GpuQueueDispatchOptions {
+            command: "hanzo-gate run-suite --target nvfp4".to_string(),
+            target: Some("dgx".to_string()),
+            study_id: Some("zen7-final-v1".to_string()),
+            experiment_id: Some("exp-nvfp4-1".to_string()),
+            agent_model: Some("claude-opus-4-6".to_string()),
+            agent_harness: Some("antigravity".to_string()),
+            mcp_client: Some("hanzo-mcp@test".to_string()),
+            experiment_group: Some("zen7-release".to_string()),
+            ..Default::default()
+        };
+        let dispatched = dispatch_gpu_queue(&seam, &opts).await.unwrap();
+        assert_eq!(dispatched["machine"], json!("dgx"));
+
+        let log = reqs.lock().unwrap();
+        let wf_post = log
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/v1/workflow/namespaces/gpu-jobs/activities")
+            .expect("workflow post");
+        assert_eq!(wf_post.body["input"]["agent_model"], json!("claude-opus-4-6"));
+        assert_eq!(wf_post.body["input"]["agent_harness"], json!("antigravity"));
+        assert_eq!(wf_post.body["input"]["experiment_group"], json!("zen7-release"));
+        let by_val: Value =
+            serde_json::from_str(wf_post.body["input"]["by"].as_str().unwrap()).unwrap();
+        assert_eq!(by_val["schema"], json!("scientist/v1"));
+
+        let op_post = log
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/v1/science/operations")
+            .expect("science operation post");
+        assert_eq!(op_post.body["kind"], json!("execute"));
+        assert_eq!(op_post.body["surface"], json!("/v1/eval"));
+        assert_eq!(op_post.body["status"], json!("running"));
+        assert_eq!(op_post.body["runRef"]["studyId"], json!("zen7-final-v1"));
+        assert_eq!(
+            op_post.body["runRef"]["agentModel"],
+            json!("claude-opus-4-6")
+        );
+        assert_eq!(
+            op_post.body["runRef"]["agentHarness"],
+            json!("antigravity")
+        );
+        assert_eq!(
+            op_post.body["runRef"]["experimentGroup"],
+            json!("zen7-release")
+        );
     }
 }
