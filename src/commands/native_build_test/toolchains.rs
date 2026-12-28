@@ -388,17 +388,24 @@ pub(super) fn build_ts(root: &Path, args: &BuildArgs, git_sha: Option<String>) -
         .map(|p| root.join(p))
         .find(|p| p.is_file());
 
-    let (toolchain, mut cmd) = if !custom_framework_build && which::which("bun").is_ok() && direct_entry.is_some() {
+    let (toolchain, mut cmd) = if let Some(entry) =
+        (!custom_framework_build && which::which("bun").is_ok())
+            .then_some(direct_entry.as_ref())
+            .flatten()
+    {
         let mut c = Command::new("bun");
         c.current_dir(root)
             .arg("build")
-            .arg(direct_entry.as_ref().unwrap())
+            .arg(entry)
             .args(["--outdir", "dist"]);
         ("bun-build", c)
-    } else if !custom_framework_build && which::which("esbuild").is_ok() && direct_entry.is_some() {
+    } else if let Some(entry) = (!custom_framework_build && which::which("esbuild").is_ok())
+        .then_some(direct_entry.as_ref())
+        .flatten()
+    {
         let mut c = Command::new("esbuild");
         c.current_dir(root)
-            .arg(direct_entry.as_ref().unwrap())
+            .arg(entry)
             .args(["--bundle", "--outdir=dist"]);
         ("esbuild", c)
     } else if which::which("pnpm").is_ok() {

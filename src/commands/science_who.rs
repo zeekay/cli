@@ -2,8 +2,8 @@
 //! computers, GPU queue & schedules, attribution health %, and newest runs.
 //!
 //! Works with zero environment variables out of the box:
-//! - Queries Cloud concurrently (`/v1/fleet/workers`, `/v1/flow/namespaces/runs/activities`,
-//!   `/v1/flow/namespaces/runs/schedules`, `/v1/research/scientists/live`,
+//! - Queries Cloud concurrently (`/v1/fleet/workers`, `/v1/workflow/namespaces/runs/activities`,
+//!   `/v1/workflow/namespaces/runs/schedules`, `/v1/research/scientists/live`,
 //!   `/v1/science/correlate`, `/v1/science/runs`).
 //! - Gracefully handles 404 on `/v1/research/scientists/live` and offline/signed-out
 //!   states by falling back to local host process + `:36900` engine detection.
@@ -1332,14 +1332,14 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
             fetch_fleet_raw(s),
             s.send_json(
                 Method::GET,
-                "/v1/flow/namespaces/runs/activities",
+                "/v1/workflow/namespaces/runs/activities",
                 &jobs_q,
                 None,
                 "list gpu queue jobs",
             ),
             s.send_json(
                 Method::GET,
-                "/v1/flow/namespaces/runs/schedules",
+                "/v1/workflow/namespaces/runs/schedules",
                 &[],
                 None,
                 "list gpu schedules",
