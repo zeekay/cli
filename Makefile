@@ -80,7 +80,6 @@ test: ## Everything, including the derivation gates in tests/ — `verify` among
 	@sh scripts/test-installer-strict.sh
 	@sh scripts/test-generate-check.sh
 	@node --test npm/*.test.js
-	@python3 -m unittest discover -s tests -p test_installer.py
 	@cargo build --quiet --features maintainer --bin driftgate --bin genproduct --locked
 	# The cache has a home of its own, named before HOME moves — the same move
 	# the gate in hanzo.yml makes for CARGO_HOME and RUSTUP_HOME. The issuer

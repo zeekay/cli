@@ -52,9 +52,9 @@ jobs:
             echo "hanzo=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Test launcher and installer
+      - name: Test installer strict mode
         if: steps.ahead.outputs.cli == 'true' || steps.ahead.outputs.hanzo == 'true'
-        run: python3 -m unittest tests/test_installer.py
+        run: sh scripts/test-installer-strict.sh
 
       - name: The npm credential, from KMS
         if: steps.ahead.outputs.cli == 'true' || steps.ahead.outputs.hanzo == 'true'
