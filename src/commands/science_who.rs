@@ -500,6 +500,7 @@ pub fn parse_local_ps_agents(
     out
 }
 
+#[cfg(target_os = "macos")]
 fn parse_lsof_cwds(stdout: &str) -> HashMap<u32, String> {
     let mut map = HashMap::new();
     let mut current_pid: Option<u32> = None;
