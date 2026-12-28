@@ -123,8 +123,10 @@ sha3 = "0.10"                                             # Keccak-256 for EVM a
 
 [dev-dependencies]
 assert_cmd = "2.0"
+futures-util = "0.3"
 predicates = "3.1"
 libc = "0.2"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 
 # Gen consumes `hanzo-client` from this repository by pinned commit. Building
 # here, that git source IS `crates/client`, so it resolves to the path and one

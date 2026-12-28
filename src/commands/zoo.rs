@@ -1,7 +1,7 @@
 //! `hanzo zoo` — pure-Rust CLI for the Global AI Zoo (`/v1/zoo/*`) covering
 //! all 10 canonical AI species (`zen` 1–8, `kai`, `enso`, `sekai`, `jin`,
 //! `satori`, `zoo`, `search`, `guard`, `agents`), durable status management,
-//! and zero-polling event-driven SSE streaming.
+//! and native binary ZAP v2 realtime streaming (`/v1/zap` & `/v1/ws`).
 
 use std::io::Write;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use hanzo_client::zoo_types::{
     ClaimLeaseRequest, CommonsQuery, ConfirmAuditRequest, DatasetsQuery, FamiliesQuery,
     MemoryBanksQuery, ModelsQuery, PostUpdateRequest, RecordAuditRequest, ReleaseIndexQuery,
     ReleaseLeaseRequest, RenewLeaseRequest, RunsQuery, ScopeQuery, UpdateGenerationRequest,
-    UpdatesQuery, ZooSseParser, ZooStreamQuery,
+    UpdatesQuery, ZooStreamQuery,
 };
 use hanzo_client::{Http, ZooClient};
 use serde::Serialize;
@@ -25,6 +25,10 @@ use crate::iam::paths::DEFAULT_BRAND;
 #[cfg(test)]
 #[path = "zoo_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "zoo_stream_tests.rs"]
+mod stream_tests;
 
 const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -249,14 +253,24 @@ pub(crate) async fn execute(
             let res = client.health().await?;
             emit(&res, as_json, zoo_render::render_health, out)?;
         }
-        ZooCommand::Stream { species, family } => {
+        ZooCommand::Stream {
+            species,
+            family,
+            cursor,
+            replay_once,
+        } => {
             let query = ZooStreamQuery {
                 species,
                 family,
                 org,
                 include_private,
+                cursor,
             };
-            stream_to_writer(client, &query, as_json, out).await?;
+            if replay_once {
+                replay_to_writer(client, &query, as_json, out).await?;
+            } else {
+                stream_to_writer(client, &query, as_json, out).await?;
+            }
         }
         ZooCommand::Dashboard { open } => {
             let url = client.dashboard_url();
@@ -471,49 +485,53 @@ pub(crate) async fn execute(
     Ok(())
 }
 
-/// True event-driven SSE stream over HTTP (`GET /v1/zoo/stream`) until EOF or Ctrl-C.
-/// Zero polling, zero sleep.
+/// One-shot binary `POST /v1/zap` (`0x0010` Subscribe) cursor replay catch-up.
+pub(crate) async fn replay_to_writer(
+    client: &ZooClient<Http>,
+    query: &ZooStreamQuery,
+    as_json: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let replay = client.subscribe_zap_replay(query).await?;
+    if replay.events.is_empty() && !as_json {
+        writeln!(
+            out,
+            "[zap replay] topic={} sub_id={} latest_seq={} (0 events)",
+            replay.topic, replay.sub_id, replay.latest_seq
+        )?;
+        out.flush()?;
+        return Ok(());
+    }
+    for ev in &replay.events {
+        writeln!(out, "{}", zoo_render::render_zap_event(ev, as_json))?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// Full-duplex binary ZAP v2 WebSocket stream (`GET /v1/ws`) until EOF or Ctrl-C.
+/// Zero polling, zero sleep; tracks durable `seq` cursor and acks each event (`0x0012`).
 pub(crate) async fn stream_to_writer(
     client: &ZooClient<Http>,
     query: &ZooStreamQuery,
     as_json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
-    let mut resp = client.open_stream(query, STREAM_CONNECT_TIMEOUT).await?;
-    let mut parser = ZooSseParser::default();
-    let mut buf = String::new();
+    let mut stream = client.open_zap_stream(query, STREAM_CONNECT_TIMEOUT).await?;
 
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                let _ = stream.close().await;
                 break;
             }
-            chunk = resp.chunk() => {
-                match chunk.context("reading Zoo SSE chunk")? {
-                    Some(bytes) => {
-                        buf.push_str(&String::from_utf8_lossy(&bytes));
-                        while let Some(nl) = buf.find('\n') {
-                            let line = buf[..nl].to_string();
-                            buf.drain(..=nl);
-                            if let Some(ev) = parser.feed_line(&line) {
-                                writeln!(out, "{}", zoo_render::render_sse_event(&ev, as_json))?;
-                                out.flush()?;
-                            }
-                        }
+            next = stream.next_event() => {
+                match next.context("reading Zoo ZAP v2 event")? {
+                    Some(ev) => {
+                        writeln!(out, "{}", zoo_render::render_zap_event(&ev, as_json))?;
+                        out.flush()?;
                     }
-                    None => {
-                        if !buf.is_empty() {
-                            if let Some(ev) = parser.feed_line(&buf) {
-                                writeln!(out, "{}", zoo_render::render_sse_event(&ev, as_json))?;
-                                out.flush()?;
-                            }
-                        }
-                        if let Some(ev) = parser.flush() {
-                            writeln!(out, "{}", zoo_render::render_sse_event(&ev, as_json))?;
-                            out.flush()?;
-                        }
-                        break;
-                    }
+                    None => break,
                 }
             }
         }

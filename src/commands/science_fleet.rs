@@ -1310,9 +1310,8 @@ mod tests {
                         .map(|v| serde_json::to_string(&v).unwrap())
                         .unwrap_or_default();
                     let resp = if status == 204 {
-                        format!(
-                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        )
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
                     } else {
                         format!(
                             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",

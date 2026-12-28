@@ -1,9 +1,14 @@
-//! Comprehensive unit + mock HTTP/SSE tests for `hanzo zoo` CLI & `ZooClient`.
+//! Comprehensive unit + mock HTTP/ZAP/WebSocket tests for `hanzo zoo` CLI & `ZooClient`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use clap::Parser;
+use hanzo_client::zap::router_request_parts;
+use hanzo_client::zoo_zap::{
+    encode_event_push, encode_length_prefixed_envelopes, encode_zap_response, METHOD_SUBSCRIBE,
+    ZAP_CONTENT_TYPE,
+};
 use hanzo_client::ZooClient;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,6 +24,7 @@ struct CapturedRequest {
     target: String,
     headers: HashMap<String, String>,
     body: String,
+    raw_body: Vec<u8>,
 }
 
 async fn read_http_request(stream: &mut tokio::net::TcpStream) -> CapturedRequest {
@@ -65,6 +71,7 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> CapturedReques
         target,
         headers,
         body: String::from_utf8_lossy(&body_bytes).to_string(),
+        raw_body: body_bytes,
     }
 }
 
@@ -83,17 +90,52 @@ async fn spawn_zoo_mock(
             };
             let req = read_http_request(&mut stream).await;
             let path = req.target.split('?').next().unwrap_or("");
-            let (ct, body) = mock_route(&req.method, path);
+            let (ct, body) = if req.method == "POST" && path == "/v1/zap" {
+                mock_zap_replay(&req.raw_body)
+            } else {
+                let (ct, text) = mock_route(&req.method, path);
+                (ct, text.into_bytes())
+            };
             seen_bg.lock().unwrap().push(req);
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
             let _ = stream.shutdown().await;
         }
     });
     (format!("http://127.0.0.1:{}", addr.port()), seen)
+}
+
+fn mock_zap_replay(req_bytes: &[u8]) -> (&'static str, Vec<u8>) {
+    let (method, promise, _cap, payload) = router_request_parts(req_bytes).unwrap();
+    assert_eq!(method, METHOD_SUBSCRIBE);
+    let sub_id = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+    let mut ack = [0u8; 13];
+    ack[0] = 1;
+    ack[1..5].copy_from_slice(&sub_id.to_le_bytes());
+    ack[5..13].copy_from_slice(&107u64.to_le_bytes());
+    let ack_env = encode_zap_response(200, promise, &ack);
+    let p1 = encode_event_push(
+        106,
+        sub_id,
+        "t-hanzo-zoo.private",
+        br#"{"event":"audit_updated","org":"hanzo","family":"zen","species":"zen","generation":"zen7","visibility":"private","timestamp":"2026-12-28T01:00:00Z","data":{"artifact":"ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF","confirmed":false}}"#,
+    );
+    let p2 = encode_event_push(
+        107,
+        sub_id,
+        "t-hanzo-zoo.private",
+        br#"{"event":"audit_confirmed","org":"hanzo","family":"zen","species":"zen","generation":"zen7","visibility":"private","timestamp":"2026-12-28T01:00:01Z","data":{"artifact":"ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF","confirmed":true}}"#,
+    );
+    let e1 = encode_zap_response(200, promise, &p1);
+    let e2 = encode_zap_response(200, promise, &p2);
+    (
+        ZAP_CONTENT_TYPE,
+        encode_length_prefixed_envelopes(&[&ack_env, &e1, &e2]),
+    )
 }
 
 fn sample_generation() -> Value {
@@ -164,7 +206,8 @@ fn mock_route(method: &str, path: &str) -> (&'static str, String) {
                 "satori_milestones": [{"id": "M0", "title": "Foundation", "status": "verified", "evidence_runs": 4, "study_ids": ["s1"], "summary": "ok"}],
                 "federated": {"mode": "spec_and_reference", "recorded_rounds": 0, "specs": ["ZIP-0410", "ZIP-0423"], "governance_url": "https://zips.zoo.ngo"},
                 "memory_banks": {"total": 2, "public_count": 2, "endpoint": "/v1/zoo/memory-banks", "commons_total": 5, "commons_public": 4, "commons_endpoint": "/v1/zoo/commons", "marketplace_url": "https://zoo.network"},
-                "chain": {"status": "live", "zoo_chain_id": 200200, "zoo_height": 1001, "zoo_has_quorum": true, "hanzo_chain_id": 36963, "hanzo_height": 2002, "hanzo_has_quorum": true, "qchain_height": 3003, "quasar_has_quorum": true}
+                "chain": {"status": "live", "zoo_chain_id": 200200, "zoo_height": 1001, "zoo_has_quorum": true, "hanzo_chain_id": 36963, "hanzo_height": 2002, "hanzo_has_quorum": true, "qchain_height": 3003, "quasar_has_quorum": true},
+                "realtime": {"protocol": "zap", "endpoint": "/v1/zap", "ws_endpoint": "/v1/ws", "subjects": {"public": "t-hanzo-zoo.public", "private": "t-hanzo-zoo.private"}}
             })
             .to_string(),
         ),
@@ -566,35 +609,6 @@ fn mock_route(method: &str, path: &str) -> (&'static str, String) {
             })
             .to_string(),
         ),
-        ("GET", "/v1/zoo/stream") => (
-            "text/event-stream",
-            concat!(
-                "event: snapshot\n",
-                "data: {\"visibility\":\"private_included\",\"families\":[{\"id\":\"zen\"}],\"updates\":[]}\n\n",
-                "id: 101\n",
-                "event: generation_updated\n",
-                "data: {\"id\":\"zen7\",\"species\":\"zen\",\"stage\":\"public\",\"gate\":{\"bf16_gates_passed\":12,\"quant_gates_passed\":12,\"gate_total\":12}}\n\n",
-                "id: 102\n",
-                "event: status_update\n",
-                "data: {\"id\":\"u9\",\"species\":\"zen\",\"generation\":\"zen7\",\"kind\":\"release\",\"title\":\"Zen 7 GA\"}\n\n",
-                "id: 103\n",
-                "event: lease_claimed\n",
-                "data: {\"species\":\"zen\",\"generation\":\"zen7\",\"holder\":\"worker-1\",\"fencing_token\":8,\"track\":\"ptq1_0\"}\n\n",
-                "id: 104\n",
-                "event: lease_renewed\n",
-                "data: {\"species\":\"zen\",\"generation\":\"zen7\",\"holder\":\"worker-1\",\"fencing_token\":8,\"track\":\"ptq1_0\"}\n\n",
-                "id: 105\n",
-                "event: lease_released\n",
-                "data: {\"species\":\"zen\",\"generation\":\"zen7\",\"holder\":\"worker-1\",\"fencing_token\":8,\"track\":\"ptq1_0\"}\n\n",
-                "id: 106\n",
-                "event: audit_updated\n",
-                "data: {\"species\":\"zen\",\"generation\":\"zen7\",\"artifact\":\"ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF\",\"confirmed\":false}\n\n",
-                "id: 107\n",
-                "event: audit_confirmed\n",
-                "data: {\"species\":\"zen\",\"generation\":\"zen7\",\"artifact\":\"ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF\",\"confirmed\":true}\n\n"
-            )
-            .to_string(),
-        ),
         _ => panic!("unexpected mock request: {method} {path}"),
     }
 }
@@ -631,7 +645,7 @@ fn parses_all_18_zoo_subcommands_and_global_flags() {
         &["hanzo", "zoo", "federated"],
         &["hanzo", "zoo", "chain"],
         &["hanzo", "zoo", "health"],
-        &["hanzo", "zoo", "stream", "--org", "hanzo", "--include-private", "--json"],
+        &["hanzo", "zoo", "stream", "--org", "hanzo", "--include-private", "--cursor", "100", "--replay-once", "--json"],
         &["hanzo", "zoo", "dashboard", "--open"],
         &[
             "hanzo", "zoo", "update-gen", "zen", "zen7",
@@ -725,15 +739,15 @@ fn parses_all_18_zoo_subcommands_and_global_flags() {
 }
 
 #[tokio::test]
-async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
-    // 25 HTTP requests (dashboard makes 0 HTTP requests).
+async fn end_to_end_cli_executes_every_read_write_and_zap_replay_endpoint() {
+    // 25 HTTP requests including binary POST /v1/zap replay (dashboard makes 0 HTTP requests).
     let (base, seen) = spawn_zoo_mock(25).await;
     let client = ZooClient::with_token("bearer-xyz")
         .base(&base)
         .org("hanzo");
 
     let invocations: Vec<(&[&str], &str)> = vec![
-        (&["hanzo", "zoo", "overview"], "Global AI Zoo Overview"),
+        (&["hanzo", "zoo", "overview"], "Realtime: zap (/v1/zap, /v1/ws)"),
         (&["hanzo", "zoo", "families", "--species", "zen", "--query", "moe", "--include-private"], "Global AI Species"),
         (&["hanzo", "zoo", "family", "zen"], "worker-dgx-1#7"),
         (&["hanzo", "zoo", "gen", "zen", "zen7"], "Active Lease: holder=worker-dgx-1"),
@@ -832,7 +846,7 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
             ],
             "Audit CONFIRMED",
         ),
-        (&["hanzo", "zoo", "stream", "--org", "hanzo", "--include-private"], "[audit_confirmed #107]"),
+        (&["hanzo", "zoo", "stream", "--org", "hanzo", "--include-private", "--cursor", "105", "--replay-once"], "[audit_confirmed #107]"),
     ];
 
     for (argv, expect_substr) in invocations {
@@ -937,11 +951,15 @@ async fn end_to_end_cli_executes_every_read_write_and_sse_endpoint() {
     assert_eq!(confirm_body["artifact"], json!("ptq1_0:zenlm/zen7-mini-35b-a3b-GGUF"));
     assert_eq!(confirm_body["note"], json!("Sign-off complete"));
 
-    // Verify SSE stream request headers & query.
-    assert_eq!(reqs[24].method, "GET");
-    assert_eq!(reqs[24].target, "/v1/zoo/stream?org=hanzo&include_private=true");
+    // Verify binary POST /v1/zap replay request headers & Subscribe payload.
+    assert_eq!(reqs[24].method, "POST");
+    assert_eq!(reqs[24].target, "/v1/zap");
     assert_eq!(
-        reqs[24].headers.get("accept").map(String::as_str),
-        Some("text/event-stream")
+        reqs[24].headers.get("content-type").map(String::as_str),
+        Some(ZAP_CONTENT_TYPE)
     );
+    let (m, _p, cap, pay) = router_request_parts(&reqs[24].raw_body).unwrap();
+    assert_eq!(m, METHOD_SUBSCRIBE);
+    assert_eq!(cap, b"bearer-xyz");
+    assert_eq!(u64::from_le_bytes(pay[5..13].try_into().unwrap()), 105);
 }

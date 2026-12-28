@@ -41,6 +41,7 @@ pub mod zoo;
 pub mod zoo_catalog_types;
 pub mod zoo_lease_types;
 pub mod zoo_types;
+pub mod zoo_zap;
 
 use std::sync::Arc;
 
@@ -56,6 +57,7 @@ pub use crate::http::{
 pub use crate::result::{Approval, Outcome};
 pub use crate::zap::ZapClient;
 pub use crate::zoo::ZooClient;
+pub use crate::zoo_zap::{ZooZapReplay, ZooZapStream};
 
 /// Where the platform answers.
 pub const API: &str = "https://api.hanzo.ai";

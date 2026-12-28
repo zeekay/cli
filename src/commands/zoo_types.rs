@@ -249,7 +249,7 @@ pub enum ZooCommand {
     /// Liveness & upstream readiness of `/v1/zoo` (`GET /v1/zoo/health`)
     Health,
 
-    /// Stream live SSE events (`snapshot`, `generation_updated`, `status_update`) from `GET /v1/zoo/stream` (zero polling)
+    /// Stream live binary ZAP v2 Zoo events over `/v1/ws`, or one-shot cursor replay over `POST /v1/zap` (zero polling)
     Stream {
         /// Optional species filter
         #[arg(long, value_name = "SPECIES")]
@@ -257,6 +257,12 @@ pub enum ZooCommand {
         /// Optional family filter
         #[arg(long, value_name = "FAMILY")]
         family: Option<String>,
+        /// Durable bus sequence cursor to resume/replay from (`0` = live tail)
+        #[arg(long, value_name = "SEQ", default_value_t = 0)]
+        cursor: u64,
+        /// Perform one-shot binary `POST /v1/zap` cursor replay catch-up and exit
+        #[arg(long = "replay-once")]
+        replay_once: bool,
     },
 
     /// Print the canonical interactive Zoo Dashboard URL (`GET /v1/zoo/dashboard`), optionally opening it

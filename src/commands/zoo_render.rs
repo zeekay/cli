@@ -5,7 +5,7 @@ use hanzo_client::zoo_types::{
     AuditOut, ChainOut, CommonsArtifact, CommonsOut, DatasetsOut, FamiliesOut, FamilyDetailOut,
     FederatedOut, GenerationDetailOut, GenerationLease, GenerationRecord, HealthOut, LeaseOut,
     MemoryBank, MemoryBanksOut, ModelDetailOut, ModelsOut, OverviewOut, PostUpdateOut,
-    ReleaseAuditRecord, ReleaseIndexOut, RunsOut, UpdatesOut, ZooSseEvent,
+    ReleaseAuditRecord, ReleaseIndexOut, RunsOut, UpdatesOut, ZooZapEvent,
 };
 use serde_json::Value;
 
@@ -113,6 +113,16 @@ pub fn render_overview(ov: &OverviewOut) -> String {
         ov.chain.qchain_height,
         ov.chain.quasar_has_quorum
     ));
+    if !ov.realtime.protocol.is_empty() {
+        out.push_str(&format!(
+            "  Realtime: {} ({}, {}) | public={} private={}\n",
+            ov.realtime.protocol,
+            dash_if_empty(&ov.realtime.endpoint),
+            dash_if_empty(&ov.realtime.ws_endpoint),
+            dash_if_empty(&ov.realtime.subjects.public),
+            dash_if_empty(&ov.realtime.subjects.private)
+        ));
+    }
     if !ov.models.by_family.is_empty() {
         out.push('\n');
         let rows: Vec<Vec<String>> = ov
@@ -906,60 +916,51 @@ pub fn render_audit(out: &AuditOut) -> String {
     )
 }
 
-pub fn render_sse_event(ev: &ZooSseEvent, as_json: bool) -> String {
+pub fn render_zap_event(ev: &ZooZapEvent, as_json: bool) -> String {
     if as_json {
-        return serde_json::to_string(&serde_json::json!({
-            "event": ev.event,
-            "id": ev.id,
-            "data": ev.data,
-        }))
-        .unwrap_or_else(|_| ev.raw_data.clone());
+        return serde_json::to_string(ev).unwrap_or_else(|_| ev.raw_payload.clone());
     }
-    let id_part = ev
-        .id
-        .as_deref()
-        .map(|i| format!(" #{i}"))
-        .unwrap_or_default();
+    let seq_part = format!(" #{}", ev.seq);
+    let sp = if !ev.species.is_empty() {
+        ev.species.as_str()
+    } else if !ev.family.is_empty() {
+        ev.family.as_str()
+    } else {
+        ev.data["species"]
+            .as_str()
+            .or_else(|| ev.data["family"].as_str())
+            .unwrap_or("-")
+    };
+    let gen = if !ev.generation.is_empty() {
+        ev.generation.as_str()
+    } else {
+        ev.data["generation"]
+            .as_str()
+            .or_else(|| ev.data["id"].as_str())
+            .unwrap_or("-")
+    };
     match ev.event.as_str() {
         "snapshot" => {
-            let vis = ev.data["visibility"].as_str().unwrap_or("public");
-            let fam_count = ev.data["families"]
-                .as_array()
-                .map(Vec::len)
-                .unwrap_or(0);
+            let vis = ev.data["visibility"].as_str().unwrap_or(&ev.visibility);
+            let fam_count = ev.data["families"].as_array().map(Vec::len).unwrap_or(0);
             let upd_count = ev.data["updates"].as_array().map(Vec::len).unwrap_or(0);
-            format!("[snapshot{id_part}] visibility={vis} species={fam_count} updates={upd_count}")
+            format!("[snapshot{seq_part}] visibility={vis} species={fam_count} updates={upd_count}")
         }
         "generation_updated" => {
-            let sp = ev.data["species"]
-                .as_str()
-                .or_else(|| ev.data["family"].as_str())
-                .unwrap_or("-");
-            let id = ev.data["id"].as_str().unwrap_or("-");
             let stage = ev.data["stage"].as_str().unwrap_or("-");
             let bf16 = ev.data["gate"]["bf16_gates_passed"].as_i64().unwrap_or(0);
             let quant = ev.data["gate"]["quant_gates_passed"].as_i64().unwrap_or(0);
             let total = ev.data["gate"]["gate_total"].as_i64().unwrap_or(12);
             format!(
-                "[generation_updated{id_part}] {sp}/{id} stage={stage} gates=BF16:{bf16}/{total},Q:{quant}/{total}"
+                "[generation_updated{seq_part}] {sp}/{gen} stage={stage} gates=BF16:{bf16}/{total},Q:{quant}/{total}"
             )
         }
-        "status_update" => {
-            let sp = ev.data["species"]
-                .as_str()
-                .or_else(|| ev.data["family"].as_str())
-                .unwrap_or("-");
-            let gen = ev.data["generation"].as_str().unwrap_or("-");
+        "status_update" | "update_posted" => {
             let kind = ev.data["kind"].as_str().unwrap_or("note");
             let title = ev.data["title"].as_str().unwrap_or("");
-            format!("[status_update{id_part}] {sp}/{gen} ({kind}) {title}")
+            format!("[{}{seq_part}] {sp}/{gen} ({kind}) {title}", ev.event)
         }
         "lease_claimed" | "lease_renewed" | "lease_released" => {
-            let sp = ev.data["species"]
-                .as_str()
-                .or_else(|| ev.data["family"].as_str())
-                .unwrap_or("-");
-            let gen = ev.data["generation"].as_str().unwrap_or("-");
             let holder = ev.data["holder"].as_str().unwrap_or("-");
             let token = ev.data["fencing_token"].as_u64().unwrap_or(0);
             let track = ev.data["track"].as_str().unwrap_or("");
@@ -968,24 +969,13 @@ pub fn render_sse_event(ev: &ZooSseEvent, as_json: bool) -> String {
             } else {
                 format!(" track={track}")
             };
-            format!(
-                "[{}{id_part}] {sp}/{gen} holder={holder} token=#{token}{track_part}",
-                ev.event
-            )
+            format!("[{}{seq_part}] {sp}/{gen} holder={holder} token=#{token}{track_part}", ev.event)
         }
         "audit_updated" | "audit_confirmed" => {
-            let sp = ev.data["species"]
-                .as_str()
-                .or_else(|| ev.data["family"].as_str())
-                .unwrap_or("-");
-            let gen = ev.data["generation"].as_str().unwrap_or("-");
             let artifact = ev.data["artifact"].as_str().unwrap_or("-");
             let confirmed = ev.data["confirmed"].as_bool().unwrap_or(false);
-            format!(
-                "[{}{id_part}] {sp}/{gen} artifact={artifact} confirmed={confirmed}",
-                ev.event
-            )
+            format!("[{}{seq_part}] {sp}/{gen} artifact={artifact} confirmed={confirmed}", ev.event)
         }
-        other => format!("[{other}{id_part}] {}", ev.raw_data),
+        other => format!("[{other}{seq_part}] {}", ev.raw_payload),
     }
 }

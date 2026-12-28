@@ -98,7 +98,7 @@ enum Commands {
     /// Experiments, benchmarks, research artifacts, evals, and reproducibility
     Science(commands::science::ScienceArgs),
 
-    /// Global AI Zoo species registry, generations, 12/12 gates, updates, and live SSE (`/v1/zoo/*`)
+    /// Global AI Zoo species registry, generations, 12/12 gates, updates, and live ZAP v2 streaming (`/v1/zoo/*`, `/v1/zap`, `/v1/ws`)
     Zoo(commands::zoo_types::ZooArgs),
 
     /// Models, weights, training, distillation, editing, continual learning, and inference

@@ -3,8 +3,8 @@
 //! `jin`, `satori`, `zoo`, `search`, `guard`, `agents`).
 //!
 //! Supports both anonymous public reads and authenticated Bearer + `X-Org-Id`
-//! reads/writes, loopback `.no_proxy()`, and true zero-polling streaming SSE
-//! over `GET /v1/zoo/stream`.
+//! reads/writes, loopback `.no_proxy()`, and native binary ZAP v2 realtime
+//! subscriptions over `POST /v1/zap` (cursor replay) and `GET /v1/ws` (full-duplex).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::Error;
-use crate::http::{tls_builder, Http, Method, Request, Transport};
+use crate::http::{Http, Method, Request, Transport};
 use crate::zoo_types::{
     AuditOut, ChainOut, ClaimLeaseRequest, CommonsArtifact, CommonsOut, CommonsQuery,
     ConfirmAuditRequest, DatasetsOut, DatasetsQuery, FamiliesOut, FamiliesQuery, FamilyDetailOut,
@@ -21,8 +21,9 @@ use crate::zoo_types::{
     MemoryBanksQuery, ModelDetailOut, ModelsOut, ModelsQuery, OverviewOut, PostUpdateOut,
     PostUpdateRequest, RecordAuditRequest, ReleaseIndexOut, ReleaseIndexQuery, ReleaseLeaseRequest,
     RenewLeaseRequest, RunsOut, RunsQuery, ScopeQuery, UpdateGenerationRequest, UpdatesOut,
-    UpdatesQuery, ZooSseEvent, ZooSseParser, ZooStreamQuery,
+    UpdatesQuery, ZooHomeOut, ZooStreamQuery, ZooZapEvent,
 };
+use crate::zoo_zap::{self, ZooZapReplay, ZooZapStream};
 use crate::API;
 
 /// Typed client for all `/v1/zoo/*` endpoints.
@@ -57,89 +58,60 @@ impl ZooClient<Http> {
         self
     }
 
-    /// Open a live event-driven SSE stream (`GET /v1/zoo/stream`) with zero
-    /// polling. Returns the underlying streaming [`reqwest::Response`] once the
-    /// server answers `2xx`.
-    pub async fn open_stream(
+    /// Perform one-shot binary `POST /v1/zap` (`0x0010` Subscribe) cursor replay
+    /// catch-up from `query.cursor`, returning the server's `latest_seq` and all
+    /// replayed events matching `query`.
+    pub async fn subscribe_zap_replay(&self, query: &ZooStreamQuery) -> Result<ZooZapReplay, Error> {
+        self.subscribe_zap_replay_with_timeout(query, Duration::from_secs(30))
+            .await
+    }
+
+    /// Perform one-shot binary `POST /v1/zap` (`0x0010` Subscribe) cursor replay
+    /// with an explicit request timeout.
+    pub async fn subscribe_zap_replay_with_timeout(
+        &self,
+        query: &ZooStreamQuery,
+        timeout: Duration,
+    ) -> Result<ZooZapReplay, Error> {
+        let org = self.effective_org(query.org.as_deref());
+        zoo_zap::subscribe_zap_replay(&self.base, self.token.as_deref(), org, query, timeout).await
+    }
+
+    /// Open a full-duplex binary WebSocket ZAP v2 subscription on `GET /v1/ws`
+    /// (`0x0010` Subscribe + `0x0013` EventPush + `0x0012` Ack + durable `seq` cursor).
+    pub async fn open_zap_stream(
         &self,
         query: &ZooStreamQuery,
         connect_timeout: Duration,
-    ) -> Result<reqwest::Response, Error> {
-        let url = self.stream_url(query);
-        let mut builder = if is_loopback_url(&self.base) {
-            reqwest::Client::builder().no_proxy()
-        } else {
-            tls_builder()
-        };
-        builder = builder.connect_timeout(connect_timeout);
-        let client = builder.build().map_err(|e| Error::Wire {
-            url: url.clone(),
-            cause: e.to_string(),
-        })?;
-        let mut req = client
-            .get(&url)
-            .header("Accept", "text/event-stream")
-            .header("Cache-Control", "no-cache");
-        if let Some(tok) = self.token.as_deref().filter(|s| !s.is_empty()) {
-            req = req.bearer_auth(tok);
-        }
-        if let Some(org) = self.org.as_deref().filter(|s| !s.is_empty()) {
-            req = req.header("X-Org-Id", org);
-        }
-        let resp = req.send().await.map_err(|e| Error::Wire {
-            url: url.clone(),
-            cause: e.to_string(),
-        })?;
-        let status = resp.status().as_u16();
-        if !(200..300).contains(&status) {
-            let text = resp.text().await.unwrap_or_default();
-            let body = if text.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_str(&text).unwrap_or(Value::String(text))
-            };
-            return Err(Error::Api { status, body });
-        }
-        Ok(resp)
+    ) -> Result<ZooZapStream, Error> {
+        let org = self.effective_org(query.org.as_deref());
+        ZooZapStream::connect(
+            &self.base,
+            self.token.as_deref(),
+            org,
+            query.clone(),
+            connect_timeout,
+        )
+        .await
     }
 
-    /// Stream live SSE events from `GET /v1/zoo/stream` until EOF or until
-    /// `on_event` returns `false`. Zero polling, zero sleep.
+    /// Stream live binary ZAP v2 events over `GET /v1/ws` until EOF or until
+    /// `on_event` returns `false`. Zero polling, zero sleep. Returns the highest
+    /// observed durable bus sequence cursor.
     pub async fn stream_events(
         &self,
         query: &ZooStreamQuery,
         connect_timeout: Duration,
-        mut on_event: impl FnMut(ZooSseEvent) -> bool,
-    ) -> Result<(), Error> {
-        let mut resp = self.open_stream(query, connect_timeout).await?;
-        let mut parser = ZooSseParser::default();
-        let mut buf = String::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| Error::Wire {
-            url: self.stream_url(query),
-            cause: e.to_string(),
-        })? {
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].to_string();
-                buf.drain(..=nl);
-                if let Some(ev) = parser.feed_line(&line) {
-                    if !on_event(ev) {
-                        return Ok(());
-                    }
-                }
+        mut on_event: impl FnMut(ZooZapEvent) -> bool,
+    ) -> Result<u64, Error> {
+        let mut stream = self.open_zap_stream(query, connect_timeout).await?;
+        while let Some(ev) = stream.next_event().await? {
+            if !on_event(ev) {
+                let _ = stream.close().await;
+                break;
             }
         }
-        if !buf.is_empty() {
-            if let Some(ev) = parser.feed_line(&buf) {
-                if !on_event(ev) {
-                    return Ok(());
-                }
-            }
-        }
-        if let Some(ev) = parser.flush() {
-            let _ = on_event(ev);
-        }
-        Ok(())
+        Ok(stream.last_seq())
     }
 }
 
@@ -198,19 +170,29 @@ impl<T: Transport> ZooClient<T> {
         format!("{}/v1/zoo/dashboard", self.base)
     }
 
-    /// Canonical SSE stream URL (`{base}/v1/zoo/stream[?...]`).
-    pub fn stream_url(&self, query: &ZooStreamQuery) -> String {
-        let mut pairs = Vec::new();
-        push_opt(&mut pairs, "species", query.species.as_deref());
-        push_opt(&mut pairs, "family", query.family.as_deref());
-        push_opt(&mut pairs, "org", self.effective_org(query.org.as_deref()));
-        if query.include_private {
-            pairs.push(("include_private", "true".to_string()));
-        }
-        self.build_url("/v1/zoo/stream", &pairs)
+    /// Canonical unary/replay binary ZAP URL (`{base}/v1/zap`).
+    pub fn zap_url(&self) -> String {
+        zoo_zap::zap_url_for(&self.base).unwrap_or_else(|_| format!("{}/v1/zap", self.base))
+    }
+
+    /// Canonical full-duplex binary WebSocket ZAP URL (`ws(s)://{host}/v1/ws`).
+    pub fn ws_url(&self) -> String {
+        zoo_zap::ws_url_for(&self.base).unwrap_or_else(|_| format!("{}/v1/ws", self.base))
+    }
+
+    /// Canonical Zoo ZAP pubsub subject (`t-<org>-zoo.public` / `t-<org>-zoo.private`,
+    /// falling back to `zoo.public` / `zoo.private` when `org` is empty).
+    pub fn zoo_subject(org: Option<&str>, include_private: bool) -> String {
+        zoo_zap::zoo_subject(org, include_private)
     }
 
     // ── Read Endpoints ───────────────────────────────────────────────────────
+
+    /// `GET /v1/zoo`
+    pub async fn home(&self, scope: &ScopeQuery) -> Result<ZooHomeOut, Error> {
+        let pairs = self.scope_pairs(scope);
+        self.get_json("/v1/zoo", &pairs, scope.org.as_deref()).await
+    }
 
     /// `GET /v1/zoo/health`
     pub async fn health(&self) -> Result<HealthOut, Error> {
@@ -736,36 +718,26 @@ mod tests {
     }
 
     #[test]
-    fn url_helpers_and_sse_parser() {
+    fn url_helpers_and_zoo_subjects() {
         let client = ZooClient::new()
             .base("https://api.hanzo.ai/")
             .org("hanzo");
         assert_eq!(client.dashboard_url(), "https://api.hanzo.ai/v1/zoo/dashboard");
-        let stream_url = client.stream_url(&ZooStreamQuery {
-            species: Some("zen".to_string()),
-            include_private: true,
-            ..Default::default()
-        });
+        assert_eq!(client.zap_url(), "https://api.hanzo.ai/v1/zap");
+        assert_eq!(client.ws_url(), "wss://api.hanzo.ai/v1/ws");
         assert_eq!(
-            stream_url,
-            "https://api.hanzo.ai/v1/zoo/stream?species=zen&org=hanzo&include_private=true"
+            ZooClient::<Http>::zoo_subject(Some("hanzo"), false),
+            "t-hanzo-zoo.public"
         );
-
-        let mut parser = ZooSseParser::default();
-        assert!(parser.feed_line(": heartbeat").is_none());
-        assert!(parser.feed_line("id: 7").is_none());
-        assert!(parser.feed_line("event: generation_updated").is_none());
-        assert!(parser
-            .feed_line(r#"data: {"id":"zen7","stage":"public"}"#)
-            .is_none());
-        let ev = parser.feed_line("").expect("emits frame on blank line");
-        assert_eq!(ev.event, "generation_updated");
-        assert_eq!(ev.id.as_deref(), Some("7"));
-        assert_eq!(ev.data["id"], json!("zen7"));
+        assert_eq!(
+            ZooClient::<Http>::zoo_subject(Some("hanzo"), true),
+            "t-hanzo-zoo.private"
+        );
+        assert_eq!(ZooClient::<Http>::zoo_subject(None, false), "zoo.public");
     }
 
     #[tokio::test]
-    async fn sdk_covers_read_write_and_sse_over_loopback() {
+    async fn sdk_covers_read_write_and_realtime_discovery_over_loopback() {
         let overview_body = json!({
             "visibility": "public",
             "models": {"total": 18, "by_family": {"Zen 7": 4}},
@@ -778,7 +750,8 @@ mod tests {
             "satori_milestones": [],
             "federated": {"mode": "spec_and_reference", "recorded_rounds": 0, "specs": ["ZIP-0410"], "governance_url": "https://zips.zoo.ngo"},
             "memory_banks": {"total": 3, "public_count": 2, "endpoint": "/v1/zoo/memory-banks", "commons_total": 9, "commons_public": 7, "commons_endpoint": "/v1/zoo/commons", "marketplace_url": "https://zoo.network"},
-            "chain": {"status": "live", "zoo_chain_id": 200200, "zoo_height": 1234, "zoo_has_quorum": true, "hanzo_chain_id": 36963, "hanzo_height": 5678, "hanzo_has_quorum": true}
+            "chain": {"status": "live", "zoo_chain_id": 200200, "zoo_height": 1234, "zoo_has_quorum": true, "hanzo_chain_id": 36963, "hanzo_height": 5678, "hanzo_has_quorum": true},
+            "realtime": {"protocol": "zap", "endpoint": "/v1/zap", "ws_endpoint": "/v1/ws", "subjects": {"public": "t-hanzo-zoo.public", "private": "t-hanzo-zoo.private"}}
         })
         .to_string();
 
@@ -839,6 +812,11 @@ mod tests {
             .unwrap();
         assert_eq!(ov.models.total, 18);
         assert_eq!(ov.chain.zoo_height, 1234);
+        assert_eq!(ov.realtime.protocol, "zap");
+        assert_eq!(ov.realtime.endpoint, "/v1/zap");
+        assert_eq!(ov.realtime.ws_endpoint, "/v1/ws");
+        assert_eq!(ov.realtime.subjects.public, "t-hanzo-zoo.public");
+        assert_eq!(ov.realtime.subjects.private, "t-hanzo-zoo.private");
 
         let updated = client
             .update_generation(
@@ -883,23 +861,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sdk_streams_sse_frames_without_polling() {
-        let sse = concat!(
-            "event: snapshot\n",
-            "data: {\"visibility\":\"public\",\"families\":[]}\n\n",
-            "id: 42\n",
-            "event: status_update\n",
-            "data: {\"id\":\"u1\",\"family\":\"zen\",\"generation\":\"zen7\",\"kind\":\"gate\",\"title\":\"12/12 PASS\"}\n\n"
-        )
-        .to_string();
-        let (base, seen) = spawn_mock_http(vec![("text/event-stream", sse)]).await;
-        let client = ZooClient::with_token("tok-sse").base(base).org("hanzo");
+    async fn sdk_streams_binary_zap_ws_frames_without_polling() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let Message::Binary(sub_raw) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected binary Subscribe");
+            };
+            let (method, promise, cap, payload) = crate::zap::router_request_parts(&sub_raw).unwrap();
+            assert_eq!(method, zoo_zap::METHOD_SUBSCRIBE);
+            assert_eq!(cap, b"tok-zap");
+            let sub_id = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+            let mut ack = [0u8; 13];
+            ack[0] = 1;
+            ack[1..5].copy_from_slice(&sub_id.to_le_bytes());
+            ack[5..13].copy_from_slice(&40u64.to_le_bytes());
+            ws.send(Message::Binary(
+                zoo_zap::encode_zap_response(200, promise, &ack).into(),
+            ))
+            .await
+            .unwrap();
+
+            let p1 = zoo_zap::encode_event_push(
+                41,
+                sub_id,
+                "t-hanzo-zoo.private",
+                br#"{"event":"generation_updated","org":"hanzo","family":"zen","species":"zen","generation":"zen7","visibility":"private","timestamp":"2026-12-28T01:00:00Z","data":{"id":"zen7","stage":"gating"}}"#,
+            );
+            ws.send(Message::Binary(
+                zoo_zap::encode_zap_response(200, promise, &p1).into(),
+            ))
+            .await
+            .unwrap();
+
+            let p2 = zoo_zap::encode_event_push(
+                42,
+                sub_id,
+                "t-hanzo-zoo.private",
+                br#"{"event":"status_update","org":"hanzo","family":"zen","species":"zen","generation":"zen7","visibility":"private","timestamp":"2026-12-28T01:00:01Z","data":{"id":"u1","kind":"gate","title":"12/12 PASS"}}"#,
+            );
+            ws.send(Message::Binary(
+                zoo_zap::encode_zap_response(200, promise, &p2).into(),
+            ))
+            .await
+            .unwrap();
+
+            // Drain 2 Ack frames then close cleanly.
+            for expected_seq in [41u64, 42u64] {
+                let Message::Binary(ack_raw) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected binary Ack");
+                };
+                let (m, p, _, pay) = crate::zap::router_request_parts(&ack_raw).unwrap();
+                assert_eq!(m, zoo_zap::METHOD_ACK);
+                assert_eq!(u64::from_le_bytes(pay[1..9].try_into().unwrap()), expected_seq);
+                ws.send(Message::Binary(
+                    zoo_zap::encode_zap_response(200, p, &[1, 1]).into(),
+                ))
+                .await
+                .unwrap();
+            }
+            let _ = ws.close(None).await;
+        });
+
+        let client = ZooClient::with_token("tok-zap")
+            .base(format!("http://{addr}"))
+            .org("hanzo");
 
         let mut received = Vec::new();
-        client
+        let last_seq = client
             .stream_events(
                 &ZooStreamQuery {
                     include_private: true,
+                    cursor: 40,
                     ..Default::default()
                 },
                 Duration::from_secs(5),
@@ -910,14 +949,13 @@ mod tests {
             )
             .await
             .unwrap();
+        server.await.unwrap();
 
+        assert_eq!(last_seq, 42);
         assert_eq!(received.len(), 2);
-        assert_eq!(received[0].event, "snapshot");
+        assert_eq!(received[0].event, "generation_updated");
+        assert_eq!(received[0].seq, 41);
         assert_eq!(received[1].event, "status_update");
-        assert_eq!(received[1].id.as_deref(), Some("42"));
-        let reqs = seen.lock().unwrap();
-        assert!(reqs[0].starts_with("GET /v1/zoo/stream?org=hanzo&include_private=true "));
-        assert!(reqs[0].to_ascii_lowercase().contains("accept: text/event-stream"));
-        assert!(reqs[0].to_ascii_lowercase().contains("authorization: bearer tok-sse"));
+        assert_eq!(received[1].seq, 42);
     }
 }
