@@ -13,6 +13,7 @@ pub mod build;
 pub mod cd;
 pub mod chain;
 pub mod channels;
+pub mod cloud_os;
 pub mod config;
 pub mod console;
 pub mod data;

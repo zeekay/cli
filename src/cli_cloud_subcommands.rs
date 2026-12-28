@@ -319,4 +319,10 @@ pub(crate) enum CloudCommands {
     Connect(commands::channels::ConnectArgs),
     /// Create, schedule, publish, and inspect social posts & RSS autoposts
     Post(commands::channels::PostArgs),
+    /// Manage org-scoped plugins (`native`, `oauth`, `key`, `channel`, `mcp`) (`/v1/plugins`)
+    Plugins(commands::cloud_os::PluginsArgs),
+    /// Manage event-driven sync links and webhooks (`/v1/sync`)
+    Sync(commands::cloud_os::SyncArgs),
+    /// Manage declarative IFTTT autopilot rules, compilation, flows, and runs (`/v1/autopilot`)
+    Autopilot(commands::cloud_os::AutopilotArgs),
 }

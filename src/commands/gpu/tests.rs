@@ -146,6 +146,10 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
                 gpu,
                 device,
                 status,
+                zoo_family,
+                study_id,
+                experiment_id,
+                lineage_id,
                 json,
             }),
         ..
@@ -156,6 +160,10 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
     assert_eq!(gpu.as_deref(), Some("dgx:0"));
     assert_eq!(device.as_deref(), Some("dev_dgx01"));
     assert_eq!(status, Some(GpuQueueStatus::Running));
+    assert!(zoo_family.is_none());
+    assert!(study_id.is_none());
+    assert!(experiment_id.is_none());
+    assert!(lineage_id.is_none());
     assert!(json);
 
     // `hanzo gpu run` with flags before `--` and hyphenated args after `--`
@@ -190,6 +198,12 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
                 memory_gb,
                 when_idle,
                 act_type,
+                zoo_family,
+                species,
+                study_id,
+                experiment_id,
+                hypothesis_id,
+                lineage_id,
                 json,
                 command,
             }),
@@ -203,6 +217,12 @@ fn parses_all_gpu_subcommands_and_global_org_context() {
     assert_eq!(memory_gb, Some(48.0));
     assert!(when_idle);
     assert_eq!(act_type.as_deref(), Some("bench"));
+    assert!(zoo_family.is_none());
+    assert!(species.is_none());
+    assert!(study_id.is_none());
+    assert!(experiment_id.is_none());
+    assert!(hypothesis_id.is_none());
+    assert!(lineage_id.is_none());
     assert!(json);
     assert_eq!(
         command,
@@ -786,4 +806,109 @@ async fn gpu_list_caches_live_results_serves_cached_fast_and_falls_back_on_502()
     .await
     .is_err());
     auth_srv.await.unwrap();
+}
+
+#[test]
+fn gpu_lineage_and_progress_fields_decode_filter_and_render() {
+    let lineage = GpuLineage {
+        zoo_family: Some("Zen7".into()),
+        species: Some("Zen".into()),
+        study_id: Some("study-zen7-qat".into()),
+        experiment_id: Some("exp-ptq1-01".into()),
+        hypothesis_id: Some("hyp-001".into()),
+        lineage_id: Some("lin-zen7-35b-v2g".into()),
+    };
+    assert_eq!(
+        queue_query_with_lineage(Some("dgx:0"), None, Some(GpuQueueStatus::Running), &lineage),
+        vec![
+            "gpu=dgx:0",
+            "status=running",
+            "zoo_family=zen7",
+            "study_id=study-zen7-qat",
+            "experiment_id=exp-ptq1-01",
+            "lineage_id=lin-zen7-35b-v2g",
+        ]
+    );
+
+    let run_body = build_run_body_with_lineage(
+        Some("dgx:0"),
+        Some(GpuBackend::Cuda),
+        Some(80.0),
+        false,
+        Some("research.bench"),
+        &lineage,
+        &["hanzo-engine".into(), "distill".into()],
+    )
+    .expect("lineage run body");
+    assert_eq!(run_body["zoo_family"], "zen7");
+    assert_eq!(run_body["species"], "zen");
+    assert_eq!(run_body["lineage_id"], "lin-zen7-35b-v2g");
+    assert_eq!(run_body["experiment_id"], "exp-ptq1-01");
+    assert_eq!(run_body["input"]["zoo_family"], "zen7");
+    assert_eq!(run_body["input"]["lineage_id"], "lin-zen7-35b-v2g");
+
+    // Nested progress + snake_case fields
+    let queue_val = json!({
+        "queue": [
+            {
+                "id": "job_zen7_1",
+                "status": "running",
+                "gpu": "dgx:0",
+                "worker": "dgx-spark",
+                "type": "research.bench",
+                "label": "zen7-qat",
+                "zoo_family": "zen7",
+                "lineage_id": "lin-zen7-35b-v2g",
+                "experiment_id": "exp-ptq1-01",
+                "progress": {
+                    "pct": 62.5,
+                    "step": 250,
+                    "total_steps": 400,
+                    "phase": "qat",
+                    "message": "kl=0.14"
+                }
+            },
+            {
+                "id": "job_zen6_2",
+                "status": "running",
+                "gpu": "evo:0",
+                "worker_node": "evo-x2",
+                "zooFamily": "zen6",
+                "lineageId": "lin-zen6-nano",
+                "progress_pct": 50.0,
+                "step": 5,
+                "total_steps": 10,
+                "stage": "eval"
+            }
+        ]
+    });
+    let jobs = decode_queue(&queue_val).expect("decode lineage queue");
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].zoo_family, "zen7");
+    assert_eq!(jobs[0].lineage_id, "lin-zen7-35b-v2g");
+    assert_eq!(jobs[0].experiment_id, "exp-ptq1-01");
+    assert_eq!(jobs[0].worker, "dgx-spark");
+    let p0 = jobs[0].effective_progress().expect("nested progress");
+    assert_eq!(p0.pct, Some(62.5));
+    assert_eq!(p0.step, Some(250));
+    assert_eq!(p0.total_steps, Some(400));
+    assert_eq!(p0.phase, "qat");
+
+    assert_eq!(jobs[1].zoo_family, "zen6");
+    assert_eq!(jobs[1].lineage_id, "lin-zen6-nano");
+    assert_eq!(jobs[1].worker, "evo-x2");
+    let p1 = jobs[1].effective_progress().expect("flat progress");
+    assert_eq!(p1.pct, Some(50.0));
+    assert_eq!(p1.step, Some(5));
+    assert_eq!(p1.total_steps, Some(10));
+    assert_eq!(p1.phase, "eval");
+
+    let rendered = render_queue_table(&jobs);
+    assert!(rendered.contains("family=zen7"));
+    assert!(rendered.contains("lineage=lin-zen7-35b-v2g"));
+    assert!(rendered.contains("exp=exp-ptq1-01"));
+    assert!(rendered.contains("worker=dgx-spark"));
+    assert!(rendered.contains("progress=62.5% 250/400 qat"));
+    assert!(rendered.contains("worker=evo-x2"));
+    assert!(rendered.contains("progress=50.0% 5/10 eval"));
 }

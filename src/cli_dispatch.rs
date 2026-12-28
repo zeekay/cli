@@ -869,6 +869,9 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
         CloudCommands::Channels(args) => commands::channels::run_channels(config, args).await,
         CloudCommands::Connect(args) => commands::channels::run_connect(config, args).await,
         CloudCommands::Post(args) => commands::channels::run_post(config, args).await,
+        CloudCommands::Plugins(args) => commands::cloud_os::run_plugins(config, args).await,
+        CloudCommands::Sync(args) => commands::cloud_os::run_sync(config, args).await,
+        CloudCommands::Autopilot(args) => commands::cloud_os::run_autopilot(config, args).await,
     }
 }
 

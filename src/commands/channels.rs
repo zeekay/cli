@@ -210,6 +210,35 @@ pub enum PostCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Partially update a post's content, channel, schedule, status, or media (`PATCH /v1/post/{id}`)
+    Update {
+        /// Post ID
+        id: String,
+        /// Updated post body text
+        #[arg(long)]
+        content: Option<String>,
+        /// Updated target social network channel
+        #[arg(long)]
+        channel: Option<String>,
+        /// Updated lifecycle state (`draft`, `scheduled`, `now`)
+        #[arg(long)]
+        status: Option<String>,
+        /// Updated publish time (unix seconds or RFC3339 datetime)
+        #[arg(long = "at")]
+        schedule_at: Option<String>,
+        /// Updated media URL(s) (repeatable)
+        #[arg(short, long = "media")]
+        media: Vec<String>,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List connected publishing channels for `/v1/post` (`GET /v1/post/channels`)
+    Channels {
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Trigger immediate publish of an existing draft or scheduled post
     Publish {
         /// Post ID
@@ -423,6 +452,28 @@ pub async fn run_post(cfg: &mut Config, args: PostArgs) -> Result<()> {
             .await
         }
         Some(PostCommand::Get { id, json }) => get_post(cfg, &id, json).await,
+        Some(PostCommand::Update {
+            id,
+            content,
+            channel,
+            status,
+            schedule_at,
+            media,
+            json,
+        }) => {
+            update_post(
+                cfg,
+                &id,
+                content.as_deref(),
+                channel.as_deref(),
+                status.as_deref(),
+                schedule_at.as_deref(),
+                &media,
+                json,
+            )
+            .await
+        }
+        Some(PostCommand::Channels { json }) => list_post_channels(cfg, json).await,
         Some(PostCommand::Publish { id, json }) => publish_post(cfg, &id, json).await,
         Some(PostCommand::Analytics { id, days, json }) => {
             post_analytics(cfg, &id, days, json).await
@@ -730,6 +781,7 @@ async fn list_posts(
 
     let mut rows = data
         .as_array()
+        .or_else(|| data.get("data").and_then(Value::as_array))
         .or_else(|| data.get("posts").and_then(Value::as_array))
         .cloned()
         .unwrap_or_default();
@@ -960,6 +1012,71 @@ async fn get_post(cfg: &mut Config, id: &str, as_json: bool) -> Result<()> {
         return Ok(());
     }
     println!("{}", serde_json::to_string_pretty(&data)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_post(
+    cfg: &mut Config,
+    id: &str,
+    content: Option<&str>,
+    channel: Option<&str>,
+    status: Option<&str>,
+    schedule_at: Option<&str>,
+    media: &[String],
+    as_json: bool,
+) -> Result<()> {
+    let mut body = serde_json::Map::new();
+    if let Some(c) = content {
+        body.insert("content".into(), json!(c));
+    }
+    if let Some(ch) = channel.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("channel".into(), json!(ch));
+    }
+    if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("status".into(), json!(st));
+    }
+    if let Some(raw_at) = schedule_at.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("scheduleAt".into(), json!(parse_schedule(raw_at)?));
+    }
+    if !media.is_empty() {
+        body.insert("media".into(), json!(media));
+    }
+    if body.is_empty() {
+        bail!("pass at least one field to update (`--content`, `--channel`, `--status`, `--at`, or `--media`)");
+    }
+    let path = format!("/v1/post/{}", id.trim());
+    let data = request(cfg, Method::PATCH, &path, &[], Some(Value::Object(body))).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&data)?);
+    } else {
+        println!("{} Updated post `{}`.", "✓".green(), id.trim());
+    }
+    Ok(())
+}
+
+async fn list_post_channels(cfg: &mut Config, as_json: bool) -> Result<()> {
+    let data = request(cfg, Method::GET, "/v1/post/channels", &[], None).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&data)?);
+        return Ok(());
+    }
+    let rows = data
+        .as_array()
+        .or_else(|| data.get("data").and_then(Value::as_array))
+        .or_else(|| data.get("channels").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() {
+        println!("No publishing channels connected.");
+        return Ok(());
+    }
+    for row in &rows {
+        let id = str_field(row, &["id"]);
+        let provider = str_field(row, &["provider", "identifier", "channel"]);
+        let name = str_field(row, &["name", "handle"]);
+        println!("{:<28} {:<14} {}", trunc(&id, 27), trunc(&provider, 13), name);
+    }
     Ok(())
 }
 
