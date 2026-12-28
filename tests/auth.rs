@@ -6,7 +6,7 @@
 
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 const HANZO: &str = env!("CARGO_BIN_EXE_hanzo");

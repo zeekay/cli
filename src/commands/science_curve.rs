@@ -1,4 +1,4 @@
-//! `hanzo science curve` — 6-checkpoint curve, matched 4-suite eval, pure SSE orchestration.
+//! `hanzo science curve` — 6-checkpoint curve, matched 4-suite eval, native ZAP v2 orchestration.
 //! One verb per operation (zero aliases): `status`, `eval`, `resume-rung1`.
 //! Live event streaming lives exclusively on top-level `hanzo watch`.
 
@@ -8,9 +8,10 @@ use hanzo_client::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::commands::product::{enc, Seam};
+use crate::commands::product::Seam;
+use crate::runtime::flow_stream::{stream_flow_events_zap, FlowStreamOptions};
 
 #[path = "science_curve_eval.rs"]
 mod eval;
@@ -21,7 +22,6 @@ pub const CURVE_SUITES: &[&str] = &["aime_2025", "ifbench", "gpqa_diamond", "oss
 pub const MAX_CANARY_DRIFT_PP: f64 = 1.0;
 pub const EXCLUSION_MANIFEST: &str = "gpqa-exclusion-manifest-v1";
 pub const DEFAULT_JOBS_NAMESPACE: &str = "runs";
-const FLOW_EVENTS_PATH: &str = "/v1/flow/events";
 const QWEN4_REF: &str = "Qwen/Qwen4-35B-A3B@c93e56b88723044caa5fb44d752795e41f7a0cc8";
 const TERMINAL_STATES: &[&str] = &[
     "ACTIVITY_TASK_STATE_COMPLETED",
@@ -221,6 +221,7 @@ impl WorkflowSseEvent {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub struct SseEventParser {
     event: String,
@@ -228,6 +229,7 @@ pub struct SseEventParser {
     data_lines: Vec<String>,
 }
 
+#[cfg(test)]
 impl SseEventParser {
     pub fn feed_line(&mut self, line: &str) -> Option<WorkflowSseEvent> {
         let line = line.trim_end_matches('\r');
@@ -303,7 +305,8 @@ async fn status_curve(seam: &Seam, args: &CurveStatusArgs) -> Result<Value> {
     }))
 }
 
-/// Pure event-driven SSE stream (`GET /v1/flow/events`) — zero polling, zero sleep.
+/// Pure event-driven workflow event stream over native binary ZAP v2 (`/v1/ws`),
+/// with loopback-only local dev daemon fallback — zero polling, zero sleep.
 pub(crate) async fn watch_sse_events(
     seam: &Seam,
     namespace: &str,
@@ -311,61 +314,33 @@ pub(crate) async fn watch_sse_events(
     timeout: Duration,
     mut on_event: impl FnMut(&WorkflowSseEvent),
 ) -> Result<Vec<WorkflowSseEvent>> {
-    let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
-    let q = [format!("namespace={}", enc(namespace))];
-    let mut resp = seam
-        .open_sse(
-            FLOW_EVENTS_PATH,
-            &q,
-            timeout.min(Duration::from_secs(30)),
-        )
-        .await?;
-    let (mut parser, mut buf, mut seen, mut rem_jobs) = (
-        SseEventParser::default(),
-        String::new(),
-        Vec::new(),
-        tracked.clone(),
-    );
-    let mut handle = |ev: WorkflowSseEvent| -> bool {
-        if !tracked.is_empty() && !tracked.contains(&ev.workflow_id) {
-            return false;
-        }
-        on_event(&ev);
-        if ev.is_terminal() {
-            rem_jobs.remove(&ev.workflow_id);
-        }
-        seen.push(ev);
-        !tracked.is_empty() && rem_jobs.is_empty()
-    };
-    'sse: loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(rem, resp.chunk()).await {
-            Ok(Ok(Some(bytes))) => {
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(nl) = buf.find('\n') {
-                    let line = buf[..nl].to_string();
-                    buf.drain(..=nl);
-                    if parser.feed_line(&line).is_some_and(&mut handle) {
-                        break 'sse;
-                    }
-                }
-            }
-            Ok(Ok(None)) => {
-                if let Some(ev) = (!buf.is_empty()).then(|| parser.feed_line(&buf)).flatten() {
-                    handle(ev);
-                }
-                if let Some(ev) = parser.flush() {
-                    handle(ev);
-                }
-                break;
-            }
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => break,
-        }
-    }
+    let mut seen = Vec::new();
+    let _ = stream_flow_events_zap(
+        seam,
+        namespace,
+        tracked,
+        timeout,
+        FlowStreamOptions {
+            topic: None,
+            cursor: None,
+            replay_once: false,
+            persist_cursor: false,
+        },
+        |ev| {
+            let mapped = WorkflowSseEvent {
+                event: ev.event.clone(),
+                id: ev.id.clone(),
+                data: ev.data.clone(),
+                kind: ev.kind.clone(),
+                namespace: ev.namespace.clone(),
+                workflow_id: ev.workflow_id.clone(),
+                run_id: ev.run_id.clone(),
+            };
+            on_event(&mapped);
+            seen.push(mapped);
+        },
+    )
+    .await?;
     Ok(seen)
 }
 

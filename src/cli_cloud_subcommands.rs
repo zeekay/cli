@@ -325,4 +325,7 @@ pub(crate) enum CloudCommands {
     Sync(commands::cloud_os::SyncArgs),
     /// Manage declarative IFTTT autopilot rules, compilation, flows, and runs (`/v1/autopilot`)
     Autopilot(commands::cloud_os::AutopilotArgs),
+    /// Reconcile the Zero-Trust network registry (`POST /v1/admin/network/registry/reconcile`)
+    #[command(name = "network-reconcile")]
+    NetworkReconcile(commands::network_reconcile::NetworkReconcileArgs),
 }

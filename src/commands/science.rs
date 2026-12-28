@@ -399,7 +399,7 @@ pub enum ScienceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// 6-checkpoint improvement curve, matched 4-suite evaluator, and pure SSE orchestration
+    /// 6-checkpoint improvement curve, matched 4-suite evaluator, and native ZAP v2 orchestration
     Curve(crate::commands::science_curve::CurveArgs),
     /// Emit a live agent heartbeat (`POST /v1/zoo/agents/heartbeat`, `--done` -> `DELETE /v1/zoo/agents/<id>`)
     Heartbeat(Box<crate::commands::science_fleet::HeartbeatArgs>),
@@ -836,7 +836,7 @@ pub struct DispatchJobArgs {
     /// Experiment cohort identifier for cross-agent comparison
     #[arg(long = "experiment-group")]
     pub experiment_group: Option<String>,
-    /// Subscribe to live SSE stream (`/v1/flow/events`) until terminal completion
+    /// Subscribe to live native binary ZAP v2 stream (`/v1/ws`) until terminal completion
     #[arg(long)]
     pub wait: bool,
     /// Unified execution, resource, and placement flags
@@ -3392,8 +3392,9 @@ impl<'a> SseWaitState<'a> {
     }
 }
 
-/// Wait for a GPU queue activity via immediate status pre-check + live SSE stream
-/// (`GET /v1/flow/events?namespace=<ns>`), then fetch final activity details.
+/// Wait for a GPU queue activity via immediate status pre-check + live native
+/// binary ZAP v2 stream (`/v1/ws`), with loopback-only local dev fallback to
+/// `GET /v1/flow/events?namespace=<ns>`, then fetch final activity details.
 async fn wait_gpu_job(
     seam: &Seam,
     ns: &str,
@@ -3419,6 +3420,7 @@ async fn wait_gpu_job(
         base_budget,
     };
     let mut reconnect_attempt: u32 = 0;
+    let mut zap_cursor: u64 = 0;
 
     loop {
         let snap0 = describe_activity(seam, ns, job_id, run_id).await?;
@@ -3454,19 +3456,67 @@ async fn wait_gpu_job(
             bail!("timed out waiting for gpu job {job_id:?} (last state: {st:?}{suffix})");
         }
 
-        let query = vec![format!("namespace={ns}")];
+        let base = seam.http_base_url();
+        let token_str = seam.current_token()?;
+        let token = (!token_str.trim().is_empty()).then_some(token_str.as_str());
+        let org = seam.org.as_deref();
+        let topic = hanzo_client::zap_stream::topic_for_namespace(org, ns);
         let connect_timeout = remaining.min(Duration::from_secs(30));
-        let mut resp = match seam
-            .open_sse(FLOW_EVENTS_PATH, &query, connect_timeout)
-            .await
+
+        let mut terminal_event: Option<String> = None;
+        let mut use_local_sse_fallback = false;
+
+        match hanzo_client::zap_stream::ZapStream::connect(
+            &base,
+            token,
+            org,
+            &topic,
+            zap_cursor,
+            connect_timeout,
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(err) => {
-                if let Some(http) = err.downcast_ref::<HttpStatusError>() {
-                    if matches!(http.status, 401 | 403 | 404 | 405 | 501) {
-                        return Err(err);
+            Ok(mut stream) => loop {
+                let rem = state.deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    let _ = stream.close().await;
+                    break;
+                }
+                match tokio::time::timeout(rem, stream.next_event()).await {
+                    Ok(Ok(Some(raw))) => {
+                        zap_cursor = zap_cursor.max(raw.seq);
+                        if let Some(ev) = state.handle_event(&raw.payload_str()) {
+                            terminal_event = Some(ev);
+                            let _ = stream.close().await;
+                            break;
+                        }
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(_)) => {
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = stream.close().await;
+                        break;
                     }
                 }
+            },
+            Err(err) if crate::runtime::flow_stream::is_local_ws_unsupported(&base, &err) => {
+                use_local_sse_fallback = true;
+            }
+            Err(hanzo_client::Error::Api { status, body })
+                if matches!(status, 401 | 403 | 404 | 405 | 501) =>
+            {
+                return Err(HttpStatusError {
+                    path: hanzo_client::zap_stream::CANONICAL_WS_PATH.to_string(),
+                    status,
+                    hint: None,
+                    detail: body.to_string(),
+                }
+                .into());
+            }
+            Err(_) => {
                 reconnect_attempt = reconnect_attempt.saturating_add(1);
                 let rem = state.deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
@@ -3478,50 +3528,76 @@ async fn wait_gpu_job(
                 tokio::time::sleep(backoff).await;
                 continue;
             }
-        };
+        }
 
-        let mut buf = String::new();
-        let mut terminal_event: Option<String> = None;
-        loop {
-            let rem = state.deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(rem, resp.chunk()).await {
-                Ok(Ok(Some(bytes))) => {
-                    buf.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(nl) = buf.find('\n') {
-                        let line = buf[..nl].trim_end_matches('\r').to_string();
-                        buf.drain(..=nl);
-                        if let Some(ev) = state.feed_line(&line) {
-                            terminal_event = Some(ev);
+        if use_local_sse_fallback {
+            let query = vec![format!("namespace={ns}")];
+            let mut resp = match seam
+                .open_sse(FLOW_EVENTS_PATH, &query, connect_timeout)
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    if let Some(http) = err.downcast_ref::<HttpStatusError>() {
+                        if matches!(http.status, 401 | 403 | 404 | 405 | 501) {
+                            return Err(err);
+                        }
+                    }
+                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    let rem = state.deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        continue;
+                    }
+                    let backoff = Duration::from_millis(250 * (1_u64 << reconnect_attempt.min(5)))
+                        .min(Duration::from_secs(5))
+                        .min(rem);
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+            };
+
+            let mut buf = String::new();
+            loop {
+                let rem = state.deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(rem, resp.chunk()).await {
+                    Ok(Ok(Some(bytes))) => {
+                        buf.push_str(&String::from_utf8_lossy(&bytes));
+                        while let Some(nl) = buf.find('\n') {
+                            let line = buf[..nl].trim_end_matches('\r').to_string();
+                            buf.drain(..=nl);
+                            if let Some(ev) = state.feed_line(&line) {
+                                terminal_event = Some(ev);
+                                break;
+                            }
+                        }
+                        if terminal_event.is_some() {
                             break;
                         }
                     }
-                    if terminal_event.is_some() {
+                    Ok(Ok(None)) => {
+                        if !buf.is_empty() {
+                            let line = buf.trim_end_matches('\r').to_string();
+                            buf.clear();
+                            if let Some(ev) = state.feed_line(&line) {
+                                terminal_event = Some(ev);
+                            }
+                        }
+                        if terminal_event.is_none() && !state.data_lines.is_empty() {
+                            if let Some(ev) = state.feed_line("") {
+                                terminal_event = Some(ev);
+                            }
+                        }
                         break;
                     }
-                }
-                Ok(Ok(None)) => {
-                    if !buf.is_empty() {
-                        let line = buf.trim_end_matches('\r').to_string();
-                        buf.clear();
-                        if let Some(ev) = state.feed_line(&line) {
-                            terminal_event = Some(ev);
-                        }
+                    Ok(Err(_)) => {
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        break;
                     }
-                    if terminal_event.is_none() && !state.data_lines.is_empty() {
-                        if let Some(ev) = state.feed_line("") {
-                            terminal_event = Some(ev);
-                        }
-                    }
-                    break;
+                    Err(_) => break,
                 }
-                Ok(Err(_)) => {
-                    reconnect_attempt = reconnect_attempt.saturating_add(1);
-                    break;
-                }
-                Err(_) => break,
             }
         }
 

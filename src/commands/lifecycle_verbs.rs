@@ -1,5 +1,6 @@
 //! Universal top-level lifecycle verbs (`ps`, `logs`, `stop`, `resume`, `retry`, `inspect`)
-//! unifying local runtime workloads, `/v1/flow` runs with resumable SSE, and `/v1/science` runs.
+//! unifying local runtime workloads, `/v1/workflow` runs over native binary ZAP v2
+//! (`/v1/ws` + `POST /v1/zap`), and `/v1/science` runs.
 
 use anyhow::{bail, Result};
 use colored::*;
@@ -77,20 +78,26 @@ pub async fn ps(cfg: &mut Config, all: bool, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `hanzo logs [ID] [--last] [-f|--follow] [--namespace NS] [--json]`
+/// `hanzo logs [ID] [--last] [-f|--follow] [--cursor SEQ] [--replay-once] [--namespace NS] [--json]`
 ///
-/// Streams live `/v1/flow/events` SSE with `Last-Event-ID` resume when `--follow`
-/// is used on a flow run (zero polling!).
+/// Streams live native binary ZAP v2 workflow events over `/v1/ws` (or one-shot
+/// cursor replay over `POST /v1/zap`) when `--follow` or `--replay-once` is used
+/// on a remote run (zero polling!).
+#[allow(clippy::too_many_arguments)]
 pub async fn logs(
     cfg: &mut Config,
     target: Option<String>,
     last: bool,
     follow: bool,
+    cursor: Option<u64>,
+    replay_once: bool,
     namespace: Option<String>,
     as_json: bool,
 ) -> Result<()> {
     let wants_flow = last
         || namespace.is_some()
+        || cursor.is_some()
+        || replay_once
         || as_json
         || target
             .as_deref()
@@ -104,6 +111,8 @@ pub async fn logs(
             &ns,
             &id,
             follow,
+            cursor,
+            replay_once,
             Duration::from_secs(3600),
             as_json,
         )

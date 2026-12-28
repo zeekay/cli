@@ -430,11 +430,18 @@ pub(crate) fn check_permissions_and_state(
         checks.push(dir_check);
     }
 
-    // 2. Corrupt SSE cursor, corrupt last-run.json, or stale empty lock/tmp files
+    // 2. Corrupt ZAP/SSE cursor, corrupt last-run.json, or stale empty lock/tmp files
+    let zap_cursor_path = state_dir.join("zap-cursor");
     let cursor_path = state_dir.join("sse-cursor");
     let last_run_path = state_dir.join("last-run.json");
     let mut bad_files: Vec<(PathBuf, String)> = Vec::new();
 
+    if zap_cursor_path.is_file() {
+        match std::fs::read(&zap_cursor_path) {
+            Ok(bytes) if is_valid_sse_cursor_bytes(&bytes) => {}
+            _ => bad_files.push((zap_cursor_path.clone(), "malformed/corrupt ZAP cursor".into())),
+        }
+    }
     if cursor_path.is_file() {
         match std::fs::read(&cursor_path) {
             Ok(bytes) if is_valid_sse_cursor_bytes(&bytes) => {}

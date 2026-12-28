@@ -1,9 +1,10 @@
 //! Unified execution target, typed resource flags, placement resolver, run receipts,
-//! and resumable SSE run lifecycle (`/v1/flow` + `/v1/flow/events`).
+//! and native binary ZAP v2 run lifecycle (`/v1/workflow` + `/v1/ws` + `POST /v1/zap`).
 //!
 //! One algebraic model shared across `hanzo model`, `hanzo science`, `hanzo memory`,
 //! and all 8 lifecycle verbs — zero duplicated flag definitions and zero leaked internal IDs.
 
+pub mod flow_stream;
 pub mod jobs;
 pub mod project;
 pub mod target;

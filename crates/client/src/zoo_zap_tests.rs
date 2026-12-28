@@ -3,10 +3,12 @@
 
 use super::*;
 use crate::zap::router_request_parts;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
 
 #[test]
 fn zap_v2_envelope_and_opcodes_exact_bytes() {

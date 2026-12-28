@@ -37,6 +37,7 @@ mod http;
 mod result;
 mod retry;
 pub mod zap;
+pub mod zap_stream;
 pub mod zoo;
 pub mod zoo_catalog_types;
 pub mod zoo_lease_types;
@@ -46,7 +47,7 @@ pub mod zoo_zap;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub use crate::error::Error;
 pub use crate::grant::{Grant, ISSUE, ISSUER};
@@ -56,11 +57,15 @@ pub use crate::http::{
 };
 pub use crate::result::{Approval, Outcome};
 pub use crate::zap::ZapClient;
+pub use crate::zap_stream::{ZapEvent, ZapReplay, ZapStream};
 pub use crate::zoo::ZooClient;
 pub use crate::zoo_zap::{ZooZapReplay, ZooZapStream};
 
 /// Where the platform answers.
 pub const API: &str = "https://api.hanzo.ai";
+
+/// Canonical admin Zero-Trust network registry reconcile endpoint.
+pub const NETWORK_REGISTRY_RECONCILE_PATH: &str = "/v1/admin/network/registry/reconcile";
 
 /// A credential, an address, and — once scoped — a subject to act as.
 pub struct Client<T: Transport = Http> {
@@ -191,6 +196,20 @@ impl<T: Transport> Client<T> {
         )
     }
 
+    /// Trigger Zero-Trust network registry reconciliation
+    /// (`POST /v1/admin/network/registry/reconcile`).
+    pub async fn reconcile_zt_registry(
+        &self,
+        manifest: Option<Value>,
+    ) -> Result<Outcome<Value>, Error> {
+        self.call(
+            Method::POST,
+            NETWORK_REGISTRY_RECONCILE_PATH,
+            Some(manifest.unwrap_or_else(|| json!({}))),
+        )
+        .await
+    }
+
     async fn once(&self, url: &str, method: &Method, body: &Option<Value>) -> Result<Reply, Error> {
         let token = match &self.grant {
             Some(grant) => grant.token(&*self.wire, &self.key).await?,
@@ -223,5 +242,130 @@ fn join(base: &str, path: &str) -> String {
         format!("{base}{path}")
     } else {
         format!("{base}/{path}")
+    }
+}
+
+/// Trigger Zero-Trust network registry reconciliation (`POST /v1/admin/network/registry/reconcile`)
+/// against `base`, forwarding optional Bearer token and `X-Org-Id` header.
+/// Automatically disables ambient HTTP proxies for loopback origins.
+pub async fn reconcile_zt_registry(
+    base: &str,
+    token: Option<&str>,
+    org: Option<&str>,
+    manifest: Option<Value>,
+) -> Result<Value, Error> {
+    let url = join(base, NETWORK_REGISTRY_RECONCILE_PATH);
+    let wire = if crate::zoo::is_loopback_url(base) {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| Error::Wire {
+                url: url.clone(),
+                cause: e.to_string(),
+            })?;
+        Http::new(client)
+    } else {
+        Http::default()
+    };
+    let mut req = Request::new(Method::POST, url).body(manifest.unwrap_or_else(|| json!({})));
+    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.token(tok);
+    }
+    if let Some(o) = org.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.org(o);
+    }
+    wire.send(req).await?.ok()
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn reconcile_zt_registry_posts_manifest_with_auth_and_org() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let body_start = loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..body_start]).to_string();
+            let content_len: usize = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            while raw.len() < body_start + content_len {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body = String::from_utf8_lossy(&raw[body_start..body_start + content_len]).to_string();
+            let reply_body = r#"{"ok":true,"reconciled":4,"drift":0}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                reply_body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            (head, body)
+        });
+
+        let out = reconcile_zt_registry(
+            &format!("http://{addr}"),
+            Some("tok-admin"),
+            Some("hanzo"),
+            Some(json!({"nodes": ["dgx", "spark"]})),
+        )
+        .await
+        .unwrap();
+        let (head, body) = srv.await.unwrap();
+
+        assert!(head.starts_with("POST /v1/admin/network/registry/reconcile "));
+        assert!(head.to_ascii_lowercase().contains("authorization: bearer tok-admin"));
+        assert!(head.to_ascii_lowercase().contains("x-org-id: hanzo"));
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"nodes": ["dgx", "spark"]}));
+        assert_eq!(out["reconciled"], json!(4));
+    }
+
+    #[tokio::test]
+    async fn client_reconcile_zt_registry_surfaces_403() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":"superadmin required"}"#;
+            let reply = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        });
+
+        let http = Http::new(reqwest::Client::builder().no_proxy().build().unwrap());
+        let client = Client::over(http, "tok-user").base(format!("http://{addr}"));
+        let err = client.reconcile_zt_registry(None).await.unwrap_err();
+        srv.await.unwrap();
+        match err {
+            Error::Api { status, .. } => assert_eq!(status, 403),
+            other => panic!("expected Error::Api(403), got {other:?}"),
+        }
     }
 }
