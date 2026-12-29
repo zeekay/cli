@@ -422,6 +422,7 @@ async fn run_inner(
         stdout,
         stderr,
         entry,
+        offered: Vec::new(),
         held: None,
     };
     run.held = session::share(&rc.home_dir).await.ok();

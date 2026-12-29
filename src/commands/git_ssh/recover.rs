@@ -39,7 +39,8 @@ impl Failed {
 pub(super) trait Run {
     async fn attempt(&mut self) -> Result<i32, Failed>;
     async fn restart_tunnel(&mut self) -> Result<()>;
-    async fn mint(&mut self) -> Result<()>;
+    /// Whether there is now a certificate worth another attempt.
+    async fn mint(&mut self) -> Result<bool>;
 }
 
 /// Attempt, and after a fault mend it once and attempt again. `user_addr` is a
@@ -60,7 +61,7 @@ pub(super) async fn drive<R: Run>(run: &mut R, user_addr: Option<&str>) -> Resul
             }
             (Some(Fault::Silent), None) if !restarted => {
                 restarted = true;
-                run.restart_tunnel().await
+                run.restart_tunnel().await.map(|()| true)
             }
             (Some(Fault::Unvouched), _) if !minted => {
                 minted = true;
@@ -68,8 +69,10 @@ pub(super) async fn drive<R: Run>(run: &mut R, user_addr: Option<&str>) -> Resul
             }
             _ => return Err(failed.message),
         };
-        if let Err(err) = mended {
-            return Err(format!("{}\n{err:#}", failed.message));
+        match mended {
+            Ok(true) => {}
+            Ok(false) => return Err(failed.message),
+            Err(err) => return Err(format!("{}\n{err:#}", failed.message)),
         }
     }
 }
@@ -217,6 +220,7 @@ mod tests {
         restarts: u32,
         mints: u32,
         fail_mend: bool,
+        cooling: bool,
     }
 
     impl Run for Fake {
@@ -230,12 +234,12 @@ mod tests {
             }
             Ok(())
         }
-        async fn mint(&mut self) -> Result<()> {
+        async fn mint(&mut self) -> Result<bool> {
             self.mints += 1;
             if self.fail_mend {
                 bail!("could not mint");
             }
-            Ok(())
+            Ok(!self.cooling)
         }
     }
 
@@ -273,6 +277,13 @@ mod tests {
         let mut f = fake(vec![faulted(Fault::Unvouched), faulted(Fault::Unvouched)]);
         assert_eq!(drive(&mut f, None).await, Err("boom".into()));
         assert_eq!(f.mints, 1);
+    }
+
+    #[tokio::test]
+    async fn with_no_new_certificate_the_forges_message_stands_alone() {
+        let mut f = fake(vec![faulted(Fault::Unvouched)]);
+        f.cooling = true;
+        assert_eq!(drive(&mut f, None).await, Err("boom".into()));
     }
 
     #[tokio::test]

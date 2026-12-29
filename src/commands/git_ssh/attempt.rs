@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 
@@ -23,6 +23,8 @@ pub(super) struct GitRun<'a> {
     pub(super) stdout: &'a mut dyn Write,
     pub(super) stderr: &'a mut dyn Write,
     pub(super) entry: &'a mut AuditEntry,
+    /// The certificate the last attempt offered.
+    pub(super) offered: Vec<u8>,
     /// This run's share in the tunnel, for as long as it lives.
     pub(super) held: Option<std::fs::File>,
 }
@@ -36,6 +38,8 @@ impl recover::Run for GitRun<'_> {
                     "no IAM SSH certificate: {err:#} (sign in with `hanzo auth login`)"
                 ))
             })?;
+
+        self.offered = signer.pubkey_blob.clone();
 
         let (stream, transport_name) = dial_transport(
             self.rc,
@@ -142,14 +146,48 @@ impl recover::Run for GitRun<'_> {
         Ok(())
     }
 
-    async fn mint(&mut self) -> Result<()> {
-        let _ = writeln!(
-            self.stderr,
-            "hanzo-git-ssh: the forge refused the certificate; minting a new one"
-        );
-        let _guard = lock_in_auth_dir(&self.rc.home_dir, "ssh-cert.pub").await?;
-        mint_iam_cert().await
+    async fn mint(&mut self) -> Result<bool> {
+        let home = &self.rc.home_dir;
+        let on_disk = || {
+            iam_signer(home, 0, SystemTime::now())
+                .ok()
+                .map(|s| s.pubkey_blob)
+        };
+        let again = remint(home, &self.offered, on_disk, mint_iam_cert()).await?;
+        if again {
+            let _ = writeln!(
+                self.stderr,
+                "hanzo-git-ssh: the forge refused the certificate; trying a newer one"
+            );
+        }
+        Ok(again)
     }
+}
+
+/// How long after a mint for a refusal no other is made for one.
+const REFUSAL_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// A certificate to try after `offered` was refused: the one another run has
+/// since written, else a new one, at most one per [`REFUSAL_COOLDOWN`]. The forge
+/// refuses with the same words when IAM is down or the account may not push, so
+/// every run minting would only load IAM.
+async fn remint(
+    home: &Path,
+    offered: &[u8],
+    on_disk: impl FnOnce() -> Option<Vec<u8>>,
+    mint: impl std::future::Future<Output = Result<()>>,
+) -> Result<bool> {
+    let _guard = lock_in_auth_dir(home, "ssh-cert.pub").await?;
+    if on_disk().is_some_and(|cert| cert != offered) {
+        return Ok(true);
+    }
+    const REFUSED: &str = "git-cert.refused";
+    if session::age(home, REFUSED).is_some_and(|a| a < REFUSAL_COOLDOWN) {
+        return Ok(false);
+    }
+    session::stamp(home, REFUSED)?;
+    mint.await?;
+    Ok(true)
 }
 
 /// An OS file lock on `~/.hanzo/auth/<name>`: concurrent `git-ssh` runs act one at a time.
@@ -200,4 +238,31 @@ impl recover::Host for Local {
 /// Whether the loopback `port` answers with an SSH banner.
 pub(crate) async fn answers_ssh(port: u16) -> bool {
     try_dial_zt(&format!("127.0.0.1:{port}")).await.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    async fn after_refusal(home: &Path, on_disk: &[u8], mints: &Cell<u32>) -> bool {
+        remint(home, b"offered", || Some(on_disk.to_vec()), async {
+            mints.set(mints.get() + 1);
+            Ok(())
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn refusals_mint_once_a_window_and_reuse_what_another_run_minted() {
+        let home = tempfile::tempdir().unwrap();
+        let mints = Cell::new(0);
+        assert!(after_refusal(home.path(), b"newer", &mints).await);
+        assert_eq!(mints.get(), 0, "another run's certificate is used");
+        assert!(after_refusal(home.path(), b"offered", &mints).await);
+        assert_eq!(mints.get(), 1);
+        assert!(!after_refusal(home.path(), b"offered", &mints).await);
+        assert_eq!(mints.get(), 1, "no second mint inside the window");
+    }
 }
