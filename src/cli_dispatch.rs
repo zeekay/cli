@@ -313,7 +313,7 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
     match command {
         CdCommands::Status { json } => commands::cd::status(config, json).await,
         CdCommands::Gitops { json } => commands::cd::gitops(config, json).await,
-        CdCommands::Deploy(args) => commands::cd::deploy(config, args).await,
+        CdCommands::Deploy(args) => commands::cd::deploy(config, *args).await,
         CdCommands::Releases { name, json } => commands::cd::releases(config, &name, json).await,
         CdCommands::Adopt(args) => commands::cd::adopt(config, args).await,
         CdCommands::Sync {
