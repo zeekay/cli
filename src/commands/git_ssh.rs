@@ -42,9 +42,11 @@ use zeroize::{Zeroize, Zeroizing};
 mod attempt;
 mod factory;
 mod recover;
+mod session;
 
 pub(crate) use attempt::answers_ssh;
 use attempt::{lock_in_auth_dir, GitRun};
+pub(crate) use session::{claim, SUPERVISOR_GRACE, SUPERVISOR_MAX_BACKOFF};
 pub(crate) use factory::{ensure_known_host, ZT_NAMES};
 use factory::{is_factory_host, is_zt_name};
 
@@ -64,7 +66,6 @@ const CLIENT_BANNER: &str = "SSH-2.0-hanzo-git-ssh";
 /// the server's `127.0.0.1:2222` listener on `hostNetwork` nodes such as `dgx`).
 pub(crate) const DEFAULT_ZT_PORT: u16 = 2224;
 const DEFAULT_ZT_ADDR: &str = "127.0.0.1:2224";
-const ZT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// A certificate this close to its end is minted again before it is used.
 const CERT_RENEW_SECS: u64 = 300;
@@ -422,7 +423,9 @@ async fn run_inner(
         stdout,
         stderr,
         entry,
+        held: None,
     };
+    run.held = session::share(&rc.home_dir).await.ok();
     let user_addr = (!rc.zt_addr.is_empty()).then_some(rc.zt_addr.as_str());
     match recover::drive(&mut run, user_addr).await {
         Ok(code) => {
@@ -744,14 +747,14 @@ async fn dial_transport(
 }
 
 async fn try_dial_zt(addr: &str) -> Option<TransportStream> {
-    let mut stream = tokio::time::timeout(ZT_PROBE_TIMEOUT, TcpStream::connect(addr))
+    let mut stream = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
         .await
         .ok()?
         .ok()?;
     let _ = stream.set_nodelay(true);
     let mut prefix = Vec::with_capacity(128);
     let mut buf = [0u8; 256];
-    tokio::time::timeout(ZT_PROBE_TIMEOUT, async {
+    tokio::time::timeout(DIAL_TIMEOUT, async {
         loop {
             let n = stream.read(&mut buf).await.ok()?;
             if n == 0 {
@@ -3104,5 +3107,19 @@ mod tests {
         std::fs::write(home.join(".gitconfig"), "[core]\n\tsshCommand = ssh -4\n").unwrap();
         assert!(ensure_git_ssh_config(home, Path::new("/x/hanzo")).is_err());
         assert_eq!(global_ssh_command(home).as_deref(), Some("ssh -4"));
+    }
+
+    /// A banner that takes longer than a glance is a slow tunnel, not a dead one.
+    #[tokio::test]
+    async fn a_slow_banner_is_still_a_banner() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let _ = sock.write_all(b"SSH-2.0-Go\r\n").await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        assert!(try_dial_zt(&addr).await.is_some());
     }
 }

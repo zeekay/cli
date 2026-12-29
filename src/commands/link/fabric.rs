@@ -348,11 +348,14 @@ async fn tunnel(cfg: &Config, signer: &Signer, mode: zt::Mode) -> Result<()> {
 }
 
 /// How long zt is given to come up before its guard starts asking.
-const GRACE: Duration = Duration::from_secs(45);
+const GRACE: Duration = crate::commands::git_ssh::SUPERVISOR_GRACE;
 /// How often a guard asks.
 const POLL: Duration = Duration::from_secs(20);
 /// The first wait before zt starts again, doubled per failure up to the last.
-const BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
+const BACKOFF: (Duration, Duration) = (
+    Duration::from_secs(1),
+    crate::commands::git_ssh::SUPERVISOR_MAX_BACKOFF,
+);
 /// A run this long was healthy, so the next failure starts the backoff over.
 const STEADY: Duration = Duration::from_secs(300);
 
@@ -376,7 +379,8 @@ impl Guard {
     /// Resolve with the reason to start zt again: after [`GRACE`], two failed
     /// checks in a row, [`POLL`] apart. A check that could not be made decides
     /// nothing.
-    async fn lost(&mut self) -> String {
+    /// With it, for the git tunnel, the hold that keeps sessions off while zt is ended.
+    async fn lost(&mut self) -> (String, Option<std::fs::File>) {
         tokio::time::sleep(GRACE).await;
         let mut misses = 0;
         loop {
@@ -401,7 +405,14 @@ impl Guard {
                 Some(Some(why)) => {
                     misses += 1;
                     if misses >= 2 {
-                        return why;
+                        let Guard::Git(_) = self else {
+                            return (why, None);
+                        };
+                        // Never under a session: ask again at the next check.
+                        match dirs::home_dir().and_then(|h| crate::commands::git_ssh::claim(&h)) {
+                            Some(held) => return (why, Some(held)),
+                            None => misses = 1,
+                        }
                     }
                 }
                 Some(None) => misses = 0,
@@ -425,19 +436,23 @@ async fn supervise(bin: &std::path::Path, args: &[String], mut guard: Guard) -> 
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("starting {}", bin.display()))?;
-        let why = tokio::select! {
+        let (why, held) = tokio::select! {
             biased;
             _ = &mut stop => {
                 let _ = child.kill().await;
                 return Ok(());
             }
-            status = child.wait() => match status {
-                Ok(s) => format!("zt exited ({s})"),
-                Err(e) => format!("zt could not be waited on ({e})"),
-            },
-            why = guard.lost() => why,
+            status = child.wait() => (
+                match status {
+                    Ok(s) => format!("zt exited ({s})"),
+                    Err(e) => format!("zt could not be waited on ({e})"),
+                },
+                None,
+            ),
+            lost = guard.lost() => lost,
         };
         let _ = child.kill().await;
+        drop(held);
         if started.elapsed() >= STEADY {
             backoff = BACKOFF.0;
         }

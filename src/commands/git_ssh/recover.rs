@@ -1,12 +1,14 @@
 //! What `git-ssh` mends by itself before it gives up: a local tunnel that no
 //! longer speaks (one restart) and a certificate the forge refuses (one new one).
 
+use std::fs::File;
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
 
-/// How long a restarted tunnel is given to answer.
-pub(super) const RESTART_WAIT: Duration = Duration::from_secs(10);
+use super::session;
+
 const POLL: Duration = Duration::from_millis(500);
 
 /// A failure this client can do something about.
@@ -129,35 +131,76 @@ pub(super) trait Host {
     fn kill(&self, pid: u32) -> Result<()>;
     /// Whether the port answers with an SSH banner.
     async fn answers(&self) -> bool;
+    /// Whether this system lets the tunnel's process be found and ended.
+    fn supported(&self) -> bool;
 }
 
-/// Have `hanzo link git` start its tunnel again and wait for the banner. Ends
-/// only a zt process that command supervises.
-pub(super) async fn restart<H: Host>(host: &H, port: u16, wait: Duration) -> Result<()> {
-    // Another git process may have had it restarted while this one waited.
-    if host.answers().await {
-        return Ok(());
+/// Have the tunnel answer again, never at the expense of a session using it.
+/// `held` is this run's share in the tunnel: given up to restart, taken back
+/// before returning. Says what was done.
+pub(super) async fn mend<H: Host>(
+    host: &H,
+    home: &Path,
+    held: &mut Option<File>,
+    port: u16,
+    wait: Duration,
+) -> Result<&'static str> {
+    if !host.supported() {
+        bail!("restarting the tunnel is not supported on Windows yet: run `hanzo link git` again");
     }
-    match tunnel_on(&host.processes(), port) {
-        Tunnel::Supervised(pid) => {
-            if let Some(pid) = pid {
-                host.kill(pid)?;
-            }
-        }
-        Tunnel::Orphan(pid) => bail!(
-            "the tunnel on 127.0.0.1:{port} (pid {pid}) is not one `hanzo link git` is running: run `kill {pid}`, then `hanzo link git`"
+    drop(held.take());
+    let done = match session::alone(home) {
+        Some(_alone) => restart(host, home, port, wait).await?,
+        // The share taken below waits until that restart is over.
+        None if session::restarting(home) => "another git session restarted the tunnel",
+        None => bail!(
+            "not restarting the tunnel: another git session is using it; try again when it ends"
         ),
-        Tunnel::Absent => bail!("no tunnel is running here: run `hanzo link git` and leave it running"),
+    };
+    *held = Some(session::share(home).await?);
+    Ok(done)
+}
+
+/// With the tunnel held alone: end the zt process `hanzo link git` supervises,
+/// unless one was ended within `wait` or the port answers after all.
+async fn restart<H: Host>(
+    host: &H,
+    home: &Path,
+    port: u16,
+    wait: Duration,
+) -> Result<&'static str> {
+    if host.answers().await {
+        return Ok("the tunnel answers again");
     }
-    let deadline = tokio::time::Instant::now() + wait;
+    let (left, done) = match session::restarted(home).filter(|age| *age < wait) {
+        Some(age) => (wait - age, "waited for a tunnel restarted moments ago"),
+        None => {
+            match tunnel_on(&host.processes(), port) {
+                Tunnel::Supervised(pid) => {
+                    session::record_restart(home)?;
+                    if let Some(pid) = pid {
+                        host.kill(pid)?;
+                    }
+                }
+                Tunnel::Orphan(pid) => bail!(
+                    "the tunnel on 127.0.0.1:{port} (pid {pid}) is not one `hanzo link git` is running: run `kill {pid}`, then `hanzo link git`"
+                ),
+                Tunnel::Absent => {
+                    bail!("no tunnel is running here: run `hanzo link git` and leave it running")
+                }
+            }
+            (wait, "restarted the tunnel")
+        }
+    };
+    let deadline = tokio::time::Instant::now() + left;
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(POLL).await;
         if host.answers().await {
-            return Ok(());
+            return Ok(done);
         }
     }
     bail!(
-        "restarted the tunnel, and 127.0.0.1:{port} still gives no SSH banner after {}s: see `hanzo link status`",
+        "127.0.0.1:{port} still gives no SSH banner {}s after the tunnel was restarted: see `hanzo link status`",
         wait.as_secs()
     )
 }
@@ -281,6 +324,7 @@ mod tests {
         /// Answers in order; silent once they run out.
         answers: RefCell<VecDeque<bool>>,
         killed: Cell<Option<u32>>,
+        windows: bool,
     }
 
     impl Host for Machine {
@@ -294,6 +338,9 @@ mod tests {
         async fn answers(&self) -> bool {
             self.answers.borrow_mut().pop_front().unwrap_or(false)
         }
+        fn supported(&self) -> bool {
+            !self.windows
+        }
     }
 
     fn machine(ps: String, answers: &[bool]) -> Machine {
@@ -301,30 +348,75 @@ mod tests {
             ps,
             answers: RefCell::new(answers.iter().copied().collect()),
             killed: Cell::new(None),
+            windows: false,
         }
     }
 
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn ours() -> String {
+        format!("10 1 hanzo link git\n11 10 {PROXY}\n")
+    }
+
+    async fn mended(m: &Machine, home: &Path) -> Result<&'static str> {
+        let mut held = Some(session::share(home).await.unwrap());
+        let done = mend(m, home, &mut held, 2224, WAIT).await;
+        assert!(done.is_err() || held.is_some(), "the share is taken back");
+        done
+    }
+
     #[tokio::test]
-    async fn a_restart_ends_the_supervised_proxy_and_waits_for_the_banner() {
-        let ours = format!("10 1 hanzo link git\n11 10 {PROXY}\n");
-        let wait = Duration::from_millis(1200);
-        let m = machine(ours.clone(), &[false, false, true]);
-        restart(&m, 2224, wait).await.unwrap();
+    async fn a_tunnel_another_session_is_using_is_never_ended() {
+        let home = tempfile::tempdir().unwrap();
+        let _transfer = session::share(home.path()).await.unwrap();
+        let m = machine(ours(), &[false, false, false]);
+        let e = mended(&m, home.path()).await.unwrap_err().to_string();
+        assert!(e.contains("another git session is using it"), "{e}");
+        assert_eq!(m.killed.get(), None);
+    }
+
+    #[tokio::test]
+    async fn a_restart_ends_the_supervised_proxy_once_a_window() {
+        let home = tempfile::tempdir().unwrap();
+        let m = machine(ours(), &[false, false, true]);
+        assert_eq!(mended(&m, home.path()).await.unwrap(), "restarted the tunnel");
         assert_eq!(m.killed.get(), Some(11));
 
-        let m = machine(ours, &[]);
-        let e = restart(&m, 2224, wait).await.unwrap_err().to_string();
-        assert!(e.contains("still gives no SSH banner after 1s"), "{e}");
+        // A second run inside the window waits, and ends nothing.
+        let m = machine(ours(), &[false, true]);
+        let done = mended(&m, home.path()).await.unwrap();
+        assert_eq!(done, "waited for a tunnel restarted moments ago");
+        assert_eq!(m.killed.get(), None);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_that_answers_after_all_is_left_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let m = machine(ours(), &[true]);
+        assert_eq!(mended(&m, home.path()).await.unwrap(), "the tunnel answers again");
+        assert_eq!(m.killed.get(), None);
+    }
+
+    #[test]
+    fn a_restart_is_waited_for_as_long_as_the_supervisor_allows_a_start() {
+        assert_eq!(session::RESTART_WAIT, Duration::from_secs(45 + 60));
     }
 
     #[tokio::test]
     async fn a_proxy_nothing_supervises_is_left_alone() {
+        let home = tempfile::tempdir().unwrap();
         let m = machine(format!("11 1 {PROXY}\n"), &[false]);
-        let e = restart(&m, 2224, RESTART_WAIT)
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = mended(&m, home.path()).await.unwrap_err().to_string();
         assert!(e.contains("kill 11") && e.contains("hanzo link git"), "{e}");
         assert_eq!(m.killed.get(), None);
+    }
+
+    #[tokio::test]
+    async fn windows_is_told_recovery_is_not_there_yet() {
+        let home = tempfile::tempdir().unwrap();
+        let mut m = machine(ours(), &[]);
+        m.windows = true;
+        let e = mended(&m, home.path()).await.unwrap_err().to_string();
+        assert!(e.contains("not supported on Windows yet"), "{e}");
     }
 }

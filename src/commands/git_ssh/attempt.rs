@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use anyhow::{bail, Context, Result};
 
 use super::recover::{self, Failed, Fault};
+use super::session;
 use super::*;
 
 pub(super) struct GitRun<'a> {
@@ -22,6 +23,8 @@ pub(super) struct GitRun<'a> {
     pub(super) stdout: &'a mut dyn Write,
     pub(super) stderr: &'a mut dyn Write,
     pub(super) entry: &'a mut AuditEntry,
+    /// This run's share in the tunnel, for as long as it lives.
+    pub(super) held: Option<std::fs::File>,
 }
 
 impl recover::Run for GitRun<'_> {
@@ -118,10 +121,18 @@ impl recover::Run for GitRun<'_> {
     async fn restart_tunnel(&mut self) -> Result<()> {
         let _ = writeln!(
             self.stderr,
-            "hanzo-git-ssh: the local tunnel gives no SSH banner; restarting it"
+            "hanzo-git-ssh: the local tunnel gives no SSH banner"
         );
-        let _guard = lock_in_auth_dir(&self.rc.home_dir, "git-tunnel").await?;
-        recover::restart(&Local, DEFAULT_ZT_PORT, recover::RESTART_WAIT).await
+        let done = recover::mend(
+            &Local,
+            &self.rc.home_dir,
+            &mut self.held,
+            DEFAULT_ZT_PORT,
+            session::RESTART_WAIT,
+        )
+        .await?;
+        let _ = writeln!(self.stderr, "hanzo-git-ssh: {done}; trying again");
+        Ok(())
     }
 
     async fn mint(&mut self) -> Result<()> {
@@ -170,6 +181,10 @@ impl recover::Host for Local {
 
     async fn answers(&self) -> bool {
         answers_ssh(DEFAULT_ZT_PORT).await
+    }
+
+    fn supported(&self) -> bool {
+        !cfg!(windows)
     }
 }
 
