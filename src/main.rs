@@ -90,6 +90,7 @@ enum Commands {
     },
 
     /// Deployments, releases, rollouts, immutable pins, and delivery environments
+    #[command(visible_alias = "deploy")]
     Cd {
         #[command(subcommand)]
         command: Option<CdCommands>,

@@ -941,11 +941,57 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["cd", "gitops"],
-            "List Hanzo CD GitOps applications and applied revisions",
+            "List Hanzo CD applications and active releases",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
             &["cd:read"],
             false,
             false,
+        ),
+        builtin(
+            &["cd", "deploy"],
+            "Deploy an image, function, Compose file, Helm v3 chart, or K8s YAML via /v1/cd/deploy",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "image": { "type": "string" },
+                    "file": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name"],
+            ),
+            &["cd:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["cd", "releases"],
+            "List release history for a Hanzo CD application",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name"],
+            ),
+            &["cd:read"],
+            false,
+            false,
+        ),
+        builtin(
+            &["cd", "adopt"],
+            "Adopt live Kubernetes objects into /v1/cd as release 1",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name", "namespace"],
+            ),
+            &["cd:write"],
+            false,
+            true,
         ),
         builtin(
             &["cd", "sync"],

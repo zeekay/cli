@@ -71,6 +71,29 @@ fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
         };
         assert_eq!(op.path, expected_path, "{argv:?}");
     }
+
+    // `hanzo deploy` is a visible alias of `hanzo cd` and parses the unified `/v1/cd` verbs.
+    for argv in [
+        ["hanzo", "deploy", "status"].as_slice(),
+        ["hanzo", "deploy", "releases", "cloud"].as_slice(),
+        [
+            "hanzo",
+            "cd",
+            "deploy",
+            "api",
+            "--kind",
+            "image",
+            "--image",
+            "ghcr.io/acme/api:v1",
+        ]
+        .as_slice(),
+        ["hanzo", "deploy", "applications", "list"].as_slice(),
+    ] {
+        merged
+            .clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+    }
 }
 
 #[test]

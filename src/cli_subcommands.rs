@@ -75,18 +75,30 @@ pub(crate) enum CiCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum CdCommands {
-    /// Delivery plane health and Hanzo CD GitOps application status
+    /// Delivery plane health and SQL-backed Hanzo CD release status (`/v1/cd/health`, `/v1/cd`)
     Status {
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
-    /// List Hanzo CD GitOps applications, applied revisions, and sync state (`GET /v1/cd`)
+    /// List Hanzo CD applications, active releases, sync, and health (`GET /v1/cd`)
     Gitops {
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
+    /// Deploy a Docker/OCI image, function, Compose file, Helm v3 chart, or K8s YAML via `/v1/cd/deploy`
+    Deploy(commands::cd::DeployArgs),
+    /// List release history for an application (`GET /v1/cd/applications/{name}/releases`)
+    Releases {
+        /// Application name (DNS-1123 label, e.g. `cloud`, `api`)
+        name: String,
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Adopt live Kubernetes objects into `/v1/cd` as release 1 (`POST /v1/cd/applications/{name}/adopt`)
+    Adopt(commands::cd::AdoptArgs),
     /// Sync one application (or roll back when `--revision` is passed) (`/v1/cd/applications/{name}/sync`)
     Sync {
         /// Application name (DNS-1123 label, e.g. `universe-cd`, `cloud`, `site-<slug>`)
@@ -102,15 +114,15 @@ pub(crate) enum CdCommands {
     Rollback {
         /// Application or site name (e.g. `cloud`, `site-<slug>`)
         name: String,
-        /// Historical commit SHA or release id from `status.history`
+        /// Historical release number or revision from `releases` / `status.history`
         revision: String,
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Run the embedded GitOps reconciler (`/v1/cd/reconcile`)
+    /// Nudge the `/v1/cd` leader to reconcile one or all applications (`POST /v1/cd/applications/{name}/sync`)
     Reconcile {
-        /// Optional single Application CR name to reconcile (omit for all discovered sources)
+        /// Optional single CD application name to reconcile (omit for all visible apps)
         #[arg(long)]
         source: Option<String>,
         /// Print as JSON
