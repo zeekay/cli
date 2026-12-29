@@ -52,6 +52,7 @@ pub mod version;
 pub mod watch;
 pub mod weights;
 pub mod zoo;
+pub mod zoo_open_render;
 pub mod zoo_render;
 pub mod zoo_types;
 

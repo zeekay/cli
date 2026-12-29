@@ -9,7 +9,7 @@ use hanzo_client::zoo_types::{
 };
 use serde_json::Value;
 
-fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
+pub(crate) fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
@@ -46,7 +46,7 @@ fn render_table(headers: &[&str], rows: &[Vec<String>]) -> String {
     out
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     let clean = s.replace('\n', " ");
     let count = clean.chars().count();
     if count <= max {
@@ -59,7 +59,7 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn dash_if_empty(s: &str) -> String {
+pub(crate) fn dash_if_empty(s: &str) -> String {
     if s.trim().is_empty() {
         "-".to_string()
     } else {
@@ -476,11 +476,12 @@ pub fn render_model_detail(detail: &ModelDetailOut) -> String {
     let m = &detail.model;
     let mut out = String::new();
     out.push_str(&format!(
-        "{} ({}) — family={} status={} visibility={}\n",
+        "{} ({}) — family={} status={} certified={} visibility={}\n",
         m.name.bold(),
         m.id,
         m.family,
         m.status,
+        m.certified,
         detail.visibility
     ));
     out.push_str(&format!(
@@ -489,6 +490,45 @@ pub fn render_model_detail(detail: &ModelDetailOut) -> String {
         m.context_length,
         dash_if_empty(&m.license)
     ));
+    if let Some(gs) = &m.gates_summary {
+        out.push_str(&format!(
+            "  Gates: master {}/{}  |  quant {}/{}  |  formats certified {}/{}  |  paired={}\n",
+            gs.master_passed,
+            gs.master_total,
+            gs.quant_passed,
+            gs.quant_total,
+            gs.formats_certified,
+            gs.formats_total,
+            gs.paired_certified
+        ));
+    }
+    if !m.hf_repos.is_empty() {
+        out.push_str(&format!("  HF Repos: {}\n", m.hf_repos.join(", ")));
+    }
+    if !m.blockers.is_empty() {
+        out.push_str(&format!("  Blockers: {}\n", m.blockers.join("; ")));
+    }
+    if !m.formats.is_empty() {
+        out.push('\n');
+        let rows: Vec<Vec<String>> = m
+            .formats
+            .iter()
+            .map(|f| {
+                vec![
+                    dash_if_empty(&f.format),
+                    dash_if_empty(&f.role),
+                    format!("{}/{}", f.gates_passed, f.gates_total),
+                    if f.certified { "yes" } else { "no" }.to_string(),
+                    truncate(&dash_if_empty(&f.checkpoint_sha256), 14),
+                    dash_if_empty(&f.hf_repo),
+                ]
+            })
+            .collect();
+        out.push_str(&render_table(
+            &["FORMAT", "ROLE", "GATES", "CERTIFIED", "SHA256", "HF REPO"],
+            &rows,
+        ));
+    }
     if !m.benchmarks.is_empty() {
         out.push('\n');
         let rows: Vec<Vec<String>> = m

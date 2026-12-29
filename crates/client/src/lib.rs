@@ -41,6 +41,8 @@ pub mod zap_stream;
 pub mod zoo;
 pub mod zoo_catalog_types;
 pub mod zoo_lease_types;
+pub mod zoo_open_types;
+pub mod zoo_sse;
 pub mod zoo_types;
 pub mod zoo_zap;
 
@@ -59,6 +61,7 @@ pub use crate::result::{Approval, Outcome};
 pub use crate::zap::ZapClient;
 pub use crate::zap_stream::{ZapEvent, ZapReplay, ZapStream};
 pub use crate::zoo::ZooClient;
+pub use crate::zoo_sse::ZooSseStream;
 pub use crate::zoo_zap::{ZooZapReplay, ZooZapStream};
 
 /// Where the platform answers.

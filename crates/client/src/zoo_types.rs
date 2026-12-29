@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 
 pub use crate::zoo_catalog_types::*;
 pub use crate::zoo_lease_types::*;
+pub use crate::zoo_open_types::*;
 
 /// All 10 canonical top-level AI species exposed by `/v1/zoo/families`.
 pub const CANONICAL_SPECIES: &[&str] = &[
@@ -92,6 +93,7 @@ pub struct UpdatesQuery {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelsQuery {
     pub family: Option<String>,
+    pub tier: Option<String>,
     pub status: Option<String>,
     pub q: Option<String>,
     pub org: Option<String>,
@@ -335,13 +337,43 @@ pub struct OverviewOut {
     pub governance: Option<GovernanceLinks>,
 }
 
-/// Discovery response returned by `GET /v1/zoo`.
+/// Discovery & live status response returned by `GET /v1/zoo`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ZooHomeOut {
     #[serde(default, deserialize_with = "null_as_default")]
     pub visibility: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub generated_at: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub dashboard_url: String,
     #[serde(default)]
     pub realtime: ZooRealtimeInfo,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub gate_policy: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub gate_specs: Vec<ZooGateSpec>,
+    #[serde(default)]
+    pub kpis: ZooKPIs,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub generations: Vec<ZooGenerationSummary>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub specialists: Vec<ZooGenerationSummary>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub recent_updates: Vec<ZooUpdateEntry>,
+    #[serde(default)]
+    pub gpu: ZooGPUSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overview: Option<OverviewOut>,
     #[serde(flatten)]

@@ -14,14 +14,18 @@ use serde_json::Value;
 
 use crate::error::Error;
 use crate::http::{Http, Method, Request, Transport};
+use crate::zoo_sse::ZooSseStream;
 use crate::zoo_types::{
     AuditOut, ChainOut, ClaimLeaseRequest, CommonsArtifact, CommonsOut, CommonsQuery,
     ConfirmAuditRequest, DatasetsOut, DatasetsQuery, FamiliesOut, FamiliesQuery, FamilyDetailOut,
-    FederatedOut, GenerationDetailOut, HealthOut, LeaseOut, MemoryBank, MemoryBanksOut,
-    MemoryBanksQuery, ModelDetailOut, ModelsOut, ModelsQuery, OverviewOut, PostUpdateOut,
-    PostUpdateRequest, RecordAuditRequest, ReleaseIndexOut, ReleaseIndexQuery, ReleaseLeaseRequest,
-    RenewLeaseRequest, RunsOut, RunsQuery, ScopeQuery, UpdateGenerationRequest, UpdatesOut,
-    UpdatesQuery, ZooHomeOut, ZooStreamQuery, ZooZapEvent,
+    FederatedOut, FrontierGenerationDetailOut, GenerationDetailOut, HealthOut, LeaseOut,
+    MemoryBank, MemoryBanksOut, MemoryBanksQuery, ModelDetailOut, ModelsOut, ModelsQuery,
+    OverviewOut, PostUpdateOut, PostUpdateRequest, RecordAuditRequest, ReleaseIndexOut,
+    ReleaseIndexQuery, ReleaseLeaseRequest, RenewLeaseRequest, ResourceQuery, RunsOut, RunsQuery,
+    ScopeQuery, UpdateGenerationRequest, UpdatesOut, UpdatesQuery, ZooAncestorsOut,
+    ZooDescendantsOut, ZooFleetOut, ZooFleetQuery, ZooGenerationsOut, ZooHomeOut,
+    ZooSpecimenOut, ZooSseQuery, ZooStreamQuery, ZooUpdateEntry, ZooUpdatePostRequest,
+    ZooZapEvent,
 };
 use crate::zoo_zap::{self, ZooZapReplay, ZooZapStream};
 use crate::API;
@@ -95,6 +99,23 @@ impl ZooClient<Http> {
         .await
     }
 
+    /// Open a streaming HTTP SSE subscription on `GET /v1/zoo/stream`.
+    pub async fn open_sse_stream(
+        &self,
+        query: &ZooSseQuery,
+        connect_timeout: Duration,
+    ) -> Result<ZooSseStream, Error> {
+        let org = self.effective_org(query.org.as_deref());
+        ZooSseStream::connect(
+            &self.base,
+            self.token.as_deref(),
+            org,
+            query.clone(),
+            connect_timeout,
+        )
+        .await
+    }
+
     /// Stream live binary ZAP v2 events over `GET /v1/ws` until EOF or until
     /// `on_event` returns `false`. Zero polling, zero sleep. Returns the highest
     /// observed durable bus sequence cursor.
@@ -158,6 +179,14 @@ impl<T: Transport> ZooClient<T> {
         let s = org.into();
         self.org = (!s.trim().is_empty()).then_some(s);
         self
+    }
+
+    /// Returns true if a non-empty Bearer token is configured on this client.
+    pub fn has_token(&self) -> bool {
+        self.token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
     }
 
     /// Current API base URL (without trailing slash).
@@ -261,10 +290,105 @@ impl<T: Transport> ZooClient<T> {
             .await
     }
 
+    /// `GET /v1/zoo/generations`
+    pub async fn generations(&self, scope: &ScopeQuery) -> Result<ZooGenerationsOut, Error> {
+        let pairs = self.scope_pairs(scope);
+        self.get_json("/v1/zoo/generations", &pairs, scope.org.as_deref())
+            .await
+    }
+
+    /// `GET /v1/zoo/generations/{gen}`
+    pub async fn frontier_generation(
+        &self,
+        gen: &str,
+        scope: &ScopeQuery,
+    ) -> Result<FrontierGenerationDetailOut, Error> {
+        let path = format!("/v1/zoo/generations/{}", encode_segment(gen));
+        let pairs = self.scope_pairs(scope);
+        self.get_json(&path, &pairs, scope.org.as_deref()).await
+    }
+
+    /// `GET /v1/zoo/specimens/{id}`
+    pub async fn specimen(&self, id: &str, scope: &ScopeQuery) -> Result<ZooSpecimenOut, Error> {
+        let path = format!("/v1/zoo/specimens/{}", encode_segment(id));
+        let pairs = self.scope_pairs(scope);
+        self.get_json(&path, &pairs, scope.org.as_deref()).await
+    }
+
+    /// `GET /v1/zoo/specimens/{id}/ancestors`
+    pub async fn specimen_ancestors(
+        &self,
+        id: &str,
+        scope: &ScopeQuery,
+    ) -> Result<ZooAncestorsOut, Error> {
+        let path = format!("/v1/zoo/specimens/{}/ancestors", encode_segment(id));
+        let pairs = self.scope_pairs(scope);
+        self.get_json(&path, &pairs, scope.org.as_deref()).await
+    }
+
+    /// `GET /v1/zoo/specimens/{id}/descendants`
+    pub async fn specimen_descendants(
+        &self,
+        id: &str,
+        relation: Option<&str>,
+        scope: &ScopeQuery,
+    ) -> Result<ZooDescendantsOut, Error> {
+        let path = format!("/v1/zoo/specimens/{}/descendants", encode_segment(id));
+        let mut pairs = self.scope_pairs(scope);
+        push_opt(&mut pairs, "relation", relation);
+        self.get_json(&path, &pairs, scope.org.as_deref()).await
+    }
+
+    /// `GET /v1/zoo/fleet` (strictly Bearer-authenticated)
+    pub async fn fleet(&self, query: &ZooFleetQuery) -> Result<ZooFleetOut, Error> {
+        let mut pairs = Vec::new();
+        push_opt(&mut pairs, "status", query.status.as_deref());
+        push_opt(&mut pairs, "target_model", query.target_model.as_deref());
+        push_opt(&mut pairs, "machine_id", query.machine_id.as_deref());
+        push_opt(&mut pairs, "phase", query.phase.as_deref());
+        push_opt(&mut pairs, "org", self.effective_org(query.org.as_deref()));
+        self.get_json("/v1/zoo/fleet", &pairs, query.org.as_deref())
+            .await
+    }
+
+    /// Generic live GET for Open Intelligence `/v1/zoo/*` resource endpoints
+    /// (`hypotheses`, `experiments`, `evaluations`, `benchmarks`, `papers`,
+    /// `network`, `contributions`, `verifications`, `rewards`, `releases`,
+    /// `receipts`, `models/{id}/artifacts`, and their `/{id}` detail routes).
+    pub async fn resource_get(
+        &self,
+        path: &str,
+        query: &ResourceQuery,
+    ) -> Result<Value, Error> {
+        let mut pairs = Vec::new();
+        push_opt(&mut pairs, "q", query.q.as_deref());
+        push_opt(&mut pairs, "status", query.status.as_deref());
+        push_opt(&mut pairs, "domain", query.domain.as_deref());
+        push_opt(&mut pairs, "model", query.model.as_deref());
+        push_opt(&mut pairs, "benchmark", query.benchmark.as_deref());
+        push_opt(&mut pairs, "contributor", query.contributor.as_deref());
+        push_opt(&mut pairs, "recipient", query.recipient.as_deref());
+        push_opt(&mut pairs, "species", query.species.as_deref());
+        push_opt(&mut pairs, "family", query.family.as_deref());
+        if let Some(confirmed) = query.confirmed {
+            pairs.push(("confirmed", confirmed.to_string()));
+        }
+        if let Some(limit) = query.limit {
+            pairs.push(("limit", limit.to_string()));
+        }
+        push_opt(&mut pairs, "cursor", query.cursor.as_deref());
+        push_opt(&mut pairs, "org", self.effective_org(query.org.as_deref()));
+        if query.include_private {
+            pairs.push(("include_private", "true".to_string()));
+        }
+        self.get_json(path, &pairs, query.org.as_deref()).await
+    }
+
     /// `GET /v1/zoo/models`
     pub async fn models(&self, query: &ModelsQuery) -> Result<ModelsOut, Error> {
         let mut pairs = Vec::new();
         push_opt(&mut pairs, "family", query.family.as_deref());
+        push_opt(&mut pairs, "tier", query.tier.as_deref());
         push_opt(&mut pairs, "status", query.status.as_deref());
         push_opt(&mut pairs, "q", query.q.as_deref());
         push_opt(&mut pairs, "org", self.effective_org(query.org.as_deref()));
@@ -423,6 +547,19 @@ impl<T: Transport> ZooClient<T> {
             source,
         })?;
         self.send_json(Method::PUT, &path, &[], Some(body), payload.org.as_deref())
+            .await
+    }
+
+    /// `POST /v1/zoo/updates`
+    pub async fn post_zoo_update(
+        &self,
+        req: &ZooUpdatePostRequest,
+    ) -> Result<ZooUpdateEntry, Error> {
+        let body = serde_json::to_value(req).map_err(|source| Error::Decode {
+            status: 0,
+            source,
+        })?;
+        self.send_json(Method::POST, "/v1/zoo/updates", &[], Some(body), None)
             .await
     }
 

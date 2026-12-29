@@ -36,6 +36,7 @@ pub enum UpdateKind {
     Milestone,
     Training,
     Gate,
+    Status,
     Release,
     Blocker,
     Note,
@@ -47,11 +48,278 @@ impl UpdateKind {
             Self::Milestone => "milestone",
             Self::Training => "training",
             Self::Gate => "gate",
+            Self::Status => "status",
             Self::Release => "release",
             Self::Blocker => "blocker",
             Self::Note => "note",
         }
     }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[value(rename_all = "lowercase")]
+pub enum LineageDirection {
+    All,
+    Ancestors,
+    Descendants,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct UpdatesPostArgs {
+    /// Short headline for the update
+    #[arg(long, value_name = "TITLE")]
+    pub title: String,
+    /// Detailed update message/body
+    #[arg(long, alias = "body", value_name = "TEXT", default_value = "")]
+    pub message: String,
+    /// Target model family (e.g. `zen7`, `Zen 7`)
+    #[arg(long, value_name = "FAMILY")]
+    pub family: Option<String>,
+    /// Target model slug (e.g. `zen7-35b-a3b`)
+    #[arg(long = "model", alias = "model-slug", value_name = "SLUG")]
+    pub model: Option<String>,
+    /// Optional canonical species ID (pairs with `--gen` for generation-scoped updates)
+    #[arg(long, value_name = "SPECIES")]
+    pub species: Option<String>,
+    /// Optional generation ID (pairs with `--species` for generation-scoped updates)
+    #[arg(long = "gen", value_name = "GEN")]
+    pub gen: Option<String>,
+    /// Update kind (`milestone|training|gate|status|release|blocker|note`)
+    #[arg(long, value_enum, ignore_case = true, default_value_t = UpdateKind::Note)]
+    pub kind: UpdateKind,
+    /// Optional receipt URL or reference
+    #[arg(long = "receipt", value_name = "REF")]
+    pub receipt: Option<String>,
+    /// Optional git commit SHA (for generation-scoped updates)
+    #[arg(long = "commit", value_name = "SHA")]
+    pub commit: Option<String>,
+    /// Optional JSON object of structured metrics (for generation-scoped updates)
+    #[arg(long = "metrics", value_name = "JSON")]
+    pub metrics: Option<String>,
+    /// Visibility (`public` or `private`)
+    #[arg(long, value_enum, ignore_case = true)]
+    pub visibility: Option<Visibility>,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum UpdatesAction {
+    /// Post a live status/milestone update (`POST /v1/zoo/updates` or generation updates; requires auth)
+    Post(Box<UpdatesPostArgs>),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooLineageArgs {
+    /// Specimen or model identifier
+    #[arg(value_name = "ID")]
+    pub id: String,
+    /// Traversal direction (`all`, `ancestors`, or `descendants`)
+    #[arg(long, value_enum, ignore_case = true, default_value_t = LineageDirection::All)]
+    pub direction: LineageDirection,
+    /// Optional derivation relation filter for descendants (`finetune`, `adapter`, `merge`, `quantized`)
+    #[arg(long, value_name = "REL")]
+    pub relation: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooReceiptsArgs {
+    /// Optional receipt or model identifier
+    #[arg(value_name = "ID")]
+    pub id: Option<String>,
+    /// Filter by species ID
+    #[arg(long, value_name = "SPECIES")]
+    pub species: Option<String>,
+    /// Filter by family ID
+    #[arg(long, value_name = "FAMILY")]
+    pub family: Option<String>,
+    /// Filter by confirmation state (`true` or `false`)
+    #[arg(long, value_name = "BOOL")]
+    pub confirmed: Option<bool>,
+    /// Maximum records to return
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooReleasesArgs {
+    /// Filter by species ID
+    #[arg(long, value_name = "SPECIES")]
+    pub species: Option<String>,
+    /// Filter by family ID
+    #[arg(long, value_name = "FAMILY")]
+    pub family: Option<String>,
+    /// Filter by human confirmation state (`true` or `false`)
+    #[arg(long, value_name = "BOOL")]
+    pub confirmed: Option<bool>,
+    /// Maximum releases to return
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooDomainListArgs {
+    /// Optional item ID
+    #[arg(value_name = "ID")]
+    pub id: Option<String>,
+    /// Filter by status
+    #[arg(long, value_name = "STATUS")]
+    pub status: Option<String>,
+    /// Filter by domain
+    #[arg(long, value_name = "DOMAIN")]
+    pub domain: Option<String>,
+    /// Free-text search query
+    #[arg(short = 'q', long = "query", value_name = "QUERY")]
+    pub query: Option<String>,
+    /// Maximum items per page
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Pagination cursor
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooEvalListArgs {
+    /// Optional evaluation ID
+    #[arg(value_name = "ID")]
+    pub id: Option<String>,
+    /// Filter by model ID
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Filter by benchmark ID
+    #[arg(long, value_name = "BENCHMARK")]
+    pub benchmark: Option<String>,
+    /// Filter by status
+    #[arg(long, value_name = "STATUS")]
+    pub status: Option<String>,
+    /// Free-text search query
+    #[arg(short = 'q', long = "query", value_name = "QUERY")]
+    pub query: Option<String>,
+    /// Maximum items per page
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Pagination cursor
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooBenchmarkListArgs {
+    /// Optional benchmark ID
+    #[arg(value_name = "ID")]
+    pub id: Option<String>,
+    /// Filter by domain
+    #[arg(long, value_name = "DOMAIN")]
+    pub domain: Option<String>,
+    /// Filter by model ID
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Free-text search query
+    #[arg(short = 'q', long = "query", value_name = "QUERY")]
+    pub query: Option<String>,
+    /// Maximum items per page
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Pagination cursor
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooFleetListArgs {
+    /// Filter by machine ID
+    #[arg(long, value_name = "MACHINE")]
+    pub machine: Option<String>,
+    /// Filter by target model ID
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// Filter by work phase
+    #[arg(long, value_name = "PHASE")]
+    pub phase: Option<String>,
+    /// Filter by agent status (`active|stale|expired|completed|failed`)
+    #[arg(long, value_name = "STATUS")]
+    pub status: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooBasicListArgs {
+    /// Optional item ID
+    #[arg(value_name = "ID")]
+    pub id: Option<String>,
+    /// Filter by status
+    #[arg(long, value_name = "STATUS")]
+    pub status: Option<String>,
+    /// Free-text search query
+    #[arg(short = 'q', long = "query", value_name = "QUERY")]
+    pub query: Option<String>,
+    /// Maximum items per page
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Pagination cursor
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooContribListArgs {
+    /// Optional contribution ID
+    #[arg(value_name = "ID")]
+    pub id: Option<String>,
+    /// Filter by status
+    #[arg(long, value_name = "STATUS")]
+    pub status: Option<String>,
+    /// Filter by contributor handle/address
+    #[arg(long, value_name = "CONTRIBUTOR")]
+    pub contributor: Option<String>,
+    /// Free-text search query
+    #[arg(short = 'q', long = "query", value_name = "QUERY")]
+    pub query: Option<String>,
+    /// Maximum items per page
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Pagination cursor
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooRewardListArgs {
+    /// Optional reward ID
+    #[arg(value_name = "ID")]
+    pub id: Option<String>,
+    /// Filter by status
+    #[arg(long, value_name = "STATUS")]
+    pub status: Option<String>,
+    /// Filter by recipient handle/address
+    #[arg(long, value_name = "RECIPIENT")]
+    pub recipient: Option<String>,
+    /// Free-text search query
+    #[arg(short = 'q', long = "query", value_name = "QUERY")]
+    pub query: Option<String>,
+    /// Maximum items per page
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Pagination cursor
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ZooWatchArgs {
+    /// Optional species filter
+    #[arg(long, value_name = "SPECIES")]
+    pub species: Option<String>,
+    /// Optional family filter
+    #[arg(long, value_name = "FAMILY")]
+    pub family: Option<String>,
+    /// Optional SSE event type filter
+    #[arg(long, value_name = "EVENT")]
+    pub event: Option<String>,
+    /// Resume from an SSE `Last-Event-ID`
+    #[arg(long = "last-event-id", value_name = "ID")]
+    pub last_event_id: Option<String>,
+    /// Stop after receiving N matching events (0 = stream until EOF / Ctrl-C)
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub limit: usize,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +362,9 @@ pub enum ZooCommand {
     /// Aggregated Global AI Zoo summary (`GET /v1/zoo/overview`)
     Overview,
 
+    /// Live Zoo Open Intelligence status, KPIs, gate policy, and generation summaries (`GET /v1/zoo`)
+    Status,
+
     /// List all 10 canonical AI species with generation readiness (`GET /v1/zoo/families`)
     Families {
         /// Filter by canonical species ID (e.g. `zen`, `kai`, `enso`, `sekai`, `jin`, `satori`, `zoo`, `search`, `guard`, `agents`)
@@ -105,6 +376,13 @@ pub enum ZooCommand {
         /// Free-text search query
         #[arg(short = 'q', long = "query", value_name = "QUERY")]
         query: Option<String>,
+    },
+
+    /// List core & specialist generations, or inspect one generation (`GET /v1/zoo/generations[/{gen}]`)
+    Generations {
+        /// Optional generation or specialist family ID (e.g. `zen7`, `kai`)
+        #[arg(value_name = "GEN")]
+        gen: Option<String>,
     },
 
     /// Inspect one AI species and its generations (`GET /v1/zoo/families/{species}`)
@@ -124,8 +402,10 @@ pub enum ZooCommand {
         gen: String,
     },
 
-    /// Filterable status update timeline across species & generations (`GET /v1/zoo/updates`)
+    /// Filterable status update timeline, or `updates post` to publish an update (`GET|POST /v1/zoo/updates`)
     Updates {
+        #[command(subcommand)]
+        action: Option<UpdatesAction>,
         /// Filter by species ID
         #[arg(long, value_name = "SPECIES")]
         species: Option<String>,
@@ -148,6 +428,9 @@ pub enum ZooCommand {
         /// Filter by model family
         #[arg(long, value_name = "FAMILY")]
         family: Option<String>,
+        /// Filter by model tier (`core`, `specialist`, `zen`, etc.)
+        #[arg(long, value_name = "TIER")]
+        tier: Option<String>,
         /// Filter by status
         #[arg(long, value_name = "STATUS")]
         status: Option<String>,
@@ -157,11 +440,77 @@ pub enum ZooCommand {
     },
 
     /// Inspect one Zoo model by ID (`GET /v1/zoo/models/{id}`)
+    Show {
+        /// Model identifier
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+
+    /// Inspect one Zoo model by ID (`GET /v1/zoo/models/{id}`)
     Model {
         /// Model identifier
         #[arg(value_name = "ID")]
         id: String,
     },
+
+    /// Inspect model/specimen lineage DAG — parents, ancestors, and descendants (`GET /v1/zoo/specimens/{id}*`)
+    Lineage(Box<ZooLineageArgs>),
+
+    /// Inspect published weight & serving artifacts for a model (`GET /v1/zoo/models/{id}/artifacts`)
+    Artifacts {
+        /// Model identifier
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+
+    /// Show live certification gate results retrieved from `/v1/zoo/models/{id}` (never hardcoded)
+    Gates {
+        /// Model identifier
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Optional serving format filter (e.g. `bf16`, `nvfp4`, `ptq1_0`)
+        #[arg(long, value_name = "FORMAT")]
+        format: Option<String>,
+    },
+
+    /// List cryptographic audit & gate receipts, or inspect receipts for one ID (`GET /v1/zoo/receipts[/{id}]`)
+    Receipts(Box<ZooReceiptsArgs>),
+
+    /// List release matrix & certified releases (`GET /v1/zoo/releases` / `/v1/zoo/release-index`)
+    Releases(Box<ZooReleasesArgs>),
+
+    /// List Open Intelligence hypotheses, or inspect one by ID (`GET /v1/zoo/hypotheses[/{id}]`)
+    Hypotheses(Box<ZooDomainListArgs>),
+
+    /// List Open Intelligence experiments, or inspect one by ID (`GET /v1/zoo/experiments[/{id}]`)
+    Experiments(Box<ZooDomainListArgs>),
+
+    /// List evaluations, or inspect one by ID (`GET /v1/zoo/evaluations[/{id}]`)
+    Evaluations(Box<ZooEvalListArgs>),
+
+    /// List benchmarks, or inspect one by ID (`GET /v1/zoo/benchmarks[/{id}]`)
+    Benchmarks(Box<ZooBenchmarkListArgs>),
+
+    /// List published research papers, or inspect one by ID (`GET /v1/zoo/papers[/{id}]`)
+    Papers(Box<ZooDomainListArgs>),
+
+    /// Live Autonomous Science Fleet agents & alerts (`GET /v1/zoo/fleet`; requires auth)
+    Fleet(Box<ZooFleetListArgs>),
+
+    /// Open Intelligence network status & peers (`GET /v1/zoo/network[/{id}]`)
+    Network(Box<ZooBasicListArgs>),
+
+    /// List Open Intelligence contributions, or inspect one by ID (`GET /v1/zoo/contributions[/{id}]`)
+    Contributions(Box<ZooContribListArgs>),
+
+    /// List Proof-of-AI & scientific verifications, or inspect one by ID (`GET /v1/zoo/verifications[/{id}]`)
+    Verifications(Box<ZooBasicListArgs>),
+
+    /// List Open Intelligence rewards & payouts, or inspect one by ID (`GET /v1/zoo/rewards[/{id}]`)
+    Rewards(Box<ZooRewardListArgs>),
+
+    /// Watch live Zoo Open Intelligence SSE events from `GET /v1/zoo/stream`
+    Watch(Box<ZooWatchArgs>),
 
     /// Explore training, evolution, inference, and benchmark runs (`GET /v1/zoo/runs`)
     Runs {
@@ -224,7 +573,7 @@ pub enum ZooCommand {
     },
 
     /// List Shared Memory Banks, or inspect one bank by ID (`GET /v1/zoo/memory-banks[/{id}]`)
-    #[command(name = "memory-banks")]
+    #[command(name = "memory", visible_alias = "memory-banks")]
     MemoryBanks {
         /// Optional memory bank ID for detail view
         #[arg(value_name = "ID")]

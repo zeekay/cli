@@ -38,7 +38,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Ci { command } => dispatch_ci(command, &mut config).await?,
         Commands::Cd { command } => dispatch_cd(command, &mut config).await?,
         Commands::Science(args) => commands::science::run(&mut config, args).await?,
-        Commands::Zoo(args) => commands::zoo::run(&mut config, args).await?,
+        Commands::Zoo(args) => commands::zoo::run(&mut config, *args).await?,
         Commands::Model { command } => commands::model::dispatch(command, &mut config).await?,
         Commands::Data { command } => commands::data::run(&mut config, command).await?,
         Commands::Memory { command } => commands::memory::run(&mut config, command).await?,

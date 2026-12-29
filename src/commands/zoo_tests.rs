@@ -620,7 +620,7 @@ fn parse_zoo(argv: &[&str]) -> crate::commands::zoo_types::ZooArgs {
     let cli =
         Cli::try_parse_from(&hoisted).unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
     match cli.command {
-        Some(Commands::Zoo(args)) => args,
+        Some(Commands::Zoo(args)) => *args,
         _ => panic!("expected Commands::Zoo for {argv:?}"),
     }
 }

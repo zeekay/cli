@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::zoo_open_types::{
+    PublicationState, PublishedClaim, ZooGatesSummary, ZooModelFormat, ZooModelProvenance,
+};
 use crate::zoo_types::null_as_default;
 
 // ── Models ───────────────────────────────────────────────────────────────────
@@ -130,15 +133,123 @@ pub struct ZooModel {
         skip_serializing_if = "String::is_empty",
         deserialize_with = "null_as_default"
     )]
+    pub family_slug: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64_local")]
+    pub generation: i64,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub tier: String,
     #[serde(
         default,
         skip_serializing_if = "String::is_empty",
         deserialize_with = "null_as_default"
     )]
+    pub visibility: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub availability: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub architecture: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub foundation: String,
     #[serde(default)]
     pub context_length: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub thinking_mode: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub looping_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    pub capabilities: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub hardware_class: String,
+    #[serde(default)]
+    pub shared_weights: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub shared_weights_base: String,
+    #[serde(default)]
+    pub paired_required: bool,
+    #[serde(default)]
+    pub certified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gates_summary: Option<ZooGatesSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    pub formats: Vec<ZooModelFormat>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    pub hf_repos: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    pub blockers: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub owner: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub eta: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub active_job_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub notes: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub published_summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    pub published_claims: Vec<PublishedClaim>,
+    #[serde(default)]
+    pub publish_gate_receipts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<PublicationState>,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_as_default"
+    )]
+    pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ModelPricing>,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -161,6 +272,10 @@ pub struct ZooModel {
     pub shared_memory_banks: Vec<MemoryBankRef>,
 }
 
+fn is_zero_i64_local(v: &i64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelsOut {
     #[serde(default, deserialize_with = "null_as_default")]
@@ -179,6 +294,8 @@ pub struct ModelDetailOut {
     pub visibility: String,
     #[serde(default)]
     pub model: ZooModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ZooModelProvenance>,
 }
 
 // ── Datasets ─────────────────────────────────────────────────────────────────
