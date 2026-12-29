@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use super::{normalize_known_host, KnownHostsDb};
+use super::{known_host_field_matches, normalize_known_host, KnownHostsDb};
 
 /// The Factory's names on Hanzo ZT: one server, reached through the one tunnel.
 pub(crate) const ZT_NAMES: [&str; 6] = [
@@ -22,6 +22,10 @@ pub(crate) const ZT_NAMES: [&str; 6] = [
 const HOST_KEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAw9mZmfVwfUmnKg5T1Rzz8huXxbGE08wGo6+Sq3qYRk";
 
+/// Keys this CLI pinned before [`HOST_KEY`]. A rotation moves the old one here,
+/// and the next `hanzo link git` replaces it where it finds it.
+const FORMER_KEYS: &[&str] = &[];
+
 pub(super) fn is_zt_name(host: &str) -> bool {
     ZT_NAMES.contains(&host.trim().to_ascii_lowercase().as_str())
 }
@@ -35,9 +39,14 @@ pub(super) fn is_factory_host(host: &str) -> bool {
 }
 
 /// Record the Factory's host key for the local tunnel on `port` and its `.zt`
-/// names, so a first clone does not stop at an unknown host. An entry already
-/// there for the tunnel is left as it is, so a key that differs still refuses.
+/// names, so a first clone does not stop at an unknown host. A key this CLI
+/// pinned before is replaced; any other key is the person's and stays, so one
+/// that differs still refuses.
 pub(crate) fn ensure_known_host(home: &Path, port: u16) -> Result<bool> {
+    record(home, port, HOST_KEY, FORMER_KEYS)
+}
+
+fn record(home: &Path, port: u16, key: &str, former: &[&str]) -> Result<bool> {
     let path = home.join(".ssh").join("known_hosts");
     let existing = match std::fs::read_to_string(&path) {
         Ok(s) => s,
@@ -45,28 +54,48 @@ pub(crate) fn ensure_known_host(home: &Path, port: u16) -> Result<bool> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let tunnel = normalize_known_host("127.0.0.1", &port.to_string());
-    let covered = KnownHostsDb::parse(&existing).covers(&tunnel);
-    if covered {
+    let ours = |host_field: &str| {
+        ZT_NAMES
+            .iter()
+            .copied()
+            .chain([tunnel.as_str()])
+            .any(|name| known_host_field_matches(host_field, name))
+    };
+    let mut updated: String = existing
+        .split_inclusive('\n')
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            let host = words.next().unwrap_or_default();
+            let held = words.take(2).collect::<Vec<_>>().join(" ");
+            if !host.starts_with(['#', '@']) && former.contains(&held.as_str()) && ours(host) {
+                let end = if line.ends_with('\n') { "\n" } else { "" };
+                format!("{host} {key}{end}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !KnownHostsDb::parse(&updated).covers(&tunnel) {
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&format!("{},{tunnel} {key}\n", ZT_NAMES.join(",")));
+    }
+    if updated == existing {
         return Ok(false);
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).context("creating ~/.ssh")?;
     }
     let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
+    opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let gap = if existing.is_empty() || existing.ends_with('\n') {
-        ""
-    } else {
-        "\n"
-    };
-    let line = format!("{gap}{},{tunnel} {HOST_KEY}\n", ZT_NAMES.join(","));
     opts.open(&path)
-        .and_then(|mut f| f.write_all(line.as_bytes()))
+        .and_then(|mut f| f.write_all(updated.as_bytes()))
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(true)
 }
@@ -141,5 +170,35 @@ mod tests {
         assert_eq!(refusal(9, 1, said), None);
         assert_eq!(refusal(0, 0, said), None);
         assert_eq!(refusal(0, 1, b"no such repository\n"), None);
+    }
+
+    #[test]
+    fn a_former_pin_is_replaced_and_an_unknown_key_is_not() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".ssh/known_hosts");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "other.example ssh-ed25519 AAAA\n[127.0.0.1]:2224 ssh-ed25519 AAAA\ngit.zt ssh-ed25519 CCCC\n",
+        )
+        .unwrap();
+        assert!(record(home.path(), 2224, "ssh-ed25519 BBBB", &["ssh-ed25519 AAAA"]).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "other.example ssh-ed25519 AAAA\n[127.0.0.1]:2224 ssh-ed25519 BBBB\ngit.zt ssh-ed25519 CCCC\n"
+        );
+    }
+
+    #[test]
+    fn a_refused_key_names_the_file_and_line_that_disagree() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("known_hosts");
+        std::fs::write(&path, "# mine\ngit.zt ssh-ed25519 AAAA\n").unwrap();
+        let db = KnownHostsDb::load(&path).unwrap();
+        let e = db
+            .verify("git.zt", "22", "ssh-ed25519", b"another")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(&format!("line 2 of {}", path.display())), "{e}");
     }
 }

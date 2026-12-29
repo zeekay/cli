@@ -1163,6 +1163,8 @@ impl PacketReader {
 
 #[derive(Debug, Clone)]
 struct KnownHostEntry {
+    /// Where it stands in the file, from 1.
+    line: usize,
     revoked: bool,
     cert_authority: bool,
     host_field: String,
@@ -1172,6 +1174,7 @@ struct KnownHostEntry {
 
 #[derive(Debug, Clone)]
 struct KnownHostsDb {
+    path: PathBuf,
     entries: Vec<KnownHostEntry>,
 }
 
@@ -1179,12 +1182,15 @@ impl KnownHostsDb {
     fn load(path: &Path) -> Result<Self> {
         let raw =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        Ok(Self::parse(&raw))
+        Ok(Self {
+            path: path.to_path_buf(),
+            ..Self::parse(&raw)
+        })
     }
 
     fn parse(raw: &str) -> Self {
         let mut entries = Vec::new();
-        for line in raw.lines() {
+        for (index, line) in raw.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -1211,6 +1217,7 @@ impl KnownHostsDb {
                 continue;
             };
             entries.push(KnownHostEntry {
+                line: index + 1,
                 revoked,
                 cert_authority,
                 host_field: host_field.to_string(),
@@ -1218,7 +1225,10 @@ impl KnownHostsDb {
                 key_blob,
             });
         }
-        Self { entries }
+        Self {
+            path: PathBuf::new(),
+            entries,
+        }
     }
 
     fn covers(&self, target: &str) -> bool {
@@ -1232,17 +1242,21 @@ impl KnownHostsDb {
             bail!("classical NIST ECDSA host key {key_algo:?} is disabled; use ML-DSA or Ed25519");
         }
         let target = normalize_known_host(host, port);
-        let mut saw_host_match = false;
+        let mut other = None;
         let mut saw_key_match = false;
         for entry in &self.entries {
             if entry.cert_authority {
                 continue;
             }
             if entry.revoked && entry.key_blob == key_blob {
-                bail!("known_hosts: host key for {target} is revoked");
+                bail!(
+                    "known_hosts: host key for {target} is revoked at line {} of {}",
+                    entry.line,
+                    self.path.display()
+                );
             }
             if known_host_field_matches(&entry.host_field, &target) {
-                saw_host_match = true;
+                other.get_or_insert(entry.line);
                 if entry.key_blob == key_blob {
                     saw_key_match = true;
                 }
@@ -1251,9 +1265,10 @@ impl KnownHostsDb {
         if saw_key_match {
             return Ok(());
         }
-        if saw_host_match {
+        if let Some(line) = other {
             bail!(
-                "known_hosts: host key mismatch for {target} (got {})",
+                "known_hosts: host key mismatch for {target}: line {line} of {} holds another key than the server's {}",
+                self.path.display(),
                 sha256_fingerprint(key_blob)
             );
         }
