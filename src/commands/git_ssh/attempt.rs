@@ -1,0 +1,179 @@
+//! One `git-ssh` attempt against the Factory, and the two things that mend it.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use anyhow::{bail, Context, Result};
+
+use super::recover::{self, Failed, Fault};
+use super::*;
+
+pub(super) struct GitRun<'a> {
+    pub(super) rc: &'a RunConfig,
+    pub(super) opts: &'a CliOpts,
+    pub(super) user: String,
+    pub(super) connect_host: String,
+    pub(super) port: String,
+    pub(super) kh_path: PathBuf,
+    pub(super) kh_db: KnownHostsDb,
+    pub(super) env_vars: Vec<(String, String)>,
+    pub(super) stdin: Option<Box<dyn Read + Send>>,
+    pub(super) stdout: &'a mut dyn Write,
+    pub(super) stderr: &'a mut dyn Write,
+    pub(super) entry: &'a mut AuditEntry,
+}
+
+impl recover::Run for GitRun<'_> {
+    async fn attempt(&mut self) -> Result<i32, Failed> {
+        let signer = fresh_signer(&self.rc.home_dir, SystemTime::now(), mint_iam_cert())
+            .await
+            .map_err(|err| {
+                Failed::plain(format!(
+                    "no IAM SSH certificate: {err:#} (sign in with `hanzo auth login`)"
+                ))
+            })?;
+
+        let (stream, transport_name) = dial_transport(self.rc, &self.opts.raw_host).await.map_err(
+            |(transport_name, err)| {
+                self.entry.transport = transport_name.to_string();
+                Failed {
+                    fault: Some(Fault::Silent),
+                    message: format!("dial failed ({transport_name}): {err}"),
+                }
+            },
+        )?;
+        self.entry.transport = transport_name.to_string();
+
+        let canonical_addr = join_host_port(&self.connect_host, &self.port);
+        let host_key_algos =
+            preferred_host_key_algos(&self.kh_path, &self.connect_host, &self.port);
+        let (mut conn, kex_info) = SshConnection::handshake(
+            stream,
+            &self.connect_host,
+            &self.port,
+            &host_key_algos,
+            &self.kh_db,
+            self.opts.verbose,
+        )
+        .await
+        .map_err(|(partial_fp, err)| {
+            if let Some(fp) = partial_fp {
+                self.entry.host_key_sha256 = fp;
+            }
+            self.entry.identity = self.user.clone();
+            Failed {
+                fault: err.downcast_ref::<NoBanner>().map(|_| Fault::Silent),
+                message: format!("SSH handshake failed ({canonical_addr}): {err:#}"),
+            }
+        })?;
+        self.entry.kex_negotiated = kex_info.kex_negotiated;
+        self.entry.host_key_sha256 = kex_info.host_key_sha256;
+
+        if self.entry.kex_negotiated != STRICT_PQ_KEX {
+            return Err(Failed::plain(format!(
+                "strict PQ KEX violation: negotiated {:?}, allowed [{STRICT_PQ_KEX:?}]",
+                self.entry.kex_negotiated
+            )));
+        }
+
+        let user = self.user.clone();
+        let used_label = conn
+            .authenticate(&user, std::slice::from_ref(&signer))
+            .await
+            .map_err(|(last_label, err)| {
+                self.entry.identity = match last_label {
+                    Some(l) if !l.is_empty() => format!("{user}@{l}"),
+                    _ => user.clone(),
+                };
+                Failed::plain(format!("SSH handshake failed: {err}"))
+            })?;
+        self.entry.identity = if used_label.is_empty() {
+            user.clone()
+        } else {
+            format!("{user}@{used_label}")
+        };
+
+        let outcome = conn
+            .run_exec_session(
+                &self.opts.remote_cmd,
+                &self.env_vars,
+                &mut self.stdin,
+                self.stdout,
+                self.stderr,
+            )
+            .await
+            .map_err(|err| Failed::plain(format!("session error: {err}")))?;
+        self.entry.bytes_in = outcome.bytes_in;
+        self.entry.bytes_out = outcome.bytes_out;
+        if let Some(refusal) = outcome.unvouched {
+            return Err(Failed {
+                fault: Some(Fault::Unvouched),
+                message: refusal,
+            });
+        }
+        Ok(outcome.exit_code)
+    }
+
+    async fn restart_tunnel(&mut self) -> Result<()> {
+        let _ = writeln!(
+            self.stderr,
+            "hanzo-git-ssh: the local tunnel gives no SSH banner; restarting it"
+        );
+        let _guard = lock_in_auth_dir(&self.rc.home_dir, "git-tunnel").await?;
+        recover::restart(&Local, DEFAULT_ZT_PORT, recover::RESTART_WAIT).await
+    }
+
+    async fn mint(&mut self) -> Result<()> {
+        let _ = writeln!(
+            self.stderr,
+            "hanzo-git-ssh: the forge refused the certificate; minting a new one"
+        );
+        let _guard = lock_in_auth_dir(&self.rc.home_dir, "ssh-cert.pub").await?;
+        mint_iam_cert().await
+    }
+}
+
+/// An OS file lock on `~/.hanzo/auth/<name>`: concurrent `git-ssh` runs act one at a time.
+pub(super) async fn lock_in_auth_dir(home: &Path, name: &str) -> Result<crate::config::Lock> {
+    let subject = home.join(".hanzo").join("auth").join(name);
+    if let Some(parent) = subject.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    tokio::task::spawn_blocking(move || crate::config::Lock::acquire(&subject))
+        .await
+        .context("waiting for a lock in ~/.hanzo/auth")?
+}
+
+/// This machine's processes and its git tunnel port.
+struct Local;
+
+impl recover::Host for Local {
+    fn processes(&self) -> String {
+        std::process::Command::new("ps")
+            .args(["-eo", "pid=,ppid=,args="])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    }
+
+    fn kill(&self, pid: u32) -> Result<()> {
+        let status = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status()
+            .context("running kill")?;
+        if !status.success() {
+            bail!("could not end the tunnel process {pid}");
+        }
+        Ok(())
+    }
+
+    async fn answers(&self) -> bool {
+        answers_ssh(DEFAULT_ZT_PORT).await
+    }
+}
+
+/// Whether the loopback `port` answers with an SSH banner.
+pub(crate) async fn answers_ssh(port: u16) -> bool {
+    try_dial_zt(&format!("127.0.0.1:{port}")).await.is_some()
+}

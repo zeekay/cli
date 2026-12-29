@@ -101,6 +101,7 @@ pub async fn connect_git(
     }
     ensure_git_zt_ssh_config(port)?;
     let home = dirs::home_dir().context("cannot determine home directory")?;
+    crate::commands::git_ssh::ensure_known_host(&home, port)?;
     let exe = std::env::current_exe().context("resolving our own binary")?;
     crate::commands::git_ssh::ensure_git_ssh_config(&home, &exe)?;
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
@@ -108,8 +109,14 @@ pub async fn connect_git(
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
     let bin = zt::resolve_or_install().await?;
     let caps = zt::proxy_caps(&bin)?;
-    let session = zt::Session::open(&caller.token).await?.ok_or_else(|| {
-        anyhow!("{who} has no identity on Hanzo ZT — run `hanzo link` first to join the fabric")
+    let mut session = zt::Session::open(&caller.token).await?;
+    if session.is_none() {
+        // A first link: put this identity on the fabric, as `hanzo link` does.
+        join(&caller, None).await?;
+        session = zt::Session::open(&caller.token).await?;
+    }
+    let session = session.ok_or_else(|| {
+        anyhow!("{who} has no identity on Hanzo ZT: run `hanzo link` to join the fabric")
     })?;
     let checked = if caps.dial_only {
         Ok(())
@@ -123,6 +130,17 @@ pub async fn connect_git(
 
 const MANAGED_GIT_ZT_HEADER: &str = "# Managed by `hanzo link git`";
 
+/// Whether a `~/.ssh/config` line is a `Host` line naming `git.zt`.
+fn names_git_zt(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    words.next() == Some("Host") && words.any(|w| w == "git.zt")
+}
+
+/// The `Host` line of the managed stanza: every name of the Factory on Hanzo ZT.
+fn git_host_line() -> String {
+    format!("Host {}", crate::commands::git_ssh::ZT_NAMES.join(" "))
+}
+
 /// Add or update the managed `Host git.zt` stanza to point at `127.0.0.1:<port>`.
 /// Returns `None` when no edit is needed (already at `port`, or an unmanaged
 /// `Host git.zt` block is already present).
@@ -131,8 +149,12 @@ pub(super) fn update_git_zt_ssh_config(existing: &str, port: u16) -> Option<Stri
     if let Some(hdr) = lines.iter().position(|l| l.trim() == MANAGED_GIT_ZT_HEADER) {
         let mut out: Vec<String> = lines.iter().map(|l| (*l).to_string()).collect();
         for line in out.iter_mut().skip(hdr + 1) {
+            if names_git_zt(line) {
+                *line = git_host_line();
+                continue;
+            }
             let trimmed = line.trim();
-            if trimmed.starts_with("Host ") && trimmed != "Host git.zt" {
+            if trimmed.starts_with("Host ") {
                 break;
             }
             if trimmed.starts_with("Port ") {
@@ -144,11 +166,12 @@ pub(super) fn update_git_zt_ssh_config(existing: &str, port: u16) -> Option<Stri
         let updated = format!("{}{trailing}", out.join("\n"));
         return (updated != existing).then_some(updated);
     }
-    if lines.iter().any(|l| l.trim() == "Host git.zt") {
+    if lines.iter().any(|l| names_git_zt(l)) {
         return None;
     }
+    let host = git_host_line();
     Some(format!(
-        "{existing}\n{MANAGED_GIT_ZT_HEADER}\nHost git.zt\n  HostName 127.0.0.1\n  Port {port}\n  User git\n  StrictHostKeyChecking accept-new\n"
+        "{existing}\n{MANAGED_GIT_ZT_HEADER}\n{host}\n  HostName 127.0.0.1\n  Port {port}\n  User git\n  StrictHostKeyChecking accept-new\n"
     ))
 }
 
@@ -314,6 +337,7 @@ async fn tunnel(cfg: &Config, signer: &Signer, mode: zt::Mode) -> Result<()> {
     };
     let guard = match &mode {
         zt::Mode::Host => Guard::Host(zt::Watch::new(&command)),
+        zt::Mode::Proxy { service, port } if service.starts_with("git.") => Guard::Git(*port),
         zt::Mode::Proxy { port, .. } => Guard::Proxy(*port),
     };
     let argv = match &mode {
@@ -343,6 +367,9 @@ enum Guard {
     Host(zt::Watch),
     /// The local port still listens.
     Proxy(u16),
+    /// The local port still answers with an SSH banner: after the fabric's
+    /// routers restart, a proxy can accept a connection and deliver nothing.
+    Git(u16),
 }
 
 impl Guard {
@@ -362,6 +389,10 @@ impl Guard {
                         None
                     }
                 },
+                Guard::Git(port) => Some(
+                    (!crate::commands::git_ssh::answers_ssh(*port).await)
+                        .then(|| format!(":{port} gives no SSH banner")),
+                ),
                 Guard::Proxy(port) => {
                     listening(*port).map(|up| (!up).then(|| format!(":{port} stopped listening")))
                 }
