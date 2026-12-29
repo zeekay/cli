@@ -392,7 +392,17 @@ pub async fn run_turn(
     Ok(())
 }
 
+/// The id `discover`, `join` and `prove` give this machine: its ML-DSA-65 key's,
+/// else the Ed25519 key's on a machine that only has that one. Creates no key.
 fn read_existing_node_id() -> Option<String> {
+    let mldsa = machines::host::machine_mldsa65_key_path()
+        .ok()
+        .filter(|p| p.is_file());
+    if let Some(path) = mldsa {
+        return machines::host::load_or_create_mldsa65_keypair(&path)
+            .ok()
+            .map(|kp| kp.node_id());
+    }
     let key_path = crate::paths::existing_machine_key_path()?;
     let pkcs8 = std::fs::read(&key_path).ok()?;
     let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8).ok()?;
