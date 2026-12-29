@@ -309,6 +309,43 @@ jobs:
           curl -fsS -X PATCH "${auth[@]}" -d '{"draft":false}' "$api/releases/$id" \
             | jq -r '"published \(.tag_name): \(.html_url)"'
 
+      - name: Mirror release to Factory-native hanzo.sh/releases (S3)
+        if: env.S3_BUCKET != ''
+        env:
+          TOKEN: ${{ secrets.GH_PAT }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          S3_ENDPOINT: ${{ vars.HANZO_SITES_S3_ENDPOINT || 'https://s3.hanzo.ai' }}
+          S3_BUCKET: ${{ vars.HANZO_SITES_S3_BUCKET || '' }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.HANZO_SITES_S3_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.HANZO_SITES_S3_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || {
+            echo "Factory S3 credentials not configured on this runner; skipping hanzo.sh/releases mirror"
+            exit 0
+          }
+          command -v aws >/dev/null 2>&1 || { echo "aws cli unavailable; skipping S3 mirror"; exit 0; }
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          for t in linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64; do
+            for ext in ".tar.gz" ".tar.gz.sha256"; do
+              f="hanzo-${t}${ext}"
+              curl -fsSL --retry 20 --retry-delay 10 --retry-all-errors \
+                "https://github.com/$REPO/releases/download/$TAG/$f" -o "$stage/$f"
+            done
+            (cd "$stage" && sha256sum -c "hanzo-${t}.tar.gz.sha256")
+          done
+          (cd "$stage" && LC_ALL=C sha256sum hanzo-*.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+          printf '%s\n' "$TAG" > "$stage/latest.txt"
+          prefix="s3://${S3_BUCKET}/hanzo/sh/releases/${REPO}"
+          for f in "$stage"/hanzo-*.tar.gz "$stage"/hanzo-*.tar.gz.sha256 "$stage/SHA256SUMS"; do
+            aws --endpoint-url "$S3_ENDPOINT" s3 cp "$f" "$prefix/$TAG/$(basename "$f")" --only-show-errors
+          done
+          aws --endpoint-url "$S3_ENDPOINT" s3 cp "$stage/latest.txt" "$prefix/latest.txt" \
+            --cache-control "no-store, no-transform" --content-type "text/plain" --only-show-errors
+          echo "mirrored $REPO $TAG -> $prefix/$TAG and updated $prefix/latest.txt"
+
   # PUBLISH TO NPM, and only after the release is out.
   #
   # `needs: release` is the whole safety property: the npm package's postinstall

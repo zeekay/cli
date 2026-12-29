@@ -26,6 +26,11 @@
 #                        whose releases are attested (e.g. .github/workflows/release.yml);
 #                        such a tool is installed from vX.Y.Z tags only
 #
+#   HANZO_RELEASE_BASE_URL primary Factory release mirror (default https://hanzo.sh/releases;
+#                        set to "none" to skip directly to the GitHub mirror)
+#   HANZO_ALLOW_DOWNGRADE  set to 1 to allow downgrading a newer installed binary
+#   HANZO_FORCE_REINSTALL  set to 1 to re-download even when already at the latest version
+#
 # The convention every published Hanzo binary follows, and the only thing this
 # needs to know: the asset is <BIN>-<os>-<arch>[-<VARIANT>].tar.gz, it is accompanied by
 # <asset>.sha256, and it unpacks to a single file named <BIN>.
@@ -40,6 +45,9 @@ SIGNER="${HANZO_INSTALL_SIGNER:-}"
 VARIANT="${HANZO_INSTALL_VARIANT:-}"
 STRICT="${HANZO_INSTALL_STRICT:-0}"
 INSTALL_MODE="${HANZO_INSTALL_MODE:-auto}"
+RELEASE_BASE="${HANZO_RELEASE_BASE_URL:-https://hanzo.sh/releases}"
+ALLOW_DOWNGRADE="${HANZO_ALLOW_DOWNGRADE:-0}"
+FORCE_REINSTALL="${HANZO_FORCE_REINSTALL:-0}"
 PRINT_SYSTEMD_UNIT=0
 
 DAEMON_USER="hanzo"
@@ -225,6 +233,7 @@ else
 fi
 
 TAG="${HANZO_VERSION:-}"
+PINNED_TAG="$TAG"
 # An attested tool ships from `vX.Y.Z` tags only: the form its release workflow
 # runs on and its tag ruleset guards. Any other tag in its repository is one no
 # release of it made, whatever assets it carries.
@@ -244,6 +253,52 @@ case "$VARIANT" in
   *[!A-Za-z0-9_.-]*) die "HANZO_INSTALL_VARIANT may only contain letters, digits, '.', '_' and '-'" ;;
 esac
 asset="${BIN}-${target}${VARIANT:+-$VARIANT}.tar.gz"
+
+# Compare two dotted semver triples X.Y.Z. Prints 1 if a > b, 0 if equal, -1 if a < b.
+semver_cmp() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, pa, "."); split(b, pb, ".");
+    for (i = 1; i <= 3; i++) {
+      va = (pa[i] == "" ? 0 : pa[i] + 0);
+      vb = (pb[i] == "" ? 0 : pb[i] + 0);
+      if (va > vb) { print 1; exit }
+      if (va < vb) { print -1; exit }
+    }
+    print 0
+  }'
+}
+
+strip_tag_prefix() {
+  printf '%s' "$1" | sed -E 's/^(rust-)?v//'
+}
+
+installed_semver() {
+  [ -x "$1" ] || return 1
+  "$1" --version 2>/dev/null | head -1 \
+    | tr ' ' '\n' | grep -m1 -E '^v?[0-9]+\.[0-9]+\.[0-9]+' \
+    | sed -E 's/^v//; s/[^0-9.].*$//'
+}
+
+# Check whether the Factory-native release channel hosts $asset for $1.
+# Verifies SHA256SUMS contains the exact asset name so partial/stale mirrors
+# fall back cleanly to the GitHub Releases mirror.
+has_factory() {
+  [ -n "$RELEASE_BASE" ] && [ "$RELEASE_BASE" != "none" ] || return 1
+  _fsums="$tmp/factory-SHA256SUMS"
+  curl -fsSL "$RELEASE_BASE/$REPO/$1/SHA256SUMS" -o "$_fsums" 2>/dev/null || return 1
+  grep -Eq "(^|[[:space:]])${asset}\$" "$_fsums"
+}
+
+factory_latest_tag() {
+  [ -n "$RELEASE_BASE" ] && [ "$RELEASE_BASE" != "none" ] || return 1
+  _flf="$tmp/factory-latest.txt"
+  curl -fsSL "$RELEASE_BASE/$REPO/latest.txt" -o "$_flf" 2>/dev/null || return 1
+  _ftag="$(head -1 "$_flf" | tr -d '\r\n ')"
+  printf '%s' "$_ftag" | grep -Eq "^${form}(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\$" || return 1
+  printf '%s' "$_ftag"
+}
+
+RELEASE_SOURCE="github"
 
 # The tags come from git's ref advertisement, not the REST API. github.com serves
 # it without the API's limit of 60 anonymous calls an hour per address, and
@@ -284,6 +339,19 @@ has() {
 }
 
 if [ -z "$TAG" ]; then
+  # Prefer Hanzo Factory's native release channel (https://hanzo.sh/releases)
+  # first so both public users and internal fleet nodes share one canonical
+  # release channel with zero GitHub API rate-limit exposure.
+  _factory_candidate="$(factory_latest_tag || true)"
+  if [ -n "$_factory_candidate" ] && has_factory "$_factory_candidate"; then
+    TAG="$_factory_candidate"
+    RELEASE_SOURCE="factory"
+  fi
+elif has_factory "$TAG"; then
+  RELEASE_SOURCE="factory"
+fi
+
+if [ -z "$TAG" ]; then
   if ! tags > "$tmp/refs"; then
     if [ -n "$TOKEN" ]; then
       TOKEN=""
@@ -306,11 +374,38 @@ if [ -z "$TAG" ]; then
   If $REPO is private, set GH_TOKEN (or run \`gh auth login\`); or pin HANZO_VERSION=vX.Y.Z."
 fi
 
-base="https://github.com/$REPO/releases/download/$TAG"
+# Anti-downgrade & up-to-date guard: never silently downgrade a newer installed
+# binary when upgrading to the latest channel (explicit HANZO_VERSION pins and
+# HANZO_ALLOW_DOWNGRADE=1 bypass this guard intentionally).
+if [ -z "$PINNED_TAG" ] && [ -x "$PREFIX/$BIN$ext" ]; then
+  _cur_ver="$(installed_semver "$PREFIX/$BIN$ext" || true)"
+  _new_ver="$(strip_tag_prefix "$TAG")"
+  if [ -n "$_cur_ver" ] && [ -n "$_new_ver" ]; then
+    _cmp="$(semver_cmp "$_cur_ver" "$_new_ver")"
+    if [ "$_cmp" = "1" ] && [ "$ALLOW_DOWNGRADE" != "1" ]; then
+      printf '%s: WARNING already newer (installed %s > published %s on %s) — keeping installed build (set HANZO_ALLOW_DOWNGRADE=1 or --version %s to downgrade)\n' \
+        "$BIN" "$_cur_ver" "$_new_ver" "$RELEASE_SOURCE" "$TAG"
+      exit 0
+    elif [ "$_cmp" = "0" ] && [ "$FORCE_REINSTALL" != "1" ]; then
+      printf '%s: already up to date (%s via %s)\n' "$BIN" "$TAG" "$RELEASE_SOURCE"
+      exit 0
+    fi
+  fi
+fi
+
+if [ "$RELEASE_SOURCE" = "factory" ]; then
+  base="$RELEASE_BASE/$REPO/$TAG"
+else
+  base="https://github.com/$REPO/releases/download/$TAG"
+fi
 
 # A private release's browser download URL is not fetchable with a token; assets
 # must come from the API by id, with an octet-stream Accept.
 fetch() { # fetch <asset-name> <dest>
+  if [ "$RELEASE_SOURCE" = "factory" ]; then
+    curl -fL $DL "$base/$1" -o "$2"
+    return
+  fi
   if [ -z "$TOKEN" ]; then
     get "$base/$1" "$2"
     return

@@ -1,14 +1,11 @@
-# Hardened multi-platform release workflow for Hanzo CLI.
-# Runs exclusively on clean GitHub-hosted ubuntu-24.04 runners (no self-hosted
-# runners) and publishes with GitHub's job-scoped GITHUB_TOKEN (no GH_PAT), so
-# every release asset is uploaded as github-actions[bot] with verified provenance.
+# Hardened multi-platform release workflow for Hanzo CLI (manual dispatch only).
+# Tagged releases (`vX.Y.Z`) are owned exclusively by `.hanzo/workflows/release-matrix.yml`
+# on native Factory `[linux-amd64]` runners so each tag runs once without queuing
+# against unavailable `ubuntu-24.04` labels.
 name: Release
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
   pull_request:
     paths:
       - '.hanzo/workflows/release.yml'

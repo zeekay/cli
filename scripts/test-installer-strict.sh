@@ -60,5 +60,30 @@ for shell in sh bash; do
     grep -q 'upgrade GitHub CLI' "$fixture/log"
     grep -q 'network node' "$fixture/installed/hanzo-node"
     rm "$fixture/installed/hanzo-node"
-    echo "$shell: strict verification and preservation of existing installs passed"
+
+    # Factory-native release channel (HANZO_RELEASE_BASE_URL) + anti-downgrade + up-to-date skip.
+    printf 'v1.2.3\n' > "$fixture/latest.txt"
+    cp "$fixture/hanzo-linux-amd64.tar.gz.sha256" "$fixture/SHA256SUMS"
+    # 1. Newer installed build (9.9.9) must NOT be silently downgraded to v1.2.3.
+    printf '#!/bin/sh\necho hanzo 9.9.9\n' > "$fixture/installed/hanzo"
+    chmod +x "$fixture/installed/hanzo"
+    HANZO_VERSION='' HANZO_INSTALL_STRICT=0 HANZO_INSTALL_SIGNER='' \
+        HANZO_RELEASE_BASE_URL="https://hanzo.sh/releases" \
+        "$shell" "$root/install.sh" > "$fixture/log" 2>&1
+    grep -q 'already newer' "$fixture/log"
+    "$fixture/installed/hanzo" --version | grep -q 'hanzo 9.9.9'
+
+    # 2. Explicit HANZO_ALLOW_DOWNGRADE=1 installs from the Factory channel.
+    HANZO_VERSION='' HANZO_INSTALL_STRICT=0 HANZO_INSTALL_SIGNER='' \
+        HANZO_ALLOW_DOWNGRADE=1 HANZO_RELEASE_BASE_URL="https://hanzo.sh/releases" \
+        "$shell" "$root/install.sh" > "$fixture/log" 2>&1
+    "$fixture/installed/hanzo" --version | grep -q 'hanzo 1.2.3'
+
+    # 3. Same version already installed skips redundant download unless forced.
+    HANZO_VERSION='' HANZO_INSTALL_STRICT=0 HANZO_INSTALL_SIGNER='' \
+        HANZO_RELEASE_BASE_URL="https://hanzo.sh/releases" \
+        "$shell" "$root/install.sh" > "$fixture/log" 2>&1
+    grep -q 'already up to date (v1.2.3 via factory)' "$fixture/log"
+
+    echo "$shell: strict verification, Factory-native channel, and anti-downgrade passed"
 done
