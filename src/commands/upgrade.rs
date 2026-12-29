@@ -400,16 +400,50 @@ fn partition_native(
 
 /// The version a binary says it is.
 async fn version_of(bin: &Path) -> Option<String> {
-    let out = tokio::process::Command::new(bin)
-        .arg("--version")
-        .output()
-        .await
-        .ok()?;
+    let mut tries = 0;
+    let out = loop {
+        match tokio::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .await
+        {
+            // Just written, and a child forked meanwhile still holds it open.
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            out => break out.ok()?,
+        }
+    };
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .map(|w| w.trim_start_matches('v'))
         .find(|w| triple(w).is_some())
         .map(str::to_string)
+}
+
+/// Whether `release` may replace an installed `hanzo`: `None` when there is none,
+/// `Some(None)` when it will not say its version. Refuses unless both versions
+/// are read and the release is no older, or `allow` overrides.
+fn may_replace(
+    installed: Option<Option<String>>,
+    release: Option<String>,
+    allow: bool,
+) -> Result<()> {
+    const OVERRIDE: &str = "set HANZO_ALLOW_DOWNGRADE=1 to install it anyway";
+    let Some(have) = installed.filter(|_| !allow) else {
+        return Ok(());
+    };
+    let Some(have) = have else {
+        bail!("kept the installed hanzo: its version cannot be read; {OVERRIDE}");
+    };
+    let Some(release) = release else {
+        bail!("kept {have}: the version of the release cannot be read; {OVERRIDE}");
+    };
+    if older(&release, &have) {
+        bail!("kept {have}, the newest release (v{release}) is older; {OVERRIDE}");
+    }
+    Ok(())
 }
 
 fn triple(v: &str) -> Option<[u64; 3]> {
@@ -505,17 +539,15 @@ async fn fetch(
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
     }
     if tool.name == "hanzo" {
-        if let Some(release) = version_of(&staged).await {
-            let named =
-                std::env::var("HANZO_VERSION").is_ok_and(|v| v.trim_start_matches('v') == release);
-            let allowed = named || std::env::var("HANZO_ALLOW_DOWNGRADE").is_ok_and(|v| v == "1");
-            if older(&release, env!("CARGO_PKG_VERSION")) && !allowed {
-                let _ = std::fs::remove_file(&staged);
-                bail!(
-                    "kept {}, the newest release (v{release}) is older; set HANZO_ALLOW_DOWNGRADE=1 to install it anyway",
-                    env!("CARGO_PKG_VERSION")
-                );
-            }
+        let target = dir.join(&exe);
+        let installed = match target.exists() {
+            true => Some(version_of(&target).await),
+            false => None,
+        };
+        let allow = std::env::var("HANZO_ALLOW_DOWNGRADE").is_ok_and(|v| v == "1");
+        if let Err(e) = may_replace(installed, version_of(&staged).await, allow) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
         }
     }
     let target = dir.join(&exe);
@@ -966,6 +998,52 @@ mod tests {
         assert!(!older("8.6.6", "8.6.6"));
         assert!(!older("8.6.7", "8.6.6"));
         assert!(!older("unknown", "8.6.6"));
+    }
+
+    #[test]
+    fn an_installed_hanzo_is_replaced_only_when_the_release_is_no_older() {
+        let v = |s: &str| Some(s.to_string());
+        assert!(may_replace(None, None, false).is_ok());
+        assert!(may_replace(Some(v("8.6.6")), v("8.6.7"), false).is_ok());
+        assert!(may_replace(Some(v("8.6.6")), v("8.6.1"), false).is_err());
+        assert!(may_replace(Some(None), v("8.6.7"), false).is_err());
+        assert!(may_replace(Some(v("8.6.6")), None, false).is_err());
+        assert!(may_replace(Some(None), None, true).is_ok());
+    }
+
+    /// The Windows path, whole: an installed hanzo that says no version stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_installed_hanzo_is_not_replaced() {
+        use sha2::{Digest, Sha256};
+        let tool = Native {
+            name: "hanzo".into(),
+            repo: "hanzoai/cli".into(),
+            binary: "hanzo".into(),
+            alias: String::new(),
+        };
+        let tgz = tarball("hanzo.exe", b"#!/bin/sh\necho hanzo 9.9.9\n");
+        let sum: String = Sha256::digest(&tgz)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let path = "/hanzoai/cli/releases/latest/download/hanzo-windows-amd64.tar.gz";
+        let base = serve(vec![
+            (path.into(), tgz),
+            (format!("{path}.sha256"), sum.into_bytes()),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hanzo.exe"), b"not a program").unwrap();
+        let e = fetch(&reqwest::Client::new(), &base, &tool, "windows-amd64", dir.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot be read"), "{e}");
+        assert_eq!(
+            std::fs::read(dir.path().join("hanzo.exe")).unwrap(),
+            b"not a program"
+        );
     }
 
     #[test]
