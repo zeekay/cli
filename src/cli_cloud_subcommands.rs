@@ -164,8 +164,6 @@ pub(crate) enum CloudCommands {
         #[arg(long)]
         local: bool,
     },
-    /// Upgrade every Hanzo tool (`hanzo`, `mcp`, `zt`) to its current release
-    Upgrade { tools: Vec<String> },
     /// Roll back the local runtime to the last completed blueprint
     Rollback {
         #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]

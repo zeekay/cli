@@ -140,6 +140,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Link { .. } => "link",
         Commands::Contribute { .. } => "contribute",
         Commands::Doctor { .. } => "doctor",
+        Commands::Upgrade { .. } => "upgrade",
     }
 }
 

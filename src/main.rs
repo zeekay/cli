@@ -331,6 +331,9 @@ enum Commands {
         command: Option<ContributeCommands>,
     },
 
+    /// Upgrade every Hanzo tool (`hanzo`, `mcp`, `zt`) to its current release
+    Upgrade { tools: Vec<String> },
+
     /// Check auth, devices, GPU, models, runtimes, endpoints, project, and permissions (`--fix`, `--json`)
     Doctor {
         /// Download current releases and verify provenance and installed bytes
@@ -683,6 +686,9 @@ fn format_suggestions(paths: &[String], extra: usize) -> String {
 pub(crate) fn misspelled(cmd: &clap::Command, argv: &[String]) -> Option<String> {
     let at = leading_globals(argv);
     let word = argv.get(at)?;
+    if word == "cloud" && argv.get(at + 1).is_some_and(|w| w == "upgrade") {
+        return Some("no command `cloud upgrade`: did you mean `hanzo upgrade`?".into());
+    }
     let lone =
         argv.len() == at + 1 && !word.starts_with('-') && !word.contains(char::is_whitespace);
     if !lone || cmd.find_subcommand(word).is_some() || hanzo_gen::backend::BackendKind::names(word)

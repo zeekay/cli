@@ -305,17 +305,28 @@ fn no_screen_names_a_second_product() {
             "{args:?}:\n{text}"
         );
     }
-    let upgrade = hanzo()
-        .args(["cloud", "upgrade", "--help"])
+}
+
+#[test]
+fn upgrade_is_top_level_and_no_longer_under_cloud() {
+    hanzo()
+        .args(["upgrade", "--help"])
         .assert()
-        .success();
-    assert!(!String::from_utf8_lossy(&upgrade.get_output().stdout).contains("mcp, dev"));
-    let refused = hanzo().args(["cloud", "upgrade", "dev"]).assert().failure();
-    let text = String::from_utf8_lossy(&refused.get_output().stderr).to_string();
-    assert!(
-        text.contains("upgradable: hanzo, mcp, zt, node, cloud") && !text.contains(" dev"),
-        "{text}"
-    );
+        .success()
+        .stdout(predicate::str::contains("Usage: hanzo upgrade"))
+        .stdout(predicate::str::contains("to its current release"));
+    hanzo()
+        .args(["cloud", "upgrade"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("did you mean `hanzo upgrade`?"));
+    hanzo()
+        .args(["upgrade", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "upgradable: hanzo, dev, mcp, zt, node, cloud",
+        ));
 }
 
 #[test]
