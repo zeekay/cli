@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-cli"
-version = "8.6.5"
+version = "8.6.6"
 edition = "2021"
 authors = ["Hanzo AI"]
 description = "Unified CLI for Hanzo AI development tools"
@@ -56,7 +56,7 @@ members = ["crates/event", "crates/client", "crates/identity", "crates/lens"]
 # One pin for every crate that links the harness: two revs are two copies of it.
 # Pinned by commit; a Gen release moves it.
 [workspace.dependencies]
-hanzo-gen = { git = "https://factory.hanzo.ai/hanzoai/gen.git", rev = "d9f986aae1aab92590e04419136829b478c43cc7" }
+hanzo-gen = { git = "https://factory.hanzo.ai/hanzoai/gen.git", rev = "490d8bde588ea8809e5beb9852fd471c8e523c7d" }
 
 [dependencies]
 hanzo-event = { path = "crates/event", version = "0.1.0" }

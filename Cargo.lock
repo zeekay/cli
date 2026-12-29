@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "hanzo-cli"
-version = "8.6.5"
+version = "8.6.6"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1715,7 +1715,7 @@ dependencies = [
 [[package]]
 name = "hanzo-gen"
 version = "0.3.2"
-source = "git+https://factory.hanzo.ai/hanzoai/gen.git?rev=d9f986aae1aab92590e04419136829b478c43cc7#d9f986aae1aab92590e04419136829b478c43cc7"
+source = "git+https://factory.hanzo.ai/hanzoai/gen.git?rev=490d8bde588ea8809e5beb9852fd471c8e523c7d#490d8bde588ea8809e5beb9852fd471c8e523c7d"
 dependencies = [
  "anyhow",
  "arrow-array",
