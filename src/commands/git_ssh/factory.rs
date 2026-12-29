@@ -201,4 +201,25 @@ mod tests {
             .to_string();
         assert!(e.contains(&format!("line 2 of {}", path.display())), "{e}");
     }
+
+    #[test]
+    fn revoked_and_authority_lines_do_not_stand_for_a_host_key() {
+        let (algo, b64) = HOST_KEY.split_once(' ').unwrap();
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        for line in ["@revoked * ssh-ed25519 AAAA\n", "@cert-authority * ssh-ed25519 AAAA\n"] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join(".ssh/known_hosts");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, line).unwrap();
+            assert!(ensure_known_host(home.path(), 2224).unwrap(), "{line}");
+            let db = KnownHostsDb::load(&path).unwrap();
+            db.verify("127.0.0.1", "2224", algo, &blob).unwrap();
+        }
+        // The pinned key itself, revoked, is still refused.
+        let db = KnownHostsDb::parse(&format!("@revoked * {HOST_KEY}\ngit.zt {HOST_KEY}\n"));
+        let e = db.verify("git.zt", "22", algo, &blob).unwrap_err().to_string();
+        assert!(e.contains("revoked"), "{e}");
+    }
 }

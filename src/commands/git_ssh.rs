@@ -1232,9 +1232,9 @@ impl KnownHostsDb {
     }
 
     fn covers(&self, target: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|e| known_host_field_matches(&e.host_field, target))
+        self.entries.iter().any(|e| {
+            !e.revoked && !e.cert_authority && known_host_field_matches(&e.host_field, target)
+        })
     }
 
     fn verify(&self, host: &str, port: &str, key_algo: &str, key_blob: &[u8]) -> Result<()> {
@@ -1248,7 +1248,10 @@ impl KnownHostsDb {
             if entry.cert_authority {
                 continue;
             }
-            if entry.revoked && entry.key_blob == key_blob {
+            if entry.revoked && entry.key_blob != key_blob {
+                continue;
+            }
+            if entry.revoked {
                 bail!(
                     "known_hosts: host key for {target} is revoked at line {} of {}",
                     entry.line,
