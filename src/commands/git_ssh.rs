@@ -193,6 +193,17 @@ pub async fn run_cli(args: &[String]) -> i32 {
     run_with_io(rc, Some(Box::new(io::stdin())), &mut stdout, &mut stderr).await
 }
 
+/// Whether `host` presenting `key` (`<algo> <base64>`) passes the check a run
+/// under `home` makes: its ssh config and its known_hosts.
+#[cfg(test)]
+pub(crate) fn host_check(home: &Path, host: &str, key: &str) -> Result<()> {
+    let ssh = home.join(".ssh");
+    let rule = resolve_ssh_config(&ssh.join("config"), host);
+    let (algo, b64) = key.split_once(' ').context("key line")?;
+    let blob = base64::engine::general_purpose::STANDARD.decode(b64)?;
+    KnownHostsDb::load(&ssh.join("known_hosts"))?.verify(&rule.host_name, &rule.port, algo, &blob)
+}
+
 // ── Audit Entry & Run Config ─────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
