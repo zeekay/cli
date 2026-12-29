@@ -78,6 +78,13 @@ impl std::fmt::Display for HttpStatusError {
 
 impl std::error::Error for HttpStatusError {}
 
+/// Extract the underlying [`HttpStatusError`] from an `anyhow::Error`, even
+/// when wrapped with `.context(...)`.
+pub(crate) fn http_status_error(err: &anyhow::Error) -> Option<&HttpStatusError> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<HttpStatusError>())
+}
+
 // ---- build the clap tree (BUILDER api — 130 products can't be a derive enum) --
 
 /// The generated products this parser mounts AT THEIR OWN NAME: every product no

@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::commands::product::{HttpStatusError, Seam};
+use crate::commands::product::Seam;
 use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
@@ -1343,7 +1343,7 @@ pub async fn resolve_placement_live(
         ExecTarget::Auto | ExecTarget::Node(_) => match fetch_fleet_workers(&seam).await {
             Ok(w) => w,
             Err(err) => {
-                if let Some(http) = err.downcast_ref::<HttpStatusError>() {
+                if let Some(http) = crate::commands::product::http_status_error(&err) {
                     if matches!(http.status, 401 | 403) {
                         bail!("unauthorized to query linked fleet — run `hanzo login`");
                     }

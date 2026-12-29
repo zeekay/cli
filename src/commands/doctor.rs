@@ -584,7 +584,8 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
     let cred_paths = candidate_credential_paths();
     checks.push(check_credential_permissions(&cred_paths, fix));
 
-    let active_id = store::active(cfg, DEFAULT_BRAND);
+    let _ = store::pin(cfg, DEFAULT_BRAND);
+    let active_id = store::acting(cfg, DEFAULT_BRAND);
     let active_org = cfg
         .org
         .as_deref()
@@ -656,7 +657,7 @@ async fn check_auth(cfg: &mut Config, offline: bool, fix: bool) -> Vec<Diagnosti
             active_org.as_deref().unwrap_or("default"),
             &who_label,
         );
-        let checked = tokio::time::timeout(Duration::from_secs(4), async {
+        let checked = tokio::time::timeout(Duration::from_secs(8), async {
             let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
             seam.send(Method::GET, "/v1/billing/balance", &[], None)
                 .await
@@ -814,7 +815,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
         &crate::commands::network::active(cfg).name,
     );
 
-    let probed = tokio::time::timeout(Duration::from_secs(4), async {
+    let probed = tokio::time::timeout(Duration::from_secs(8), async {
         let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
         let has_tok = seam
             .current_token()
@@ -912,7 +913,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
                     ),
                     fixable: false,
                     fixed: false,
-                    detail: "GET /v1/devices timed out after 4s; showing cached fleet".into(),
+                    detail: "GET /v1/devices timed out after 8s; showing cached fleet".into(),
                 }
             } else {
                 DiagnosticCheck {
@@ -922,7 +923,7 @@ async fn check_devices(cfg: &mut Config, offline: bool) -> DiagnosticCheck {
                     summary: "Fleet worker probe timed out".into(),
                     fixable: false,
                     fixed: false,
-                    detail: "GET /v1/devices timed out after 4s".into(),
+                    detail: "GET /v1/devices timed out after 8s".into(),
                 }
             }
         }
@@ -1518,7 +1519,7 @@ pub(crate) fn summarize_mcp_doctor(report: &serde_json::Value) -> Vec<String> {
 /// Detect token expiry or org/auth drift between active CLI identity and local
 /// background machine-link services (`beat` / `hanzod`).
 fn check_machine_link_alignment(cfg: &Config) -> Vec<String> {
-    let active_id = store::active(cfg, DEFAULT_BRAND);
+    let active_id = store::acting(cfg, DEFAULT_BRAND);
     let active_org = cfg
         .org
         .as_deref()
@@ -1751,5 +1752,51 @@ mod tests {
         assert!(!git_again.fixable);
         let global_cfg = std::fs::read_to_string(dir.path().join(".gitconfig")).unwrap();
         assert!(global_cfg.contains("git-ssh"));
+    }
+
+    #[tokio::test]
+    async fn check_auth_offline_uses_acting_identity_for_org_override_and_exact_pin() {
+        let mut cfg = Config::default();
+        cfg.auth.identities.push(crate::config::StoredIdentity {
+            brand: DEFAULT_BRAND.into(),
+            owner: "admin".into(),
+            name: "z".into(),
+        });
+        cfg.auth.identities.push(crate::config::StoredIdentity {
+            brand: DEFAULT_BRAND.into(),
+            owner: "hanzo".into(),
+            name: "z".into(),
+        });
+        cfg.auth
+            .active
+            .insert(DEFAULT_BRAND.into(), "admin/z".into());
+        cfg.auth
+            .active_in
+            .entry(DEFAULT_BRAND.into())
+            .or_default()
+            .insert("hanzo".into(), "z".into());
+
+        // 1. `--as hanzo` resolves to acting identity `hanzo/z` (org=hanzo), not `admin/z`.
+        cfg.org = Some("hanzo".into());
+        let checks = check_auth(&mut cfg, true, false).await;
+        let iam = checks.iter().find(|c| c.id == "auth.iam").unwrap();
+        assert_eq!(iam.status, DiagnosticStatus::Pass);
+        assert!(
+            iam.summary.contains("hanzo/z") && iam.summary.contains("org=hanzo"),
+            "unexpected summary: {}",
+            iam.summary
+        );
+
+        // 2. `--as hanzo/z` pin normalizes org to `hanzo` and resolves to `hanzo/z`.
+        cfg.org = Some("hanzo/z".into());
+        let checks = check_auth(&mut cfg, true, false).await;
+        let iam = checks.iter().find(|c| c.id == "auth.iam").unwrap();
+        assert_eq!(iam.status, DiagnosticStatus::Pass);
+        assert!(
+            iam.summary.contains("hanzo/z") && iam.summary.contains("org=hanzo"),
+            "unexpected summary: {}",
+            iam.summary
+        );
+        assert_eq!(cfg.org.as_deref(), Some("hanzo"));
     }
 }

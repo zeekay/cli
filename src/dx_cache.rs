@@ -230,7 +230,7 @@ pub(crate) fn is_transient_error(err: &anyhow::Error) -> bool {
     if err.is::<crate::iam::oauth::Transient>() || err.is::<crate::iam::oauth::Unsent>() {
         return true;
     }
-    if let Some(http) = err.downcast_ref::<crate::commands::product::HttpStatusError>() {
+    if let Some(http) = crate::commands::product::http_status_error(err) {
         return matches!(http.status, 408 | 429 | 500 | 502 | 503 | 504);
     }
     for cause in err.chain() {
@@ -280,7 +280,7 @@ pub(crate) fn is_transient_error(err: &anyhow::Error) -> bool {
 }
 
 pub(crate) fn transient_status_label(err: &anyhow::Error) -> String {
-    if let Some(http) = err.downcast_ref::<crate::commands::product::HttpStatusError>() {
+    if let Some(http) = crate::commands::product::http_status_error(err) {
         return http.status.to_string();
     }
     let msg = format!("{err:#}");

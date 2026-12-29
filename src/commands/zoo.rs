@@ -67,7 +67,7 @@ fn emit<T: Serialize>(
 /// Entry point wired from `cli_dispatch::dispatch`.
 pub async fn run(cfg: &mut Config, args: ZooArgs) -> Result<()> {
     let seam = Seam::open_with_token_fallback(cfg, DEFAULT_BRAND).await?;
-    let client = build_client(&seam, args.zoo_org.as_deref(), cfg.org.as_deref())?;
+    let client = build_client(&seam, args.zoo_org.as_deref(), seam.org.as_deref())?;
     let mut stdout = std::io::stdout().lock();
     execute(&client, args, &mut stdout).await
 }

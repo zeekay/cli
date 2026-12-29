@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::commands::product::{HttpStatusError, Seam};
+use crate::commands::product::Seam;
 use crate::commands::science::{is_science_unavailable_error, send_with_fallback};
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
@@ -1264,7 +1264,7 @@ fn parse_newest_runs(raw: &Value, limit: usize) -> Vec<RecentRunView> {
 }
 
 fn is_not_found(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<HttpStatusError>()
+    crate::commands::product::http_status_error(err)
         .is_some_and(|e| matches!(e.status, 404 | 405 | 501))
         || is_science_unavailable_error(err)
 }
@@ -1380,14 +1380,14 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
         let fleet_val = match f {
             Ok(v) => Some(v),
             Err(e) => {
-                degraded.push(format!("fleet: {e}"));
+                degraded.push(format!("fleet: {e:#}"));
                 None
             }
         };
         let jobs_val = match j {
             Ok(v) => Some(v),
             Err(e) => {
-                degraded.push(format!("queue: {e}"));
+                degraded.push(format!("queue: {e:#}"));
                 None
             }
         };
@@ -1395,7 +1395,7 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
             Ok(v) => Some(v),
             Err(e) if is_not_found(&e) => None,
             Err(e) => {
-                degraded.push(format!("schedules: {e}"));
+                degraded.push(format!("schedules: {e:#}"));
                 None
             }
         };
@@ -1403,21 +1403,21 @@ pub async fn run(cfg: &mut Config, args: WhoArgs, default_json: bool) -> Result<
             Ok(v) => Some(v),
             Err(e) if is_not_found(&e) => None,
             Err(e) => {
-                degraded.push(format!("scientists/live: {e}"));
+                degraded.push(format!("scientists/live: {e:#}"));
                 None
             }
         };
         let corr_val = match co {
             Ok(v) => Some(v),
             Err(e) => {
-                degraded.push(format!("correlate: {e}"));
+                degraded.push(format!("correlate: {e:#}"));
                 None
             }
         };
         let runs_val = match ru {
             Ok(v) => Some(v),
             Err(e) => {
-                degraded.push(format!("runs: {e}"));
+                degraded.push(format!("runs: {e:#}"));
                 None
             }
         };

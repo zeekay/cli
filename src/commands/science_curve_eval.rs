@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{find_checkpoint, validate_suite, PromotionGate, CURVE_SUITES, EXCLUSION_MANIFEST};
-use crate::commands::product::{enc, HttpStatusError, Seam};
+use crate::commands::product::{enc, Seam};
 
 const GATEWAY_HOSTS: &[&str] = &[
     "api.hanzo.ai",
@@ -452,8 +452,7 @@ pub(crate) async fn file_run_or_spool(
     match res {
         Ok(resp) => Ok(json!({ "filed": true, "response": resp, "run": payload })),
         Err(err) => {
-            let is_4xx = err
-                .downcast_ref::<HttpStatusError>()
+            let is_4xx = crate::commands::product::http_status_error(&err)
                 .is_some_and(|h| (400..500).contains(&h.status));
             if is_4xx {
                 return Err(err);

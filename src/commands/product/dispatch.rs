@@ -655,10 +655,14 @@ impl Seam {
             });
         }
 
-        // WHO. A local host may have no IAM to sign in to, so a missing credential
-        // is NOT refused here — the call goes out unauthenticated and the server
-        // decides. That is the same rule this module already follows for a 403:
-        // the refusal is always the server's, never a client-side guess.
+        // WHO. Normalize `--as owner/name` pins before resolving the active
+        // token so `cfg.org` carries the bare org slug and `active_in` points
+        // at the pinned identity. A local host may have no IAM to sign in to,
+        // so a missing credential is NOT refused here — the call goes out
+        // unauthenticated and the server decides. That is the same rule this
+        // module already follows for a 403: the refusal is always the server's,
+        // never a client-side guess.
+        store::pin(cfg, brand)?;
         let identity = store::active_token(cfg, brand).await?;
         // Public routes (`models list`, health) answer without a credential, so a
         // signed-out call goes out anonymously; a protected route answers 401 and
@@ -752,7 +756,13 @@ impl Seam {
             })
             .unwrap_or_else(|| reply.body.to_string());
         if reply.status == 401 {
-            bail!("{action}: {SIGNED_OUT_HINT}");
+            return Err(anyhow::Error::new(HttpStatusError {
+                path: path.to_string(),
+                status: reply.status,
+                hint: auth_hint(reply.status, &detail),
+                detail,
+            })
+            .context(action.to_string()));
         }
         Err(HttpStatusError {
             path: path.to_string(),
@@ -1506,5 +1516,51 @@ mod auth_hint_tests {
         assert!(!crate::commands::science::is_science_unavailable_error(
             &err
         ));
+    }
+
+    #[tokio::test]
+    async fn send_json_preserves_typed_401_http_status_and_action_context() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"detail":"science: upstream /v1/research/runs returned HTTP 401"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let seam =
+            super::Seam::for_http_test(format!("http://127.0.0.1:{}", addr.port()), "tok", None);
+        let err = seam
+            .send_json(
+                hanzo_client::Method::GET,
+                "/v1/science/runs",
+                &[],
+                None,
+                "list science runs",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!("list science runs: {SIGNED_OUT_HINT}")
+        );
+        let http = crate::commands::product::http_status_error(&err)
+            .expect("must preserve typed HttpStatusError in chain on 401");
+        assert_eq!(http.status, 401);
+        assert_eq!(http.path, "/v1/science/runs");
+        assert!(http.detail.contains("upstream /v1/research/runs"));
     }
 }

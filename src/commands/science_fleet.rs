@@ -320,7 +320,7 @@ fn build_fleet_query(args: &FleetArgs) -> Vec<String> {
 // ── Transport (Pure-PQ ZAP preferred, authenticated HTTPS fallback) ──────────
 
 fn should_fallback_to_https(err: &anyhow::Error) -> bool {
-    if err.downcast_ref::<HttpStatusError>().is_some() {
+    if crate::commands::product::http_status_error(err).is_some() {
         return false;
     }
     if std::env::var("HANZO_API_URL")
@@ -330,7 +330,7 @@ fn should_fallback_to_https(err: &anyhow::Error) -> bool {
         return false;
     }
     // Never mask explicit authentication refusals from Seam::send_json.
-    let msg = err.to_string();
+    let msg = format!("{err:#}");
     if msg.contains("sign in") || msg.contains("HANZO_API_KEY_FILE") {
         return false;
     }

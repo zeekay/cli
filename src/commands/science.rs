@@ -1227,8 +1227,31 @@ pub fn mode_satisfies_confirmatory(mode: &str) -> bool {
 }
 
 pub fn is_science_unavailable_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<HttpStatusError>()
+    crate::commands::product::http_status_error(err)
         .is_some_and(|e| matches!(e.status, 404 | 405 | 501))
+}
+
+/// True when the `/v1/science/*` composition endpoint failed with HTTP 401
+/// specifically because its server-side proxy to upstream `/v1/research/*`
+/// dropped caller credentials (e.g. `"science: upstream /v1/research/...
+/// returned HTTP 401: ..."`).
+///
+/// Falling back to direct `/v1/research/*` with the exact same bearer token
+/// (never switching identities) succeeds for authenticated callers and still
+/// fails closed with 401 when the credential itself is invalid.
+pub(crate) fn is_science_upstream_proxy_auth_error(err: &anyhow::Error) -> bool {
+    crate::commands::product::http_status_error(err).is_some_and(|e| {
+        if e.status != 401 || !e.path.starts_with("/v1/science") {
+            return false;
+        }
+        let lower = e.detail.to_ascii_lowercase();
+        lower.contains("upstream /v1/research") && lower.contains("401")
+    })
+}
+
+pub(crate) fn should_fallback_science_error(token: &str, err: &anyhow::Error) -> bool {
+    is_science_unavailable_error(err)
+        || (!token.trim().is_empty() && is_science_upstream_proxy_auth_error(err))
 }
 
 /// Fail-closed local reconciliation used when falling back from `/v1/science/review`
@@ -1410,7 +1433,7 @@ pub(crate) async fn send_with_fallback(
         .await
     {
         Ok(val) => Ok(val),
-        Err(err) if is_science_unavailable_error(&err) => {
+        Err(err) if should_fallback_science_error(&live_token, &err) => {
             let fq = encode_query(fallback_query);
             seam.send_json(
                 method,
@@ -4973,7 +4996,7 @@ pub async fn run(cfg: &mut Config, args: ScienceArgs) -> Result<()> {
                     .await
                 {
                     Ok(v) => v,
-                    Err(e) if is_science_unavailable_error(&e) => {
+                    Err(e) if should_fallback_science_error(&live_token, &e) => {
                         let raw = seam
                             .send_json(
                                 Method::GET,
@@ -5312,6 +5335,7 @@ mod tests {
         method: String,
         path: String,
         authorization: Option<String>,
+        org: Option<String>,
         body: Value,
     }
 
@@ -5381,6 +5405,11 @@ mod tests {
                         k.eq_ignore_ascii_case("authorization")
                             .then(|| v.trim().to_string())
                     });
+                    let org = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("x-org-id")
+                            .then(|| v.trim().to_string())
+                    });
                     let body_bytes = &raw[header_end..raw.len().min(header_end + content_len)];
                     let body = if body_bytes.is_empty() {
                         Value::Null
@@ -5391,6 +5420,7 @@ mod tests {
                         method,
                         path,
                         authorization,
+                        org,
                         body,
                     };
                     let (status, resp_body) = handler(&rec);
@@ -5653,6 +5683,127 @@ mod tests {
         assert_eq!(http.status, 403);
         assert_eq!(reqs.lock().unwrap().len(), 1);
         assert_eq!(reqs.lock().unwrap()[0].path, "/v1/science/runs");
+    }
+
+    #[tokio::test]
+    async fn send_with_fallback_falls_back_on_science_upstream_proxy_401_with_same_token() {
+        let (base_url, reqs) = spawn_mock_dispatch_server(|req| match req.path.as_str() {
+            "/v1/science/runs" => (
+                401,
+                json!({
+                    "detail": "science: upstream /v1/research/runs?limit=3&project=default returned HTTP 401: {\"detail\":\"a validated principal is required: send Authorization: Bearer <API key>\",\"status\":401,\"title\":\"Unauthorized\",\"type\":\"about:blank\"}",
+                    "status": 401,
+                    "title": "Unauthorized",
+                    "type": "about:blank"
+                }),
+            ),
+            "/v1/research/runs" => (200, json!({"data": [{"id": "run-live-1"}]})),
+            _ => (404, json!({"error": "not found"})),
+        })
+        .await;
+
+        let seam = Seam::for_http_test(&base_url, "valid-hanzo-jwt", Some("hanzo".into()));
+        let val = send_with_fallback(
+            &seam,
+            Method::GET,
+            "/v1/science/runs",
+            &[],
+            None,
+            "/v1/research/runs",
+            &[],
+            None,
+            "list science runs",
+        )
+        .await
+        .expect("should fall back to /v1/research/runs on upstream proxy 401");
+        assert_eq!(val["data"][0]["id"], json!("run-live-1"));
+
+        let log = reqs.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].path, "/v1/science/runs");
+        assert_eq!(log[1].path, "/v1/research/runs");
+        assert_eq!(log[0].authorization.as_deref(), Some("Bearer valid-hanzo-jwt"));
+        assert_eq!(log[1].authorization.as_deref(), Some("Bearer valid-hanzo-jwt"));
+        assert_eq!(log[0].org.as_deref(), Some("hanzo"));
+        assert_eq!(log[1].org.as_deref(), Some("hanzo"));
+    }
+
+    #[tokio::test]
+    async fn send_with_fallback_does_not_fallback_on_genuine_401_or_empty_token() {
+        let (base_url, reqs) = spawn_mock_dispatch_server(|req| match req.path.as_str() {
+            "/v1/science/runs" => (
+                401,
+                json!({
+                    "detail": "science: a validated principal with an org scope is required",
+                    "status": 401,
+                    "title": "Unauthorized"
+                }),
+            ),
+            "/v1/science/correlate" => (
+                401,
+                json!({
+                    "detail": "science: upstream /v1/research/correlate returned HTTP 401: {\"detail\":\"a validated principal is required\"}",
+                    "status": 401,
+                    "title": "Unauthorized"
+                }),
+            ),
+            "/v1/research/runs" | "/v1/research/correlate" => {
+                (200, json!({"data": [{"id": "should-not-hit"}]}))
+            }
+            _ => (404, json!({"error": "not found"})),
+        })
+        .await;
+
+        // 1. Genuine 401 from /v1/science/runs MUST NOT fall back.
+        let seam = Seam::for_http_test(&base_url, "expired-jwt", None);
+        let err = send_with_fallback(
+            &seam,
+            Method::GET,
+            "/v1/science/runs",
+            &[],
+            None,
+            "/v1/research/runs",
+            &[],
+            None,
+            "list science runs",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!("list science runs: {}", crate::commands::product::SIGNED_OUT_HINT)
+        );
+        let http = crate::commands::product::http_status_error(&err)
+            .expect("must retain typed HttpStatusError on 401");
+        assert_eq!(http.status, 401);
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/science/runs");
+
+        // 2. Empty bearer token MUST NOT fall back even on upstream proxy 401 detail.
+        reqs.lock().unwrap().clear();
+        let anon_seam = Seam::for_http_test(&base_url, "", None);
+        let err = send_with_fallback(
+            &anon_seam,
+            Method::GET,
+            "/v1/science/correlate",
+            &[],
+            None,
+            "/v1/research/correlate",
+            &[],
+            None,
+            "correlate scientist attribution",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "correlate scientist attribution: {}",
+                crate::commands::product::SIGNED_OUT_HINT
+            )
+        );
+        assert_eq!(reqs.lock().unwrap().len(), 1);
+        assert_eq!(reqs.lock().unwrap()[0].path, "/v1/science/correlate");
     }
 
     #[test]
