@@ -86,6 +86,10 @@ installs it. Another tool is a flag: `--claude`, `--codex`, `--cursor` (`--agent
 `--metered` runs it on Hanzo's metered models instead. Hanzo's own agent uses Hanzo's account, so
 it uses the cloud when you are signed in.
 
+In a terminal it opens the full interface: the conversation, live output, diffs,
+approvals, `/model`, `/resume` and the rest of the slash commands. With a task on the
+command line it answers and exits.
+
 ```bash
 hanzo dev "port this module to async"       # our own agent, headless on that task
 hanzo dev --claude "fix the failing test"   # Claude Code, on your own Claude account

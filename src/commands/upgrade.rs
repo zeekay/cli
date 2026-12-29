@@ -1,8 +1,8 @@
 //! `hanzo upgrade [tool…]`: every Hanzo tool to its current release, and the
 //! coding agents `hanzo` runs.
 //!
-//! Hanzo's own tools (`hanzo`, `mcp`, `zt`) are native binaries (`hanzo-gen`
-//! is compiled directly into `hanzo`), and
+//! Hanzo's own tools (`hanzo`, `dev`, `mcp`, `zt`) are native binaries (`hanzo-gen`
+//! is compiled directly into `hanzo`, and `dev` is the terminal interface it opens), and
 //! hanzo.sh is the one implementation of fetching one: platform, asset name,
 //! checksum, second name. Upgrading is running it again, into the directory this
 //! `hanzo` lives in, so the build that answers `hanzo` is the build that was
@@ -31,7 +31,7 @@ use hanzo_gen::backend::BackendKind;
 use hanzo_gen::Root;
 
 /// Hanzo's native tools, as hanzo.sh names them (`hanzo-gen` is embedded in `hanzo`).
-pub const NATIVE: &[&str] = &["hanzo", "mcp", "zt", "node", "cloud"];
+pub const NATIVE: &[&str] = &["hanzo", "dev", "mcp", "zt", "node", "cloud"];
 
 /// The installer script served directly from hanzo.sh, avoiding reliance on
 /// root-path Accept-header negotiation.
@@ -198,6 +198,7 @@ pub fn plan(names: &[String], installed: impl Fn(&Tool) -> bool) -> Result<Plan>
     for n in names {
         let n = n.trim().to_ascii_lowercase();
         let native = match n.as_str() {
+            "hanzo-dev" => Some("dev"),
             "hanzo-mcp" => Some("mcp"),
             "hanzo-zt" | "hanzozt" | "hanzo-zet" => Some("zt"),
             "hanzod" | "hanzo-node" => Some("node"),
@@ -732,7 +733,7 @@ mod tests {
         let e = plan(&names(&["nope"]), |_| false).unwrap_err().to_string();
         assert!(
             e.contains(
-                "upgradable: hanzo, mcp, zt, node, cloud, claude, codex, interpreter, cursor"
+                "upgradable: hanzo, dev, mcp, zt, node, cloud, claude, codex, interpreter, cursor"
             ),
             "{e}"
         );
@@ -940,6 +941,7 @@ mod tests {
         let script = "\
 #!/bin/sh
 TOOLS='hanzo:hanzo:hanzoai/cli:hanzo:hanzo-cli
+dev:dev:hanzoai/codex:dev:hanzo-dev
 node:hanzod:hanzoai/node:hanzod:hanzo-node
 zt:hanzozt:hanzozt/zt:zt:hanzozt
 gen:hanzo-gen:hanzoai/gen:gen:hanzo-gen
@@ -965,11 +967,11 @@ ROWS
             )
         );
 
-        // Native coding agent (`hanzo-gen`) is embedded inside `hanzo`;
-        // a bare upgrade asks only for names the installer ships, never legacy `dev`.
+        // `hanzo-gen` is embedded inside `hanzo`; `dev` is the interface it opens
+        // in a terminal, so a bare upgrade brings both.
         let p = plan(&[], |_| false).unwrap();
         assert!(p.native.iter().any(|n| n == "hanzo"), "{:?}", p.native);
-        assert!(!p.native.iter().any(|n| n == "dev"), "{:?}", p.native);
+        assert!(p.native.iter().any(|n| n == "dev"), "{:?}", p.native);
         let (installable, skipped) = partition_native(&p.native, &avail, &unavail);
         assert_eq!(installable, p.native);
         assert!(skipped.is_empty(), "{skipped:?}");

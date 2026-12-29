@@ -207,6 +207,12 @@ alias of another — naming one runs THAT agent, or fails saying it is not insta
 tool is a flag (`--claude`, `--qwen`, `--backend NAME`); bare `hanzo` (no command) and
 `hanzo code` with no index verb are `hanzo dev`.
 
+**The interface is `dev`** (hanzoai/codex, a second binary installed beside `hanzo`).
+In a terminal, our own agent runs inside `hanzo` (`gen:src/app_server/`) and `dev
+--remote unix://…` draws it: one protocol, codex's app server, over a socket only this
+user can open. A task on the command line needs no interface and does not start it.
+Without `dev`, an interactive session stops and names `hanzo upgrade dev`.
+
 ```
 hanzo                      sign in if needed, then the reader's configured agent
 hanzo dev --claude         --codex  --cursor  --agy  --qwen  --opencode  …  --backend NAME
