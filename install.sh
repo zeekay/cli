@@ -232,6 +232,24 @@ else
   PREFIX="$HOME/.local/bin"
 fi
 
+# Validate RELEASE_BASE: allow only https:// (or "none"), and strip trailing '/'.
+if [ -n "$RELEASE_BASE" ] && [ "$RELEASE_BASE" != "none" ]; then
+  case "$RELEASE_BASE" in
+    https://*) RELEASE_BASE="${RELEASE_BASE%/}" ;;
+    *) die "HANZO_RELEASE_BASE_URL must start with https:// or be 'none', got '$RELEASE_BASE'" ;;
+  esac
+fi
+
+# Validate REPO and BIN before interpolating into URLs or filenames.
+case "$REPO" in
+  *[!A-Za-z0-9_./-]*|*..*|/*|*/) die "invalid HANZO_INSTALL_REPO '$REPO'" ;;
+  */*) ;;
+  *) die "HANZO_INSTALL_REPO must be owner/repo, got '$REPO'" ;;
+esac
+case "$BIN" in
+  ""|*[!A-Za-z0-9_.-]*|*..*) die "invalid HANZO_INSTALL_BIN '$BIN'" ;;
+esac
+
 TAG="${HANZO_VERSION:-}"
 PINNED_TAG="$TAG"
 # An attested tool ships from `vX.Y.Z` tags only: the form its release workflow
@@ -239,9 +257,16 @@ PINNED_TAG="$TAG"
 # release of it made, whatever assets it carries.
 form='(rust-)?v'
 [ -z "$SIGNER" ] || form='v'
-if [ -n "$TAG" ] && [ -n "$SIGNER" ]; then
-  printf '%s' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
-    || die "$TAG is not a release tag of $REPO (vX.Y.Z)"
+if [ -n "$TAG" ]; then
+  if [ -n "$SIGNER" ]; then
+    printf '%s' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
+      || die "$TAG is not a release tag of $REPO (vX.Y.Z)"
+  else
+    # Always reject path traversal / URL injection even when SIGNER is empty.
+    printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9._-]+$' \
+      || die "invalid HANZO_VERSION '$TAG'"
+    case "$TAG" in *..*) die "invalid HANZO_VERSION '$TAG'" ;; esac
+  fi
 fi
 tmp="$(mktemp -d)"
 staged_bin=""
@@ -274,25 +299,30 @@ strip_tag_prefix() {
 
 installed_semver() {
   [ -x "$1" ] || return 1
-  "$1" --version 2>/dev/null | head -1 \
-    | tr ' ' '\n' | grep -m1 -E '^v?[0-9]+\.[0-9]+\.[0-9]+' \
-    | sed -E 's/^v//; s/[^0-9.].*$//'
+  # Ignore prerelease suffixes (e.g. 1.2.3-rc.1) so prereleases still upgrade cleanly to stable.
+  _raw_v="$("$1" --version 2>/dev/null | head -1 \
+    | tr ' ' '\n' | grep -m1 -E '^v?[0-9]+\.[0-9]+\.[0-9]+')" || return 1
+  case "$_raw_v" in *-*) return 1 ;; esac
+  printf '%s' "$_raw_v" | sed -E 's/^v//; s/[^0-9.].*$//'
 }
 
 # Check whether the Factory-native release channel hosts $asset for $1.
-# Verifies SHA256SUMS contains the exact asset name so partial/stale mirrors
-# fall back cleanly to the GitHub Releases mirror.
+# Verifies SHA256SUMS has a 64-hex digest and exact literal filename match
+# (supporting both text and GNU binary `*filename` formats).
 has_factory() {
   [ -n "$RELEASE_BASE" ] && [ "$RELEASE_BASE" != "none" ] || return 1
   _fsums="$tmp/factory-SHA256SUMS"
-  curl -fsSL "$RELEASE_BASE/$REPO/$1/SHA256SUMS" -o "$_fsums" 2>/dev/null || return 1
-  grep -Eq "(^|[[:space:]])${asset}\$" "$_fsums"
+  curl -fsSL --proto '=https' --proto-redir '=https' "$RELEASE_BASE/$REPO/$1/SHA256SUMS" -o "$_fsums" 2>/dev/null || return 1
+  awk -v a="$asset" '
+    $1 ~ /^[0-9a-fA-F]{64}$/ { f=$2; sub(/^\*/, "", f); if (f == a) found=1 }
+    END { exit (found ? 0 : 1) }
+  ' "$_fsums"
 }
 
 factory_latest_tag() {
   [ -n "$RELEASE_BASE" ] && [ "$RELEASE_BASE" != "none" ] || return 1
   _flf="$tmp/factory-latest.txt"
-  curl -fsSL "$RELEASE_BASE/$REPO/latest.txt" -o "$_flf" 2>/dev/null || return 1
+  curl -fsSL --proto '=https' --proto-redir '=https' "$RELEASE_BASE/$REPO/latest.txt" -o "$_flf" 2>/dev/null || return 1
   _ftag="$(head -1 "$_flf" | tr -d '\r\n ')"
   printf '%s' "$_ftag" | grep -Eq "^${form}(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\$" || return 1
   printf '%s' "$_ftag"
@@ -311,9 +341,9 @@ RELEASE_SOURCE="github"
 tags() {
   url="https://github.com/$REPO.git/info/refs?service=git-upload-pack"
   if [ -n "$TOKEN" ]; then
-    curl -fsS -H "Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" "$url"
+    curl -fsS --proto '=https' --proto-redir '=https' -H "Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')" "$url"
   else
-    curl -fsS "$url"
+    curl -fsS --proto '=https' --proto-redir '=https' "$url"
   fi
 }
 
@@ -327,8 +357,8 @@ tags() {
 # chosen either.
 has() {
   if [ -z "$TOKEN" ]; then
-    curl -fs -I -o /dev/null "https://github.com/$REPO/releases/download/$1/$asset.sha256" &&
-      curl -fs -I -o /dev/null "https://github.com/$REPO/releases/download/$1/$asset"
+    curl -fs -I --proto '=https' --proto-redir '=https' -o /dev/null "https://github.com/$REPO/releases/download/$1/$asset.sha256" &&
+      curl -fs -I --proto '=https' --proto-redir '=https' -o /dev/null "https://github.com/$REPO/releases/download/$1/$asset"
     return
   fi
   # A private release's download URL answers 404 even with a token; the API
@@ -338,17 +368,18 @@ has() {
     grep -qF "\"$asset.sha256\"" "$tmp/release.json"
 }
 
-if [ -z "$TAG" ]; then
-  # Prefer Hanzo Factory's native release channel (https://hanzo.sh/releases)
-  # first so both public users and internal fleet nodes share one canonical
-  # release channel with zero GitHub API rate-limit exposure.
-  _factory_candidate="$(factory_latest_tag || true)"
-  if [ -n "$_factory_candidate" ] && has_factory "$_factory_candidate"; then
-    TAG="$_factory_candidate"
+# Under --strict or pinned GitHub workflow SIGNER, use GitHub Releases where
+# Sigstore attestations live until Factory-native KMS detached signatures ship.
+if [ "$STRICT" = 0 ] && [ -z "$SIGNER" ]; then
+  if [ -z "$TAG" ]; then
+    _factory_candidate="$(factory_latest_tag || true)"
+    if [ -n "$_factory_candidate" ] && has_factory "$_factory_candidate"; then
+      TAG="$_factory_candidate"
+      RELEASE_SOURCE="factory"
+    fi
+  elif has_factory "$TAG"; then
     RELEASE_SOURCE="factory"
   fi
-elif has_factory "$TAG"; then
-  RELEASE_SOURCE="factory"
 fi
 
 if [ -z "$TAG" ]; then
@@ -376,19 +407,21 @@ fi
 
 # Anti-downgrade & up-to-date guard: never silently downgrade a newer installed
 # binary when upgrading to the latest channel (explicit HANZO_VERSION pins and
-# HANZO_ALLOW_DOWNGRADE=1 bypass this guard intentionally).
+# HANZO_ALLOW_DOWNGRADE=1 bypass this guard intentionally). Even when skipping
+# download, continue through alias symlink repair, PATH warnings, and systemd setup.
+SKIP_DOWNLOAD=0
 if [ -z "$PINNED_TAG" ] && [ -x "$PREFIX/$BIN$ext" ]; then
   _cur_ver="$(installed_semver "$PREFIX/$BIN$ext" || true)"
   _new_ver="$(strip_tag_prefix "$TAG")"
   if [ -n "$_cur_ver" ] && [ -n "$_new_ver" ]; then
     _cmp="$(semver_cmp "$_cur_ver" "$_new_ver")"
     if [ "$_cmp" = "1" ] && [ "$ALLOW_DOWNGRADE" != "1" ]; then
-      printf '%s: WARNING already newer (installed %s > published %s on %s) — keeping installed build (set HANZO_ALLOW_DOWNGRADE=1 or --version %s to downgrade)\n' \
+      printf '%s: WARNING already newer (installed %s > published %s on %s) — keeping installed build (set HANZO_ALLOW_DOWNGRADE=1 or HANZO_VERSION=%s to downgrade)\n' \
         "$BIN" "$_cur_ver" "$_new_ver" "$RELEASE_SOURCE" "$TAG"
-      exit 0
+      SKIP_DOWNLOAD=1
     elif [ "$_cmp" = "0" ] && [ "$FORCE_REINSTALL" != "1" ]; then
       printf '%s: already up to date (%s via %s)\n' "$BIN" "$TAG" "$RELEASE_SOURCE"
-      exit 0
+      SKIP_DOWNLOAD=1
     fi
   fi
 fi
@@ -403,7 +436,7 @@ fi
 # must come from the API by id, with an octet-stream Accept.
 fetch() { # fetch <asset-name> <dest>
   if [ "$RELEASE_SOURCE" = "factory" ]; then
-    curl -fL $DL "$base/$1" -o "$2"
+    curl -fL --proto '=https' --proto-redir '=https' $DL "$base/$1" -o "$2"
     return
   fi
   if [ -z "$TOKEN" ]; then
@@ -424,65 +457,67 @@ fetch() { # fetch <asset-name> <dest>
     "https://api.github.com/repos/$REPO/releases/assets/$id" -o "$2"
 }
 
-printf '%s: %s %s%s\n' "$BIN" "$TAG" "$target" "${VARIANT:+ ($VARIANT)}"
-fetch "$asset" "$tmp/$asset" \
-  || die "no published build for ${target}${VARIANT:+ ($VARIANT)} at $TAG."
-fetch "$asset.sha256" "$tmp/$asset.sha256" \
-  || die "release $TAG has no checksum for $target — refusing to install unverified"
+if [ "$SKIP_DOWNLOAD" = 0 ]; then
+  printf '%s: %s %s%s\n' "$BIN" "$TAG" "$target" "${VARIANT:+ ($VARIANT)}"
+  fetch "$asset" "$tmp/$asset" \
+    || die "no published build for ${target}${VARIANT:+ ($VARIANT)} at $TAG."
+  fetch "$asset.sha256" "$tmp/$asset.sha256" \
+    || die "release $TAG has no checksum for $target — refusing to install unverified"
 
-# Verify BEFORE unpacking: an unverified binary is not installed, ever.
-( cd "$tmp" && \
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$asset.sha256";
-  elif command -v shasum   >/dev/null 2>&1; then shasum -a 256 -c "$asset.sha256";
-  else die "need sha256sum or shasum to verify the download"; fi ) >/dev/null \
-  || die "checksum MISMATCH for $asset — refusing to install"
+  # Verify BEFORE unpacking: an unverified binary is not installed, ever.
+  ( cd "$tmp" && \
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$asset.sha256";
+    elif command -v shasum   >/dev/null 2>&1; then shasum -a 256 -c "$asset.sha256";
+    else die "need sha256sum or shasum to verify the download"; fi ) >/dev/null \
+    || die "checksum MISMATCH for $asset — refusing to install"
 
-# PROVENANCE, for a tool whose releases are attested. The checksum above came
-# from the same release as the archive, so it proves the bytes arrived whole and
-# nothing about where they came from. The attestation does: Sigstore's record
-# that THIS repository's $SIGNER, run for THIS tag, built exactly these bytes.
-# gh carries the verification, so it is checked when a signed-in gh that can
-# verify an attestation's tag is here, and a verification that ran and failed
-# refuses the install, with gh's reason. Otherwise it is not checked, and the
-# line says why and how to check it — never a silent pass.
-if [ -n "$SIGNER" ] || [ "$STRICT" = 1 ]; then
-  if [ -z "$unchecked" ]; then
-    set -- gh attestation verify "$tmp/$asset" --repo "$REPO"
-    if [ "$has_source_ref" = 1 ]; then set -- "$@" --source-ref "refs/tags/$TAG"; fi
-    if [ -n "$SIGNER" ]; then set -- "$@" --signer-workflow "$REPO/$SIGNER"; fi
-    "$@" > "$tmp/provenance" 2>&1 \
-      || { sed 's/^/  /' "$tmp/provenance" >&2
-           die "$asset has no matching provenance for $REPO at $TAG — refusing to install"; }
-    if [ -n "$SIGNER" ] && [ "$has_source_ref" = 1 ]; then
-        printf '%s: provenance: %s/%s built %s at %s\n' "$BIN" "$REPO" "$SIGNER" "$asset" "$TAG"
-    elif [ -n "$SIGNER" ]; then
-        printf '%s: provenance: %s/%s built %s\n' "$BIN" "$REPO" "$SIGNER" "$asset"
+  # PROVENANCE, for a tool whose releases are attested. The checksum above came
+  # from the same release as the archive, so it proves the bytes arrived whole and
+  # nothing about where they came from. The attestation does: Sigstore's record
+  # that THIS repository's $SIGNER, run for THIS tag, built exactly these bytes.
+  # gh carries the verification, so it is checked when a signed-in gh that can
+  # verify an attestation's tag is here, and a verification that ran and failed
+  # refuses the install, with gh's reason. Otherwise it is not checked, and the
+  # line says why and how to check it — never a silent pass.
+  if [ -n "$SIGNER" ] || [ "$STRICT" = 1 ]; then
+    if [ -z "$unchecked" ]; then
+      set -- gh attestation verify "$tmp/$asset" --repo "$REPO"
+      if [ "$has_source_ref" = 1 ]; then set -- "$@" --source-ref "refs/tags/$TAG"; fi
+      if [ -n "$SIGNER" ]; then set -- "$@" --signer-workflow "$REPO/$SIGNER"; fi
+      "$@" > "$tmp/provenance" 2>&1 \
+        || { sed 's/^/  /' "$tmp/provenance" >&2
+             die "$asset has no matching provenance for $REPO at $TAG — refusing to install"; }
+      if [ -n "$SIGNER" ] && [ "$has_source_ref" = 1 ]; then
+          printf '%s: provenance: %s/%s built %s at %s\n' "$BIN" "$REPO" "$SIGNER" "$asset" "$TAG"
+      elif [ -n "$SIGNER" ]; then
+          printf '%s: provenance: %s/%s built %s\n' "$BIN" "$REPO" "$SIGNER" "$asset"
+      else
+          printf '%s: provenance: verified %s from %s at %s\n' "$BIN" "$asset" "$REPO" "$TAG"
+      fi
     else
-        printf '%s: provenance: verified %s from %s at %s\n' "$BIN" "$asset" "$REPO" "$TAG"
+      printf '%s: provenance not checked (%s): gh attestation verify %s --repo %s --signer-workflow %s/%s --source-ref refs/tags/%s\n' \
+        "$BIN" "$unchecked" "$asset" "$REPO" "$REPO" "$SIGNER" "$TAG"
+      printf '%s: provenance: upgrade GitHub CLI at https://cli.github.com/, run gh auth login, then rerun this installer.\n' "$BIN"
     fi
-  else
-    printf '%s: provenance not checked (%s): gh attestation verify %s --repo %s --signer-workflow %s/%s --source-ref refs/tags/%s\n' \
-      "$BIN" "$unchecked" "$asset" "$REPO" "$REPO" "$SIGNER" "$TAG"
-    printf '%s: provenance: upgrade GitHub CLI at https://cli.github.com/, run gh auth login, then rerun this installer.\n' "$BIN"
   fi
+
+  tar -xzf "$tmp/$asset" -C "$tmp"
+  [ -f "$tmp/$BIN$ext" ] || die "archive did not contain '$BIN$ext'"
+
+  mkdir -p "$PREFIX"
+  # Stage inside $PREFIX, chmod +x, then atomically rename into place. Never
+  # overwrite a live binary in place: on macOS, mutating a mapped executable's
+  # vnode triggers kernel OS_REASON_CODESIGNING kills on running launch agents
+  # (such as `hanzo beat` and `hanzo link`).
+  staged_bin="$PREFIX/.${BIN}${ext}.tmp.$$"
+  rm -f "$staged_bin"
+  cp "$tmp/$BIN$ext" "$staged_bin"
+  chmod 755 "$staged_bin"
+  mv -f "$staged_bin" "$PREFIX/$BIN$ext"
+  staged_bin=""
+
+  printf '%s: installed %s\n' "$BIN" "$PREFIX/$BIN$ext"
 fi
-
-tar -xzf "$tmp/$asset" -C "$tmp"
-[ -f "$tmp/$BIN$ext" ] || die "archive did not contain '$BIN$ext'"
-
-mkdir -p "$PREFIX"
-# Stage inside $PREFIX, chmod +x, then atomically rename into place. Never
-# overwrite a live binary in place: on macOS, mutating a mapped executable's
-# vnode triggers kernel OS_REASON_CODESIGNING kills on running launch agents
-# (such as `hanzo beat` and `hanzo link`).
-staged_bin="$PREFIX/.${BIN}${ext}.tmp.$$"
-rm -f "$staged_bin"
-cp "$tmp/$BIN$ext" "$staged_bin"
-chmod 755 "$staged_bin"
-mv -f "$staged_bin" "$PREFIX/$BIN$ext"
-staged_bin=""
-
-printf '%s: installed %s\n' "$BIN" "$PREFIX/$BIN$ext"
 
 # The SAME build under a second name. cloud's control binary hands every verb it
 # does not own to `hanzo-cli` (it resolves that name before `hanzo`), so the two

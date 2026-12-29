@@ -63,15 +63,31 @@ for shell in sh bash; do
 
     # Factory-native release channel (HANZO_RELEASE_BASE_URL) + anti-downgrade + up-to-date skip.
     printf 'v1.2.3\n' > "$fixture/latest.txt"
-    cp "$fixture/hanzo-linux-amd64.tar.gz.sha256" "$fixture/SHA256SUMS"
-    # 1. Newer installed build (9.9.9) must NOT be silently downgraded to v1.2.3.
+    # Verify GNU binary-mode `*filename` in SHA256SUMS matches while regex-dot spoof fails.
+    sed 's/  / */' "$fixture/hanzo-linux-amd64.tar.gz.sha256" > "$fixture/SHA256SUMS"
+    # 0. Security: non-HTTPS release base and path traversal HANZO_VERSION must be rejected.
+    if HANZO_VERSION='' HANZO_INSTALL_STRICT=0 HANZO_INSTALL_SIGNER='' \
+        HANZO_RELEASE_BASE_URL="http://insecure.example/releases" \
+        "$shell" "$root/install.sh" > "$fixture/log" 2>&1; then
+        echo "$shell: insecure http:// release base unexpectedly succeeded" >&2; exit 1
+    fi
+    if HANZO_VERSION='../../evil' HANZO_INSTALL_STRICT=0 HANZO_INSTALL_SIGNER='' \
+        HANZO_RELEASE_BASE_URL="https://hanzo.sh/releases" \
+        "$shell" "$root/install.sh" > "$fixture/log" 2>&1; then
+        echo "$shell: traversal HANZO_VERSION unexpectedly succeeded" >&2; exit 1
+    fi
+    # 1. Newer installed build (9.9.9) must NOT be silently downgraded to v1.2.3,
+    #    AND missing second-name symlink must still be repaired!
     printf '#!/bin/sh\necho hanzo 9.9.9\n' > "$fixture/installed/hanzo"
     chmod +x "$fixture/installed/hanzo"
+    rm -f "$fixture/installed/hanzo-cli"
     HANZO_VERSION='' HANZO_INSTALL_STRICT=0 HANZO_INSTALL_SIGNER='' \
         HANZO_RELEASE_BASE_URL="https://hanzo.sh/releases" \
         "$shell" "$root/install.sh" > "$fixture/log" 2>&1
     grep -q 'already newer' "$fixture/log"
+    grep -q 'HANZO_VERSION=v1.2.3' "$fixture/log"
     "$fixture/installed/hanzo" --version | grep -q 'hanzo 9.9.9'
+    [ -L "$fixture/installed/hanzo-cli" ]
 
     # 2. Explicit HANZO_ALLOW_DOWNGRADE=1 installs from the Factory channel.
     HANZO_VERSION='' HANZO_INSTALL_STRICT=0 HANZO_INSTALL_SIGNER='' \
@@ -85,5 +101,5 @@ for shell in sh bash; do
         "$shell" "$root/install.sh" > "$fixture/log" 2>&1
     grep -q 'already up to date (v1.2.3 via factory)' "$fixture/log"
 
-    echo "$shell: strict verification, Factory-native channel, and anti-downgrade passed"
+    echo "$shell: strict verification, Factory-native channel, security, and anti-downgrade passed"
 done
