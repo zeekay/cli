@@ -939,3 +939,13 @@ fn host_link_opts_defaults_to_org_shared_not_private() {
     assert!(opts.name.is_none());
     assert!(opts.zap.is_none());
 }
+
+#[test]
+fn a_failed_auto_link_does_not_read_as_a_failed_sign_in() {
+    let said =
+        super::unlinked("/v1/devices -> 403: no pinned digest for hanzo-cloud on linux-amd64");
+    assert!(said.starts_with("you are signed in."), "{said}");
+    assert!(said.contains("hanzod on this machine"), "{said}");
+    assert!(said.contains("git push do not need it"), "{said}");
+    assert!(super::unlinked("timed out reaching cloud").contains("registering it failed"));
+}
