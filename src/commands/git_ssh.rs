@@ -65,7 +65,6 @@ const CLIENT_BANNER: &str = "SSH-2.0-hanzo-git-ssh";
 /// Default client loopback port for the `git.zt` ZT proxy (non-colliding with
 /// the server's `127.0.0.1:2222` listener on `hostNetwork` nodes such as `dgx`).
 pub(crate) const DEFAULT_ZT_PORT: u16 = 2224;
-const DEFAULT_ZT_ADDR: &str = "127.0.0.1:2224";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// A certificate this close to its end is minted again before it is used.
 const CERT_RENEW_SECS: u64 = 300;
@@ -711,9 +710,20 @@ struct TransportStream {
     writer: Box<dyn AsyncWrite + Send + Unpin>,
 }
 
+/// The loopback port of the tunnel: the one `~/.ssh/config` names for a tunnel
+/// on this machine (`hanzo link git --port`), else the default.
+fn tunnel_port(connect_host: &str, port: &str) -> u16 {
+    let local = matches!(connect_host, "127.0.0.1" | "localhost");
+    match port.parse() {
+        Ok(port) if local && port != 22 => port,
+        _ => DEFAULT_ZT_PORT,
+    }
+}
+
 async fn dial_transport(
     rc: &RunConfig,
     raw_host: &str,
+    port: u16,
 ) -> std::result::Result<(TransportStream, &'static str), (&'static str, anyhow::Error)> {
     let unreachable = |addr: &str| {
         (
@@ -738,12 +748,13 @@ async fn dial_transport(
             "hanzo-zt",
         ));
     }
+    let addr = format!("127.0.0.1:{port}");
     if rc.probe_zt {
-        if let Some(stream) = try_dial_zt(DEFAULT_ZT_ADDR).await {
+        if let Some(stream) = try_dial_zt(&addr).await {
             return Ok((stream, "hanzo-zt"));
         }
     }
-    Err(unreachable(DEFAULT_ZT_ADDR))
+    Err(unreachable(&addr))
 }
 
 async fn try_dial_zt(addr: &str) -> Option<TransportStream> {
@@ -3121,5 +3132,31 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(1)).await;
         });
         assert!(try_dial_zt(&addr).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_port_ssh_config_names_is_the_one_dialed() {
+        assert_eq!(tunnel_port("127.0.0.1", "2299"), 2299);
+        assert_eq!(tunnel_port("127.0.0.1", "22"), DEFAULT_ZT_PORT);
+        assert_eq!(tunnel_port("git.zt", "2299"), DEFAULT_ZT_PORT);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.write_all(b"SSH-2.0-Go\r\n").await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let home = tempfile::tempdir().unwrap();
+        let rc = RunConfig {
+            args: Vec::new(),
+            home_dir: home.path().to_path_buf(),
+            audit_path: home.path().join("audit"),
+            ssh_config: home.path().join("config"),
+            known_hosts: home.path().join("kh"),
+            zt_addr: String::new(),
+            probe_zt: true,
+        };
+        assert!(dial_transport(&rc, "git.zt", port).await.is_ok());
     }
 }

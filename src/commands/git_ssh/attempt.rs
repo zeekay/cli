@@ -37,7 +37,13 @@ impl recover::Run for GitRun<'_> {
                 ))
             })?;
 
-        let (stream, transport_name) = dial_transport(self.rc, &self.opts.raw_host).await.map_err(
+        let (stream, transport_name) = dial_transport(
+            self.rc,
+            &self.opts.raw_host,
+            tunnel_port(&self.connect_host, &self.port),
+        )
+        .await
+        .map_err(
             |(transport_name, err)| {
                 self.entry.transport = transport_name.to_string();
                 Failed {
@@ -123,11 +129,12 @@ impl recover::Run for GitRun<'_> {
             self.stderr,
             "hanzo-git-ssh: the local tunnel gives no SSH banner"
         );
+        let port = tunnel_port(&self.connect_host, &self.port);
         let done = recover::mend(
-            &Local,
+            &Local { port },
             &self.rc.home_dir,
             &mut self.held,
-            DEFAULT_ZT_PORT,
+            port,
             session::RESTART_WAIT,
         )
         .await?;
@@ -157,7 +164,9 @@ pub(super) async fn lock_in_auth_dir(home: &Path, name: &str) -> Result<crate::c
 }
 
 /// This machine's processes and its git tunnel port.
-struct Local;
+struct Local {
+    port: u16,
+}
 
 impl recover::Host for Local {
     fn processes(&self) -> String {
@@ -180,7 +189,7 @@ impl recover::Host for Local {
     }
 
     async fn answers(&self) -> bool {
-        answers_ssh(DEFAULT_ZT_PORT).await
+        answers_ssh(self.port).await
     }
 
     fn supported(&self) -> bool {
