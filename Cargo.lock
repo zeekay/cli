@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "hanzo-cli"
-version = "8.6.4"
+version = "8.6.5"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1669,7 +1669,7 @@ dependencies = [
  "tiny-bip39",
  "tokio",
  "tokio-rustls",
- "tokio-tungstenite",
+ "tokio-tungstenite 0.26.2",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -1696,7 +1696,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
- "tokio-tungstenite",
+ "tokio-tungstenite 0.26.2",
  "webpki-roots",
 ]
 
@@ -1715,7 +1715,7 @@ dependencies = [
 [[package]]
 name = "hanzo-gen"
 version = "0.3.2"
-source = "git+https://factory.hanzo.ai/hanzoai/gen.git?rev=19c02870b9a060b99ba2808f49eaa364ac0cfa34#19c02870b9a060b99ba2808f49eaa364ac0cfa34"
+source = "git+https://factory.hanzo.ai/hanzoai/gen.git?rev=d9f986aae1aab92590e04419136829b478c43cc7#d9f986aae1aab92590e04419136829b478c43cc7"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -1726,6 +1726,7 @@ dependencies = [
  "clap",
  "colored",
  "flate2",
+ "futures-util",
  "hanzo-client",
  "hanzo-rsi",
  "libc",
@@ -1739,6 +1740,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.28.0",
  "toml",
  "tracing",
  "vm-core",
@@ -4450,7 +4452,19 @@ dependencies = [
  "rustls-pki-types",
  "tokio",
  "tokio-rustls",
- "tungstenite",
+ "tungstenite 0.26.2",
+]
+
+[[package]]
+name = "tokio-tungstenite"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d25a406cddcc431a75d3d9afc6a7c0f7428d4891dd973e4d54c56b46127bf857"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite 0.28.0",
 ]
 
 [[package]]
@@ -4633,6 +4647,23 @@ dependencies = [
  "rand 0.9.5",
  "rustls",
  "rustls-pki-types",
+ "sha1",
+ "thiserror 2.0.18",
+ "utf-8",
+]
+
+[[package]]
+name = "tungstenite"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8628dcc84e5a09eb3d8423d6cb682965dea9133204e8fb3efee74c2a0c259442"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.9.5",
  "sha1",
  "thiserror 2.0.18",
  "utf-8",
