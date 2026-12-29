@@ -664,7 +664,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::runtime::STATE_ENV as ENV_LOCK;
 
     #[tokio::test]
     async fn last_run_and_sse_cursor_persist_cleanly() {
