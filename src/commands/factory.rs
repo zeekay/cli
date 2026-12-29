@@ -243,7 +243,8 @@ fn pools(body: &Value) -> std::result::Result<Value, String> {
                 "online": n("online"),
                 "busy": n("busy"),
                 "queued": n("queued"),
-                // A pool with work waiting and no runner up is dead: nothing starts the work.
+                // Legacy JSON flag for a queue without an online runner.
+                // On-demand workers may still be starting.
                 "dead": n("queued") > 0 && n("online") == 0,
             })
         })
@@ -358,27 +359,24 @@ fn render(doc: &Value) -> Vec<String> {
         } else if pools.is_empty() {
             out.push("  none registered, nothing queued".to_string());
         }
-        // dead pools first: work waits there and nothing will start it
+        // Show queues without an online runner first.
         let mut sorted: Vec<&Value> = pools.iter().collect();
         sorted.sort_by_key(|p| !p["dead"].as_bool().unwrap_or(false));
         for p in sorted {
             let n = |k: &str| p[k].as_i64().unwrap_or(0);
             let line = format!(
-                "{:<36} {}/{} online, {} busy, {} queued",
+                "{:<36} {} online, {} busy, {} queued, {} registered",
                 p["pool"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("(unlabelled)"),
                 n("online"),
-                n("runners"),
                 n("busy"),
-                n("queued")
+                n("queued"),
+                n("runners")
             );
             if p["dead"].as_bool().unwrap_or(false) {
-                out.push(format!(
-                    "  {} {line} — queued work and no runner online",
-                    "✗".red()
-                ));
+                out.push(format!("  {} {line} — awaiting runner", "•".yellow()));
             } else {
                 out.push(format!("  {line}"));
             }
@@ -810,6 +808,21 @@ mod tests {
 
     fn pool(name: &str, runners: i64, online: i64, busy: i64, queued: i64) -> Value {
         json!({"pool": name, "runners": runners, "online": online, "busy": busy, "queued": queued})
+    }
+
+    #[test]
+    fn on_demand_queue_distinguishes_registrations_from_live_workers() {
+        let body = json!({"pools": [pool("linux-amd64", 287, 0, 0, 3)]});
+        let doc = compose(pools(&body), Ok(json!([])));
+        let text = render(&doc).join("\n");
+        assert!(
+            text.contains("0 online, 0 busy, 3 queued, 287 registered"),
+            "{text}"
+        );
+        assert!(text.contains("awaiting runner"), "{text}");
+        assert!(!text.contains("✗") && !text.contains("idle"), "{text}");
+        assert_eq!(doc["runners"]["pools"][0]["runners"], 287);
+        assert_eq!(doc["runners"]["queued"], 3);
     }
 
     #[test]
