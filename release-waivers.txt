@@ -1,0 +1,14 @@
+# Tests a release may ship while they fail. Read by scripts/release-test.sh.
+#
+# One entry per line, five fields separated by " | ":
+#
+#   exact test name | exact crate version | who approved it | date | reason
+#
+# The name is the one `cargo test -- --exact` takes (letters, digits, _ and ::).
+# An entry applies only while Cargo.toml's version equals the entry's version
+# exactly, so the next version needs a new decision. It holds only if the suite
+# passes with that test excluded and the test still fails on its own; a waiver
+# for a test that passes fails the release. Every use is printed in the log and
+# added to the release notes.
+#
+# No entry below this line means nothing is waived.

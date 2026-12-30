@@ -439,6 +439,17 @@ jobs:
             [ "$code" = 200 ] || { echo "::error::could not point the draft at $sha ($code)"; exit 1; }
           fi
 
+          # A waived gate (scripts/release-test.sh, in the leg that tests) is
+          # said on the release itself. Added once: a re-run finds the heading.
+          waiver="$RUNNER_TEMP/release-waiver.md"
+          if [ -s "$waiver" ]; then
+            call 200 "$HOME/one.json" "$api/releases/$id"
+            if ! jq -e '(.body // "") | contains("This release ships with a known red gate")' "$HOME/one.json" >/dev/null; then
+              jq --arg t "$TAG" --rawfile w "$waiver" '{tag_name:$t, draft:.draft, body:((.body // "") + "\n\n" + $w)}' "$HOME/one.json" > "$HOME/notes.json"
+              call 200 "$HOME/noted.json" -X PATCH -d @"$HOME/notes.json" "$api/releases/$id"
+            fi
+          fi
+
           for f in "hanzo-${{ matrix.target.id }}.tar.gz" "hanzo-${{ matrix.target.id }}.tar.gz.sha256"; do
             test -f "$f"
             for ((n = 1; n <= 12; n++)); do

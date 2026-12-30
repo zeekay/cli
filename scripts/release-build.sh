@@ -82,8 +82,5 @@ if [ "$target" != "$host" ]; then
   rm -f "$file"
 fi
 
-# The runner image exports HANZO_DATA_DIR=/data. With it set the CLI believes a
-# daemon was chosen on purpose and drops its hermetic test isolation
-# (src/commands/host.rs, hermetic_isolated), so the gate would read the runner's.
-if [ "$mode" = test ]; then env -u HANZO_DATA_DIR make test; fi
+if [ "$mode" = test ]; then bash scripts/release-test.sh; fi
 cargo zigbuild --release --bin hanzo --locked --target "$target"
