@@ -52,8 +52,8 @@ permissions:
   contents: write
 
 env:
-  ZIG_VERSION: '0.16.0'
-  ZIG_SHA256: '70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00'
+  ZIG_VERSION: '0.13.0'
+  ZIG_SHA256: 'd45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea'
   ZIGBUILD_VERSION: '0.23.0'
   ZIGBUILD_SHA256: 'c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373'
   MACOS_SDK_URL: 'https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz'
@@ -115,30 +115,27 @@ jobs:
           $apt update
           $apt install -y --no-install-recommends build-essential curl jq tar xz-utils
 
-      - name: Rust
-        run: |
-          set -euo pipefail
-          . scripts/rust.sh
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add ${{ matrix.target.rust }}
-          rustc -vV
-
-      # hanzo-rsi is a private repository of this org. This one command holds the
-      # run's own token, bound to that address; what is compiled later never sees it.
-      - name: Crates
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://git.hanzo.ai/hanzoai/rsi.git.extraheader
-          GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
-            CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked
+      # `toolchain: stable` is STATED, not inferred from the `@stable` ref.
+      # dtolnay/rust-toolchain reads the branch name out of `github.action_ref`
+      # to decide the toolchain — that is GitHub-runner behaviour, and act_runner
+      # on our own Hanzo Git does not reproduce it, so the action received an empty
+      # input and failed with "'toolchain' is a required input".
+      #
+      # It only ever broke ONE target, which is why it looked like a linux-amd64
+      # problem: linux-amd64 is the sole `host: true` entry, so it alone runs
+      # `make test` -> the drift gate, and the gate's own workflow carried the
+      # same step. Four targets shipped, the fifth did not, and the release
+      # looked healthy while missing the only binary our own amd64 sandbox can
+      # run.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target.rust }}
 
       - name: Zig (the cross-linker)
         run: |
           set -euo pipefail
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
           echo "${ZIG_SHA256}  zig.tar.xz" | sha256sum -c -
           mkdir -p "$HOME/zig"
           tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
@@ -426,6 +423,10 @@ jobs:
     runs-on: [linux-amd64]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
       - name: Version from the tag, never from the file
         run: |
           set -euo pipefail
@@ -454,8 +455,7 @@ jobs:
           NODE_AUTH_TOKEN=$(bash "$RUNNER_TEMP/kms" NPM_TOKEN prod)
           [ -n "$NODE_AUTH_TOKEN" ] || { echo "::error::KMS returned an empty NPM_TOKEN"; exit 1; }
           echo "::add-mask::$NODE_AUTH_TOKEN"
-          export NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/npmrc"
-          echo '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          export NODE_AUTH_TOKEN
           # --ignore-scripts: postinstall fetches a binary, and it must run on the
           # INSTALLING machine, not on this runner where it would bake one
           # platform's binary into the tarball.
