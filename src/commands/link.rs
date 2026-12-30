@@ -365,6 +365,41 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
     // shell with it.
     join_zt(&caller, opts.json).await;
 
+    // One unified ZT tunnel for git.zt (127.0.0.1:2224), *.zt SSH/SOCKS5
+    // (127.0.0.1:1085), and bound service hosting — reuses an existing listener
+    // if already up. Held for the lifetime of `hanzo link`.
+    let _unified_tunnel = match fabric::ensure_unified_tunnel(
+        cfg,
+        &caller,
+        &Signer::default(),
+        false,
+    )
+    .await
+    {
+        Ok(t) => {
+            if !opts.json {
+                let suffix = if t.reused { " (reused)" } else { "" };
+                match t.socks_port {
+                    Some(socks) => println!(
+                        "{} git.zt (127.0.0.1:{}) + *.zt SSH/SOCKS5 (127.0.0.1:{socks}){suffix}",
+                        "→".green(),
+                        t.git_port,
+                    ),
+                    None => println!("{} git.zt (127.0.0.1:{}){suffix}", "→".green(), t.git_port,),
+                }
+            }
+            Some(t)
+        }
+        Err(e) => {
+            if !opts.json {
+                crate::warn(&format!("could not start unified ZT tunnel ({e})"));
+            } else {
+                tracing::debug!("could not start unified ZT tunnel ({e})");
+            }
+            None
+        }
+    };
+
     if !opts.json {
         if let Some(proxy) =
             browser::probe_status(browser::DEFAULT_BIND, browser::DEFAULT_PORT).await
@@ -938,9 +973,9 @@ pub(super) async fn stopped() {
 
 // ---- the network: host, dial, status, rm ------------------------------------
 
-mod fabric;
+pub(crate) mod fabric;
 use fabric::join;
-pub use fabric::{connect_git, connect_ssh, publish, rm, status, Signer};
+pub use fabric::{connect_git, connect_ssh, dial_stdio, publish, rm, status, Signer};
 
 #[cfg(test)]
 mod tests;

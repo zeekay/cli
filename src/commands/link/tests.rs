@@ -417,17 +417,37 @@ fn git_zt_client_defaults_to_non_colliding_loopback_port_and_updates_managed_ssh
     assert_eq!(fabric::default_git_port(false), 2224);
     assert_eq!(fabric::default_git_port(true), 2222);
 
-    let added = fabric::update_git_zt_ssh_config("Host dgx\n  HostName 10.0.0.19\n", 2224)
-        .expect("adds managed stanza");
-    assert!(added.contains("# Managed by `hanzo link git`\nHost git.zt factory.zt git.hanzo.zt factory.hanzo.zt git-ssh.hanzo.zt ssh.hanzo.zt\n  HostName 127.0.0.1\n  Port 2224\n"));
-    assert!(fabric::update_git_zt_ssh_config(&added, 2224).is_none());
+    let added = fabric::update_unified_ssh_config(
+        "Host dgx\n  HostName 10.0.0.19\n",
+        2224,
+        "/usr/local/bin/hanzo",
+    )
+    .expect("adds unified managed stanza");
+    assert!(added.contains("# Managed by hanzo link\nHost git.zt factory.zt git.hanzo.zt factory.hanzo.zt git-ssh.hanzo.zt ssh.hanzo.zt\n  HostName 127.0.0.1\n  Port 2224\n  User git\n  ProxyCommand none\n  StrictHostKeyChecking accept-new\nHost *.zt\n  ProxyCommand '/usr/local/bin/hanzo' link dial-stdio %h %p\n  CheckHostIP no\n  StrictHostKeyChecking accept-new\n# End managed by hanzo link\n"), "{added}");
+    assert!(fabric::update_unified_ssh_config(&added, 2224, "/usr/local/bin/hanzo").is_none());
 
     let legacy = "Host dgx\n  HostName 10.0.0.19\n\n# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port 2222\n  User git\n";
-    let migrated = fabric::update_git_zt_ssh_config(legacy, 2224).expect("updates managed port");
-    assert!(migrated.contains("  Port 2224\n"));
-    assert!(!migrated.contains("  Port 2222\n"));
+    let migrated = fabric::update_git_zt_ssh_config(legacy, 2224).expect("upgrades legacy block");
+    assert!(migrated.contains("# Managed by hanzo link\n"), "{migrated}");
+    assert!(
+        !migrated.contains("# Managed by `hanzo link git`"),
+        "{migrated}"
+    );
+    assert!(migrated.contains("  Port 2224\n"), "{migrated}");
+    assert!(!migrated.contains("  Port 2222\n"), "{migrated}");
+    assert!(
+        migrated.contains("Host *.zt\n  ProxyCommand 'hanzo' link dial-stdio %h %p\n"),
+        "{migrated}"
+    );
     assert!(migrated.ends_with('\n'));
     assert!(fabric::update_git_zt_ssh_config(&migrated, 2224).is_none());
+
+    let legacy_plain = "# Managed by hanzo link git\nHost git.zt\n  HostName 127.0.0.1\n  Port 2222\n\nHost prod\n  HostName 10.0.0.99\n";
+    let upgraded_plain =
+        fabric::update_git_zt_ssh_config(legacy_plain, 2224).expect("upgrades plain legacy header");
+    assert!(upgraded_plain.contains("Host prod\n  HostName 10.0.0.99\n"));
+    assert!(upgraded_plain.contains("Host *.zt\n"));
+    assert!(fabric::update_git_zt_ssh_config(&upgraded_plain, 2224).is_none());
 
     let unmanaged = "Host git.zt\n  HostName 127.0.0.1\n  Port 2299\n";
     assert!(fabric::update_git_zt_ssh_config(unmanaged, 2224).is_none());
@@ -438,9 +458,150 @@ fn an_older_managed_stanza_gains_every_factory_name() {
     let old = "# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port 2224\n";
     let new = fabric::update_git_zt_ssh_config(old, 2224).unwrap();
     assert!(new.contains("Host git.zt factory.zt git.hanzo.zt"), "{new}");
+    assert!(new.contains("Host *.zt"), "{new}");
     assert_eq!(fabric::update_git_zt_ssh_config(&new, 2224), None);
     let own = "Host git.zt git.hanzo.zt\n  Port 2299\n";
     assert_eq!(fabric::update_git_zt_ssh_config(own, 2224), None);
+}
+
+#[test]
+fn unified_zt_args_honors_socks_and_dial_only_capabilities() {
+    let proxies = vec![("git.hanzo".to_string(), 2224u16)];
+    let full_caps = zt::ProxyCaps {
+        bind: true,
+        dial_only: true,
+        socks: true,
+    };
+    let with_socks = zt::unified_args(
+        &proxies,
+        Some(zt::DEFAULT_SOCKS_PORT),
+        false,
+        "hanzo auth token",
+        full_caps,
+    );
+    assert_eq!(
+        with_socks,
+        [
+            "tunnel",
+            "proxy",
+            "--bind",
+            "127.0.0.1",
+            "--socks",
+            "127.0.0.1:1085",
+            "--controller",
+            zt::CONTROLLER,
+            "--token-command",
+            "hanzo auth token",
+            "git.hanzo:2224",
+        ]
+    );
+
+    let dial_only = zt::unified_args(
+        &proxies,
+        Some(zt::DEFAULT_SOCKS_PORT),
+        true,
+        "hanzo auth token",
+        full_caps,
+    );
+    assert!(dial_only.contains(&"--dial-only".to_string()));
+    assert!(dial_only
+        .windows(2)
+        .any(|w| w == ["--socks", "127.0.0.1:1085"]));
+
+    let no_socks_caps = zt::ProxyCaps {
+        bind: true,
+        dial_only: true,
+        socks: false,
+    };
+    let without_socks = zt::unified_args(
+        &proxies,
+        Some(zt::DEFAULT_SOCKS_PORT),
+        false,
+        "hanzo auth token",
+        no_socks_caps,
+    );
+    assert!(!without_socks.contains(&"--socks".to_string()));
+    assert_eq!(without_socks.last().unwrap(), "git.hanzo:2224");
+}
+
+#[test]
+fn socks5_connect_request_encodes_domain_and_port() {
+    let req = fabric::encode_socks5_connect("ssh.dgx.hanzo", 22).unwrap();
+    assert_eq!(&req[..5], &[0x05, 0x01, 0x00, 0x03, 13]);
+    assert_eq!(&req[5..18], b"ssh.dgx.hanzo");
+    assert_eq!(&req[18..20], &[0x00, 0x16]);
+
+    assert!(fabric::encode_socks5_connect("", 22).is_err());
+    assert!(fabric::encode_socks5_connect(&"a".repeat(256), 22).is_err());
+}
+
+#[tokio::test]
+async fn socks5_reply_decoder_handles_ipv4_domain_ipv6_and_errors() {
+    // IPv4 reply (ATYP=0x01) followed by trailing SSH banner byte that must remain unread.
+    let mut ipv4 =
+        std::io::Cursor::new(vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x16, b'S']);
+    fabric::read_socks5_reply(&mut ipv4, "dgx.zt", 22)
+        .await
+        .unwrap();
+    assert_eq!(ipv4.position(), 10);
+
+    // Domain reply (ATYP=0x03).
+    let mut dom = std::io::Cursor::new(vec![
+        0x05, 0x00, 0x00, 0x03, 3, b'z', b't', b'1', 0x04, 0x3d,
+    ]);
+    fabric::read_socks5_reply(&mut dom, "dgx.zt", 22)
+        .await
+        .unwrap();
+    assert_eq!(dom.position(), 10);
+
+    // IPv6 reply (ATYP=0x04).
+    let mut v6 = vec![0x05, 0x00, 0x00, 0x04];
+    v6.extend_from_slice(&[0u8; 18]);
+    let mut v6_cur = std::io::Cursor::new(v6);
+    fabric::read_socks5_reply(&mut v6_cur, "dgx.zt", 22)
+        .await
+        .unwrap();
+    assert_eq!(v6_cur.position(), 22);
+
+    // Connection refused reply (REP=0x05).
+    let mut refused = std::io::Cursor::new(vec![0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+    let err = fabric::read_socks5_reply(&mut refused, "dgx.zt", 22)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("connection refused"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn hidden_dial_stdio_subcommand_parses_with_default_and_explicit_port() {
+    use clap::Parser;
+
+    let default_port = crate::Cli::try_parse_from(["hanzo", "link", "dial-stdio", "dgx.zt"])
+        .expect("dial-stdio with default port parses");
+    let Some(crate::Commands::Link {
+        command: Some(crate::LinkCommands::DialStdio { host, port }),
+        ..
+    }) = default_port.command
+    else {
+        panic!("expected LinkCommands::DialStdio");
+    };
+    assert_eq!(host, "dgx.zt");
+    assert_eq!(port, 22);
+
+    let explicit_port =
+        crate::Cli::try_parse_from(["hanzo", "link", "dial-stdio", "ssh.dgx.hanzo", "2222"])
+            .expect("dial-stdio with explicit port parses");
+    let Some(crate::Commands::Link {
+        command: Some(crate::LinkCommands::DialStdio { host, port }),
+        ..
+    }) = explicit_port.command
+    else {
+        panic!("expected LinkCommands::DialStdio");
+    };
+    assert_eq!(host, "ssh.dgx.hanzo");
+    assert_eq!(port, 2222);
 }
 
 /// What `link git` writes on a machine with nothing is what the first clone needs.

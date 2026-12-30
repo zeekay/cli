@@ -250,6 +250,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             Some(LinkCommands::Instructions { command }) => {
                 commands::link::instructions::run(&mut config, command).await?;
             }
+            Some(LinkCommands::DialStdio { host, port }) => {
+                commands::link::dial_stdio(&host, port).await?;
+            }
         },
         Commands::Contribute {
             zen8_beta,

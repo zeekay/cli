@@ -453,6 +453,15 @@ pub(crate) enum LinkCommands {
         #[command(subcommand)]
         command: commands::link::instructions::InstructionsCommands,
     },
+    /// Proxy raw stdio to a `.zt` host:port over the unified Hanzo ZT SOCKS5 listener (SSH `ProxyCommand`)
+    #[command(name = "dial-stdio", hide = true)]
+    DialStdio {
+        /// Target hostname (e.g. `dgx.zt` or `ssh.dgx.hanzo`)
+        host: String,
+        /// Target TCP port
+        #[arg(default_value_t = 22, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
 }
 
 #[derive(Subcommand)]
