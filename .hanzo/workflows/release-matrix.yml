@@ -454,32 +454,44 @@ jobs:
           jq --arg t "$TAG" --arg w "$rows" --arg n "$notes" '(.body // "") as $old
             | ($old | gsub("\n*<!-- committed-notes -->[\\s\\S]*?<!-- /committed-notes -->"; "")) as $kept
             | ([$n, (if $w == "" then "" else "## This release ships with a known red gate\n\n" + $w end)] | map(select(. != "")) | join("\n\n")) as $said
-            | (if $said == "" then $kept else $kept + "\n\n<!-- committed-notes -->\n" + $said + "\n<!-- /committed-notes -->" end) as $new
+            | (if $said == "" then $kept else [$kept, "<!-- committed-notes -->\n" + $said + "\n<!-- /committed-notes -->"] | map(select(. != "")) | join("\n\n") end) as $new
             | {tag_name:$t, draft:.draft, body:$new, changed: ($new != $old)}' "$HOME/one.json" > "$HOME/notes.json"
           if [ "$(jq -r .changed "$HOME/notes.json")" = true ]; then
             jq 'del(.changed)' "$HOME/notes.json" > "$HOME/patch-notes.json"
             call 200 "$HOME/noted.json" -X PATCH -d @"$HOME/patch-notes.json" "$api/releases/$id"
           fi
 
-          for f in "hanzo-${{ matrix.target.id }}.tar.gz" "hanzo-${{ matrix.target.id }}.tar.gz.sha256"; do
-            test -f "$f"
-            for ((n = 1; n <= 12; n++)); do
-              # Same name twice would 422; drop the old asset first so re-runs
-              # and retries work.
-              call 200 "$HOME/assets.json" "$api/releases/$id/assets"
-              old="$(jq -r --arg n "$f" '.[] | select(.name==$n) | .id' "$HOME/assets.json")"
-              [ -z "$old" ] || call '204|404' "$HOME/del.json" -X DELETE "$api/releases/assets/$old"
-              code="$(curl -q -sS --connect-timeout 20 -o "$HOME/up.json" -w '%{http_code}' -X POST "${auth[@]}" \
-                -H "Content-Type: application/octet-stream" \
-                --data-binary @"$f" "$uploads/releases/$id/assets?name=$f")" || code=000
-              case "$code" in
-                201) echo "uploaded $f (try $n of 12)"; break ;;
-                000|429|5??) [ "$n" -lt 12 ] || { echo "::error::upload $f failed ($code) 12 times"; exit 1; }
-                  echo "upload $f: try $n of 12 answered $code"; sleep 10 ;;
-                *) echo "::error::upload $f failed ($code)"; cat "$HOME/up.json"; exit 1 ;;
-              esac
+          # upload:begin
+          # A release people can already install from is not taken apart: deleting
+          # an asset to upload another is a 404, or a checksum that does not match,
+          # for whoever installs in between, and a failed upload leaves it gone.
+          call 200 "$HOME/one.json" "$api/releases/$id"
+          if jq -e --arg a "hanzo-${{ matrix.target.id }}.tar.gz" \
+            '[.assets[]?.name] as $n | .draft == false and ($n | index($a)) != null and ($n | index($a + ".sha256")) != null' \
+            "$HOME/one.json" >/dev/null; then
+            echo "kept the published ${{ matrix.target.id }} asset; this run's build is not uploaded"
+          else
+            for f in "hanzo-${{ matrix.target.id }}.tar.gz" "hanzo-${{ matrix.target.id }}.tar.gz.sha256"; do
+              test -f "$f"
+              for ((n = 1; n <= 12; n++)); do
+                # Same name twice would 422; drop the old asset first so re-runs
+                # and retries work.
+                call 200 "$HOME/assets.json" "$api/releases/$id/assets"
+                old="$(jq -r --arg n "$f" '.[] | select(.name==$n) | .id' "$HOME/assets.json")"
+                [ -z "$old" ] || call '204|404' "$HOME/del.json" -X DELETE "$api/releases/assets/$old"
+                code="$(curl -q -sS --connect-timeout 20 -o "$HOME/up.json" -w '%{http_code}' -X POST "${auth[@]}" \
+                  -H "Content-Type: application/octet-stream" \
+                  --data-binary @"$f" "$uploads/releases/$id/assets?name=$f")" || code=000
+                case "$code" in
+                  201) echo "uploaded $f (try $n of 12)"; break ;;
+                  000|429|5??) [ "$n" -lt 12 ] || { echo "::error::upload $f failed ($code) 12 times"; exit 1; }
+                    echo "upload $f: try $n of 12 answered $code"; sleep 10 ;;
+                  *) echo "::error::upload $f failed ($code)"; cat "$HOME/up.json"; exit 1 ;;
+                esac
+              done
             done
-          done
+          fi
+          # upload:end
 
   # PUBLISH THE RELEASE, once every target is on it. The legs upload into a
   # draft and `needs: build` holds this until all five succeeded, so a release is
@@ -513,6 +525,10 @@ jobs:
           [ "$code" = 200 ] || { echo "::error::GitHub answered $code listing releases"; exit 1; }
           id="$(jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty' "$HOME/list.json")"
           [ -n "$id" ] || { echo "::error::no release for $TAG; the build legs create it"; exit 1; }
+          if [ "$(jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .draft)' "$HOME/list.json")" = false ]; then
+            echo "$TAG is already public: nothing to publish"
+            exit 0
+          fi
           code="$(curl -q -sS "${retries[@]}" -o "$HOME/pub.json" -w '%{http_code}' -X PATCH "${auth[@]}" -d '{"draft":false}' "$api/releases/$id")"
           [ "$code" = 200 ] || { echo "::error::publishing $TAG answered $code: $(head -c 300 "$HOME/pub.json")"; exit 1; }
           jq -r '"published \(.tag_name): \(.html_url)"' "$HOME/pub.json"
@@ -744,20 +760,26 @@ jobs:
           # registry is asked whether it has it; a refusal (4xx) fails at once.
           name="$(node -p 'require("./package.json").name')"
           v="${GITHUB_REF_NAME#v}"
+          # npm:begin
+          published() { [ "$(npm view "$name@$v" version --registry https://registry.npmjs.org 2>/dev/null)" = "$v" ]; }
           for ((n = 1; n <= 12; n++)); do
+            if published; then
+              echo "npm publish: the registry already has $name@$v, nothing to publish"; break
+            fi
             if npm publish --access public --ignore-scripts --no-provenance --registry https://registry.npmjs.org 2>"$HOME/npm.err"; then
               cat "$HOME/npm.err" >&2; echo "npm publish: try $n of 12 succeeded"; break
             else
               rc=$?
             fi
             cat "$HOME/npm.err" >&2
-            grep -qE 'E5[0-9]{2}|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ERR_SOCKET_TIMEOUT|socket hang up' "$HOME/npm.err" || exit "$rc"
-            if [ "$(npm view "$name@$v" version --registry https://registry.npmjs.org)" = "$v" ]; then
+            if published; then
               echo "npm publish: the registry has $name@$v (try $n)"; break
             fi
+            grep -qE 'E5[0-9]{2}|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ERR_SOCKET_TIMEOUT|socket hang up' "$HOME/npm.err" || exit "$rc"
             [ "$n" -lt 12 ] || exit "$rc"
             sleep 10
           done
+          # npm:end
 
   # BUMP THE HOMEBREW TAP, because nothing ever did.
   #

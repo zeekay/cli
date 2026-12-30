@@ -85,6 +85,7 @@ test: ## Everything, including the derivation gates in tests/ — `verify` among
 	@sh scripts/test-installer-strict.sh
 	@sh scripts/test-generate-check.sh
 	@sh scripts/test-release-waivers.sh
+	@bash scripts/test-release-publish.sh
 	@node --test npm/*.test.js
 	@cargo build --quiet --features maintainer --bin driftgate --bin genproduct --locked
 	# The cache has a home of its own, named before HOME moves — the same move
