@@ -63,11 +63,11 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 19 canonical nouns + 11 universal lifecycle verbs + 6 onboarding/connection/upgrade verbs (36 total).
+/// 20 canonical nouns + 13 universal lifecycle verbs + 6 onboarding/connection/upgrade verbs (39 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 19 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 20 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
@@ -148,6 +148,9 @@ enum Commands {
         command: Option<CloudCommands>,
     },
 
+    /// Sovereign Hanzo Universe operations: guards, health, models, lifecycle, pins, hooks, review & CD
+    Universe(Box<commands::universe::UniverseArgs>),
+
     /// Hanzo IAM identities, org context, SSH keys, and credentials
     Auth {
         #[command(subcommand)]
@@ -160,7 +163,13 @@ enum Commands {
         command: ConfigCommands,
     },
 
-    // ── 11 Universal Lifecycle Verbs ─────────────────────────────────────────
+    // ── 13 Universal Lifecycle Verbs ─────────────────────────────────────────
+    /// Bring up the local Hanzo Cloud environment (microVM + k3s + Cloud)
+    Up(Box<TopUpArgs>),
+
+    /// Stop workloads in the local Hanzo environment while keeping the runtime warm (symmetric with `hanzo up`)
+    Down(DownArgs),
+
     /// Native polyglot build (Bun, Rust, Go, C++, Python, BuildKit container, or `--cloud`)
     Build(commands::native_build_test::BuildArgs),
 

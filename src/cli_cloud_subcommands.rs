@@ -4,74 +4,18 @@ use clap::Subcommand;
 use std::path::PathBuf;
 
 use crate::cli_subcommands::{
-    AppCommands, ChainCommands, ContributeCommands, HostCommands, MineCommands, NetworkCommands,
-    ProofCommands, ServiceCommands, UpCommands, ValidateCommands, WalletCommands,
+    AppCommands, ChainCommands, ContributeCommands, DownArgs, HostCommands, MineCommands,
+    NetworkCommands, ProofCommands, ServiceCommands, TopUpArgs, ValidateCommands, WalletCommands,
 };
 use crate::commands;
-use crate::commands::lifecycle::units::{
-    parse_cpus, parse_disk_mb, parse_memory_mb, parse_up_disk_mb, parse_up_memory_mb,
-};
+use crate::commands::lifecycle::units::{parse_cpus, parse_disk_mb, parse_memory_mb};
 
 #[derive(Subcommand)]
 pub(crate) enum CloudCommands {
     /// Bring up the local Hanzo Cloud environment
-    Up {
-        #[command(subcommand)]
-        command: Option<UpCommands>,
-        #[arg(long, default_value = "4", value_parser = parse_cpus)]
-        cpus: u32,
-        #[arg(long, default_value = "4096", value_parser = parse_up_memory_mb)]
-        memory: u64,
-        #[arg(long = "disk-size", default_value = "32768", value_parser = parse_up_disk_mb)]
-        disk_size: u64,
-        #[arg(long, value_name = "IMAGE", default_value = commands::up::CLOUD)]
-        cloud: String,
-        #[arg(
-            long,
-            value_name = "LAYOUT",
-            num_args = 0..=1,
-            default_missing_value = "",
-            conflicts_with_all = ["ai_only", "native", "strict_registry"]
-        )]
-        local: Option<String>,
-        #[arg(long, value_name = "SUBSYSTEMS", env = "CLOUD_ENABLE_STAGED")]
-        staged: Option<String>,
-        #[arg(long, value_name = "URL", env = "CLOUD_IAM_ISSUER")]
-        iam_issuer: Option<String>,
-        #[arg(long, value_name = "URL", env = "CLOUD_AI_BASE_URL")]
-        ai_base_url: Option<String>,
-        #[arg(long, env = "HANZO_STRICT_REGISTRY")]
-        strict_registry: bool,
-        #[arg(long)]
-        attest: bool,
-        #[arg(long, value_name = "CLUSTER")]
-        link: Option<String>,
-        #[arg(long, conflicts_with = "no_ui")]
-        ui: bool,
-        #[arg(long, conflicts_with = "ui")]
-        no_ui: bool,
-        #[arg(long, conflicts_with_all = ["ai_only", "cloud_only"])]
-        full: bool,
-        #[arg(long, conflicts_with_all = ["cloud_only", "full"])]
-        ai_only: bool,
-        #[arg(long, conflicts_with_all = ["ai_only", "full"])]
-        cloud_only: bool,
-        #[arg(long)]
-        mainnet: bool,
-        #[arg(long)]
-        native: bool,
-        #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
-        allow_runc: bool,
-    },
+    Up(Box<TopUpArgs>),
     /// Stop workloads in the selected environment while keeping the local runtime warm
-    Down {
-        #[arg(long, conflicts_with_all = ["cloud", "all_workloads"])]
-        vm: bool,
-        #[arg(long, conflicts_with_all = ["vm", "all_workloads"])]
-        cloud: bool,
-        #[arg(long, conflicts_with_all = ["vm", "cloud"])]
-        all_workloads: bool,
-    },
+    Down(DownArgs),
     /// Start the local Hanzo runtime without deploying Cloud or apps
     Start {
         #[arg(long, default_value = "4", value_parser = parse_cpus)]

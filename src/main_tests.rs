@@ -13,12 +13,12 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_19_nouns_11_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
+fn strict_top_level_grammar_is_exactly_20_nouns_13_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
-        // 19 canonical nouns
+        // 20 canonical nouns
         "dev",
         "console",
         "factory",
@@ -36,9 +36,12 @@ fn strict_top_level_grammar_is_exactly_19_nouns_11_lifecycle_verbs_5_onboarding_
         "compute",
         "gpu",
         "cloud",
+        "universe",
         "auth",
         "config",
-        // 11 universal lifecycle verbs (including native `build`, `test`, `serve`)
+        // 13 universal lifecycle verbs (including symmetric `up`/`down` and native `build`/`test`/`serve`)
+        "up",
+        "down",
         "build",
         "test",
         "serve",
@@ -59,7 +62,7 @@ fn strict_top_level_grammar_is_exactly_19_nouns_11_lifecycle_verbs_5_onboarding_
         "upgrade",
         "doctor",
     ];
-    assert_eq!(expected.len(), 36);
+    assert_eq!(expected.len(), 39);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -72,13 +75,13 @@ fn strict_top_level_grammar_is_exactly_19_nouns_11_lifecycle_verbs_5_onboarding_
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 36"
+        "hand-written top-level commands must match exact 39"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 36 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 39 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 36);
+    assert_eq!(merged.get_subcommands().count(), 39);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -145,8 +148,6 @@ fn strict_top_level_grammar_is_exactly_19_nouns_11_lifecycle_verbs_5_onboarding_
         "mcp",
         "engine",
         "pull",
-        "up",
-        "down",
         "start",
         "restart",
         "reset",
@@ -346,6 +347,37 @@ fn agent_desktop_and_canonical_nouns_parse() {
     assert!(Cli::try_parse_from(["hanzo", "resume", "job-1"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "retry", "job-1"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "inspect", "run-1", "--json"]).is_ok());
+
+    // Top-level symmetric `hanzo up` / `hanzo down`, `hanzo universe`, and rapid `hanzo cd` verbs parse cleanly.
+    for argv in [
+        ["hanzo", "up"].as_slice(),
+        ["hanzo", "up", "status"].as_slice(),
+        ["hanzo", "up", "ca", "--json"].as_slice(),
+        ["hanzo", "down"].as_slice(),
+        ["hanzo", "down", "--vm"].as_slice(),
+        ["hanzo", "down", "--all-workloads"].as_slice(),
+        ["hanzo", "universe", "guard", "--staged", "--json"].as_slice(),
+        ["hanzo", "universe", "health", "--timeout", "10", "--json"].as_slice(),
+        ["hanzo", "universe", "models", "--models", "zen5,enso"].as_slice(),
+        ["hanzo", "universe", "up", "devnet", "--dry-run"].as_slice(),
+        ["hanzo", "universe", "down", "devnet", "--dry-run"].as_slice(),
+        ["hanzo", "universe", "status", "all", "--json"].as_slice(),
+        ["hanzo", "universe", "cd-publish", "--dry-run", "--app", "cloud"].as_slice(),
+        ["hanzo", "universe", "deploy", "cloud", "--wait", "--auto-rollback"].as_slice(),
+        ["hanzo", "universe", "upgrade", "cloud", "--canary", "--auto-rollback"].as_slice(),
+        ["hanzo", "universe", "rollback", "cloud"].as_slice(),
+        ["hanzo", "universe", "canary", "cloud", "--url", "https://api.hanzo.ai/v1/health"].as_slice(),
+        ["hanzo", "universe", "gate", "--mode", "pre", "--json"].as_slice(),
+        ["hanzo", "universe", "pin", "--verify", "--offline"].as_slice(),
+        ["hanzo", "universe", "hooks", "--check"].as_slice(),
+        ["hanzo", "universe", "review", "--tier-only"].as_slice(),
+        ["hanzo", "cd", "deploy", "cloud", "--wait", "--auto-rollback"].as_slice(),
+        ["hanzo", "cd", "upgrade", "cloud", "--canary", "--auto-rollback"].as_slice(),
+        ["hanzo", "cd", "canary", "cloud"].as_slice(),
+        ["hanzo", "cd", "gate", "--mode", "netpol"].as_slice(),
+    ] {
+        assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?} failed to parse");
+    }
 
     // All 3 onboarding verbs parse cleanly.
     assert!(Cli::try_parse_from(["hanzo", "login"]).is_ok());

@@ -48,6 +48,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Compute { command } => dispatch_compute(command, &mut config).await?,
         Commands::Gpu(args) => commands::gpu::run(&mut config, args).await?,
         Commands::Cloud { command } => dispatch_cloud(command, &mut config).await?,
+        Commands::Universe(args) => commands::universe::run(&mut config, *args).await?,
         Commands::Auth { command } => {
             crate::cli_dispatch_extra::dispatch_auth(command, &mut config).await?
         }
@@ -62,7 +63,35 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             ConfigCommands::Profile => commands::dev::profile(&config)?,
         },
 
-        // ── 11 Universal Lifecycle Verbs ─────────────────────────────────────
+        // ── 13 Universal Lifecycle Verbs ─────────────────────────────────────
+        Commands::Up(args) => {
+            let a = *args;
+            dispatch_up(
+                &mut config,
+                a.command,
+                a.cpus,
+                a.memory,
+                a.disk_size,
+                a.cloud,
+                a.local,
+                a.staged,
+                a.iam_issuer,
+                a.ai_base_url,
+                a.strict_registry,
+                a.attest,
+                a.link,
+                a.ui,
+                a.no_ui,
+                a.full,
+                a.ai_only,
+                a.cloud_only,
+                a.mainnet,
+                a.native,
+                a.allow_runc,
+            )
+            .await?
+        }
+        Commands::Down(d) => lifecycle::env_down(&mut config, d.vm, d.cloud, d.all_workloads).await?,
         Commands::Build(args) => commands::native_build_test::run_build(&mut config, args).await?,
         Commands::Test(args) => commands::native_build_test::run_test(&mut config, args).await?,
         Commands::Serve(args) => commands::project::run_serve(args, &mut config).await?,
@@ -352,11 +381,14 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
             revision,
             json,
         } => commands::cd::sync(config, &name, revision.as_deref(), json).await,
+        CdCommands::Upgrade(args) => commands::cd::upgrade(config, *args).await,
         CdCommands::Rollback {
             name,
             revision,
             json,
-        } => commands::cd::rollback(config, &name, &revision, json).await,
+        } => commands::cd::rollback(config, &name, revision.as_deref(), json).await,
+        CdCommands::Canary(args) => commands::cd::canary(config, *args).await,
+        CdCommands::Gate(args) => commands::cd::gate(*args).await,
         CdCommands::Reconcile { source, json } => {
             commands::cd::reconcile(config, source.as_deref(), json).await
         }
@@ -471,82 +503,108 @@ async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_up(
+    config: &mut config::Config,
+    command: Option<UpCommands>,
+    cpus: u32,
+    memory: u64,
+    disk_size: u64,
+    cloud: String,
+    local: Option<String>,
+    staged: Option<String>,
+    iam_issuer: Option<String>,
+    ai_base_url: Option<String>,
+    strict_registry: bool,
+    attest: bool,
+    link: Option<String>,
+    ui: bool,
+    no_ui: bool,
+    full: bool,
+    ai_only: bool,
+    cloud_only: bool,
+    mainnet: bool,
+    native: bool,
+    allow_runc: bool,
+) -> Result<()> {
+    let runtime = RuntimeChoice::from_flags(native, allow_runc);
+    if local.is_some() && runtime.native {
+        anyhow::bail!("--local requires the managed microVM. Unset HANZO_RUNTIME.");
+    }
+    if local.is_some() && cloud != commands::up::CLOUD {
+        anyhow::bail!(
+            "--local runs the image this machine builds and --cloud names a published \
+             one: give one of them"
+        );
+    }
+    let boot = commands::up::Boot {
+        cpus,
+        memory_mb: memory,
+        disk_mb: disk_size,
+        cloud,
+        staged,
+        iam_issuer,
+        ai_base_url,
+        strict_registry,
+        local: None,
+    };
+    let mode = lifecycle::resolve_up_mode(full, ai_only, cloud_only);
+    match command {
+        None if attest => commands::up::attest(),
+        None => {
+            lifecycle::resolve_up_network(config, mainnet, link.is_some())?;
+            lifecycle::env_up(config, boot, mode, link, ui, no_ui, runtime, local).await
+        }
+        Some(UpCommands::Console) => commands::up::dashboard(),
+        Some(UpCommands::Status) => commands::up::status().await,
+        Some(UpCommands::Ca { env, path, json }) => commands::up::ca(env, path, json),
+        Some(UpCommands::Plan { json }) => lifecycle::env_plan(boot, mode, runtime, json),
+        Some(UpCommands::Rollback) => lifecycle::env_rollback(config, allow_runc).await,
+        Some(UpCommands::Down {
+            vm,
+            cloud,
+            all_workloads,
+        }) => lifecycle::env_down(config, vm, cloud, all_workloads).await,
+        Some(UpCommands::Supervise { runtime_only }) => {
+            commands::up::supervise(config, boot, runtime_only).await
+        }
+        Some(UpCommands::Service(argv)) => commands::up::deprecated_service(argv).await,
+    }
+}
+
 async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Config) -> Result<()> {
     let Some(command) = command else {
         return commands::status::run(config, false, false).await;
     };
     match command {
-        CloudCommands::Up {
-            command,
-            cpus,
-            memory,
-            disk_size,
-            cloud,
-            local,
-            staged,
-            iam_issuer,
-            ai_base_url,
-            strict_registry,
-            attest,
-            link,
-            ui,
-            no_ui,
-            full,
-            ai_only,
-            cloud_only,
-            mainnet,
-            native,
-            allow_runc,
-        } => {
-            let runtime = RuntimeChoice::from_flags(native, allow_runc);
-            if local.is_some() && runtime.native {
-                anyhow::bail!("--local requires the managed microVM. Unset HANZO_RUNTIME.");
-            }
-            if local.is_some() && cloud != commands::up::CLOUD {
-                anyhow::bail!(
-                    "--local runs the image this machine builds and --cloud names a published \
-                     one: give one of them"
-                );
-            }
-            let boot = commands::up::Boot {
-                cpus,
-                memory_mb: memory,
-                disk_mb: disk_size,
-                cloud,
-                staged,
-                iam_issuer,
-                ai_base_url,
-                strict_registry,
-                local: None,
-            };
-            let mode = lifecycle::resolve_up_mode(full, ai_only, cloud_only);
-            match command {
-                None if attest => commands::up::attest(),
-                None => {
-                    lifecycle::resolve_up_network(config, mainnet, link.is_some())?;
-                    lifecycle::env_up(config, boot, mode, link, ui, no_ui, runtime, local).await
-                }
-                Some(UpCommands::Console) => commands::up::dashboard(),
-                Some(UpCommands::Status) => commands::up::status().await,
-                Some(UpCommands::Ca { env, path, json }) => commands::up::ca(env, path, json),
-                Some(UpCommands::Plan { json }) => lifecycle::env_plan(boot, mode, runtime, json),
-                Some(UpCommands::Rollback) => lifecycle::env_rollback(config, allow_runc).await,
-                Some(UpCommands::Down {
-                    vm,
-                    cloud,
-                    all_workloads,
-                }) => lifecycle::env_down(config, vm, cloud, all_workloads).await,
-                Some(UpCommands::Supervise { runtime_only }) => {
-                    commands::up::supervise(config, boot, runtime_only).await
-                }
-                Some(UpCommands::Service(argv)) => commands::up::deprecated_service(argv).await,
-            }
+        CloudCommands::Up(args) => {
+            let a = *args;
+            dispatch_up(
+                config,
+                a.command,
+                a.cpus,
+                a.memory,
+                a.disk_size,
+                a.cloud,
+                a.local,
+                a.staged,
+                a.iam_issuer,
+                a.ai_base_url,
+                a.strict_registry,
+                a.attest,
+                a.link,
+                a.ui,
+                a.no_ui,
+                a.full,
+                a.ai_only,
+                a.cloud_only,
+                a.mainnet,
+                a.native,
+                a.allow_runc,
+            )
+            .await
         }
-        CloudCommands::Down {
-            vm,
-            cloud,
-            all_workloads,
-        } => lifecycle::env_down(config, vm, cloud, all_workloads).await,
+        CloudCommands::Down(d) => lifecycle::env_down(config, d.vm, d.cloud, d.all_workloads).await,
         CloudCommands::Start {
             cpus,
             memory,

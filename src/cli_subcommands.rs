@@ -87,7 +87,7 @@ pub(crate) enum CdCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Deploy a Docker/OCI image, function, Compose file, Helm v3 chart, or K8s YAML via `/v1/cd/deploy`
+    /// Deploy a workload via `/v1/cd/deploy` or trigger rapid GitOps publish + sync + health wait + auto-rollback
     Deploy(Box<commands::cd::DeployArgs>),
     /// List release history for an application (`GET /v1/cd/applications/{name}/releases`)
     Releases {
@@ -110,16 +110,22 @@ pub(crate) enum CdCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Zero-downtime upgrade: canary gate -> rollout -> health check -> automatic rollback on first failure
+    Upgrade(Box<commands::cd::UpgradeArgs>),
     /// Roll back an application or site to a previously deployed revision
     Rollback {
         /// Application or site name (e.g. `cloud`, `site-<slug>`)
         name: String,
-        /// Historical release number or revision from `releases` / `status.history`
-        revision: String,
+        /// Optional historical release number or commit SHA from `releases` / `status.history`
+        revision: Option<String>,
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
+    /// Run native Rust canary probe + CD health and drift check
+    Canary(Box<commands::cd::CanaryArgs>),
+    /// Unified native Rust pre/post/netpol CI/CD gate (security guard + netpol + digest pins + health)
+    Gate(Box<commands::cd::GateArgs>),
     /// Nudge the `/v1/cd` leader to reconcile one or all applications (`POST /v1/cd/applications/{name}/sync`)
     Reconcile {
         /// Optional single CD application name to reconcile (omit for all visible apps)
@@ -586,7 +592,67 @@ pub(crate) enum HostCommands {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct TopUpArgs {
+    #[command(subcommand)]
+    pub(crate) command: Option<UpCommands>,
+    #[arg(long, default_value = "4", value_parser = commands::lifecycle::units::parse_cpus)]
+    pub(crate) cpus: u32,
+    #[arg(long, default_value = "4096", value_parser = commands::lifecycle::units::parse_up_memory_mb)]
+    pub(crate) memory: u64,
+    #[arg(long = "disk-size", default_value = "32768", value_parser = commands::lifecycle::units::parse_up_disk_mb)]
+    pub(crate) disk_size: u64,
+    #[arg(long, value_name = "IMAGE", default_value = commands::up::CLOUD)]
+    pub(crate) cloud: String,
+    #[arg(
+        long,
+        value_name = "LAYOUT",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["ai_only", "native", "strict_registry"]
+    )]
+    pub(crate) local: Option<String>,
+    #[arg(long, value_name = "SUBSYSTEMS", env = "CLOUD_ENABLE_STAGED")]
+    pub(crate) staged: Option<String>,
+    #[arg(long, value_name = "URL", env = "CLOUD_IAM_ISSUER")]
+    pub(crate) iam_issuer: Option<String>,
+    #[arg(long, value_name = "URL", env = "CLOUD_AI_BASE_URL")]
+    pub(crate) ai_base_url: Option<String>,
+    #[arg(long, env = "HANZO_STRICT_REGISTRY")]
+    pub(crate) strict_registry: bool,
+    #[arg(long)]
+    pub(crate) attest: bool,
+    #[arg(long, value_name = "CLUSTER")]
+    pub(crate) link: Option<String>,
+    #[arg(long, conflicts_with = "no_ui")]
+    pub(crate) ui: bool,
+    #[arg(long, conflicts_with = "ui")]
+    pub(crate) no_ui: bool,
+    #[arg(long, conflicts_with_all = ["ai_only", "cloud_only"])]
+    pub(crate) full: bool,
+    #[arg(long, conflicts_with_all = ["cloud_only", "full"])]
+    pub(crate) ai_only: bool,
+    #[arg(long, conflicts_with_all = ["ai_only", "full"])]
+    pub(crate) cloud_only: bool,
+    #[arg(long)]
+    pub(crate) mainnet: bool,
+    #[arg(long)]
+    pub(crate) native: bool,
+    #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+    pub(crate) allow_runc: bool,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct DownArgs {
+    #[arg(long, conflicts_with_all = ["cloud", "all_workloads"])]
+    pub(crate) vm: bool,
+    #[arg(long, conflicts_with_all = ["vm", "all_workloads"])]
+    pub(crate) cloud: bool,
+    #[arg(long, conflicts_with_all = ["vm", "cloud"])]
+    pub(crate) all_workloads: bool,
+}
+
+#[derive(Subcommand, Debug, Clone)]
 pub(crate) enum UpCommands {
     Console,
     Status,
