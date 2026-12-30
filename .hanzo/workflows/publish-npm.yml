@@ -23,10 +23,6 @@ jobs:
 
       # The unified `hanzo` front door lives beside @hanzo/cli in npm/hanzo and
       # depends on it, so one run publishes both, @hanzo/cli first.
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
       - name: Ahead of the registry?
         id: ahead
         working-directory: npm
