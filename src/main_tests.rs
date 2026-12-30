@@ -832,6 +832,8 @@ fn leading_globals_and_compute_vm_and_link_parse() {
         ["hanzo", "link", "ssh", "--port", "2222"].as_slice(),
         ["hanzo", "link", "git"].as_slice(),
         ["hanzo", "link", "git", "--port", "2222"].as_slice(),
+        ["hanzo", "link", "browser"].as_slice(),
+        ["hanzo", "link", "browser", "--port", "9998", "--bind", "127.0.0.1"].as_slice(),
         ["hanzo", "link", "ls"].as_slice(),
         ["hanzo", "link", "rm", "engine"].as_slice(),
         ["hanzo", "link", "grant", "/home/me/site"].as_slice(),

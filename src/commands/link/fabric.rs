@@ -555,6 +555,22 @@ pub async fn status(cfg: &mut Config, signer: Signer) -> Result<()> {
             listening.map(|l| l.to_string()).unwrap_or_default()
         );
     }
+    println!("{}", "browser proxy".bold());
+    let proxy = super::browser::probe_status(
+        super::browser::DEFAULT_BIND,
+        super::browser::DEFAULT_PORT,
+    )
+    .await;
+    let proxy_line = super::browser::format_status_line(
+        proxy.as_ref(),
+        super::browser::DEFAULT_BIND,
+        super::browser::DEFAULT_PORT,
+    );
+    if proxy.is_some() {
+        println!("  {}", proxy_line.green());
+    } else {
+        println!("  {}", proxy_line.dimmed());
+    }
     if let Ok(root) = Root::need() {
         let local_path = instructions::resolve_path(&root);
         let local_digest = instructions::local_hash(&local_path);

@@ -231,6 +231,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             Some(LinkCommands::Git { port, host, signer }) => {
                 commands::link::connect_git(&mut config, port, host, signer).await?;
             }
+            Some(LinkCommands::Browser { port, bind, signer }) => {
+                commands::link::browser::run(&mut config, port, bind, signer).await?;
+            }
             Some(LinkCommands::Ls { signer }) => {
                 commands::link::status(&mut config, signer).await?
             }

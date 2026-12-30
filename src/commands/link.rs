@@ -42,6 +42,7 @@
 //! zsh), or name any command: `bash`, or `tmux` for a session that survives a
 //! disconnect and can be attached locally at the same time.
 
+pub mod browser;
 mod dependencies;
 pub mod folders;
 pub mod instructions;
@@ -363,6 +364,20 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
     // row below — a network that cannot take the identity does not take the
     // shell with it.
     join_zt(&caller, opts.json).await;
+
+    if !opts.json {
+        if let Some(proxy) =
+            browser::probe_status(browser::DEFAULT_BIND, browser::DEFAULT_PORT).await
+        {
+            println!(
+                "{} .zt browser proxy active on {}:{} ({})",
+                "→".green(),
+                browser::DEFAULT_BIND.cyan(),
+                proxy.port,
+                proxy.mode
+            );
+        }
+    }
 
     // Link this host in `/v1/devices` (auto-rotating a revoked machine key,
     // default `share_scope: "org"` with `--private` opt-out, local `hanzod`

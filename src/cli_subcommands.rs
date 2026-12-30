@@ -382,7 +382,7 @@ pub(crate) fn parse_link_target(raw: &str) -> Result<String, String> {
     } else {
         Err(format!(
             "unknown link subcommand or target `{s}` — pass a local port (e.g. `hanzo link 3000`), \
-             or one of: ssh, git, ls, rm"
+             or one of: ssh, git, browser, ls, rm"
         ))
     }
 }
@@ -413,6 +413,21 @@ pub(crate) enum LinkCommands {
         /// Host local git over Hanzo ZT instead of connecting as client
         #[arg(long)]
         host: bool,
+        #[command(flatten)]
+        signer: commands::link::Signer,
+    },
+    /// Run a loopback-only `.zt` HTTP CONNECT proxy for browsers and the Hanzo extension
+    Browser {
+        /// Loopback listen port for the `.zt` browser proxy
+        #[arg(
+            long,
+            default_value_t = commands::link::browser::DEFAULT_PORT,
+            value_parser = clap::value_parser!(u16).range(1..)
+        )]
+        port: u16,
+        /// Loopback bind address (`127.0.0.1` or `::1` only)
+        #[arg(long, default_value = commands::link::browser::DEFAULT_BIND)]
+        bind: String,
         #[command(flatten)]
         signer: commands::link::Signer,
     },
