@@ -34,7 +34,7 @@ change its repository, harness, model, mode or execution settings.
 
 Without `--repo`, the CLI reads origin and the current branch, refuses known
 unpushed commits or a missing upstream, and warns about uncommitted files.
-Only pushed files reach the sandbox. GitHub and Hanzo forge origins are supported;
+Only pushed files reach the sandbox. GitHub and Hanzo Factory origins are supported;
 there is no local repository bundle upload. An explicit `--repo` targets that
 remote directly and does not upload or inspect the local checkout.
 

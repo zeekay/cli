@@ -4,7 +4,7 @@ version = "8.6.8"
 edition = "2021"
 authors = ["Hanzo AI"]
 description = "Unified CLI for Hanzo AI development tools"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/hanzoai/cli"
 
 [[bin]]

@@ -4,7 +4,7 @@ version = "0.1.1"
 edition = "2021"
 authors = ["Hanzo AI"]
 description = "The Rust client for api.hanzo.ai — one credential scoped to one subject, held outcomes, typed errors"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/hanzoai/cli"
 
 [lib]
