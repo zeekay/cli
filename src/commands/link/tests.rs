@@ -451,7 +451,7 @@ fn a_first_run_on_an_empty_home_ends_with_a_passing_host_check() {
     crate::commands::git_ssh::ensure_known_host(home.path(), 2224).unwrap();
     let config = fabric::update_git_zt_ssh_config("", 2224).unwrap();
     std::fs::write(ssh.join("config"), config).unwrap();
-    // The forge's live Ed25519 key.
+    // Factory's live Ed25519 key.
     let live = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAw9mZmfVwfUmnKg5T1Rzz8huXxbGE08wGo6+Sq3qYRk";
     for name in ["git.zt", "factory.zt"] {
         crate::commands::git_ssh::host_check(home.path(), name, live).unwrap();

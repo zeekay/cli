@@ -1,5 +1,5 @@
 //! What `git-ssh` mends by itself before it gives up: a local tunnel that no
-//! longer speaks (one restart) and a certificate the forge refuses (one new one).
+//! longer speaks (one restart) and a certificate Factory refuses (one new one).
 
 use std::fs::File;
 use std::path::Path;
@@ -16,7 +16,7 @@ const POLL: Duration = Duration::from_millis(500);
 pub(super) enum Fault {
     /// No SSH banner from the tunnel: nothing listens, or it accepts and says nothing.
     Silent,
-    /// The forge answered that IAM does not vouch for the certificate.
+    /// Factory answered that IAM does not vouch for the certificate.
     Unvouched,
 }
 
@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn with_no_new_certificate_the_forges_message_stands_alone() {
+    async fn with_no_new_certificate_the_factory_message_stands_alone() {
         let mut f = fake(vec![faulted(Fault::Unvouched)]);
         f.cooling = true;
         assert_eq!(drive(&mut f, None).await, Err("boom".into()));

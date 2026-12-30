@@ -11,7 +11,7 @@
 //! Public repositories answer the anonymous token dance; private ones
 //! (`oci.hanzo.ai`, `pkg.hanzo.ai`, `forge.hanzo.ai`, `git.hanzo.ai`,
 //! `ghcr.io`, or anything in `~/.docker/config.json`) ask for a Basic
-//! credential on the token realm — or, on Forgejo, issue an anonymous token
+//! credential on the token realm — or, on Hanzo Factory, issue an anonymous token
 //! first and refuse the manifest until a Basic credential mints a user token.
 //! Both shapes are handled here, and the same resolved credential is formatted
 //! as a transient `dockerconfigjson` pull secret for the guest kubelet.
@@ -519,7 +519,7 @@ fn auth_hint(registry: &str) -> String {
             format!("sign in with `hanzo auth login` (or `docker login {registry}`)")
         }
         "forge.hanzo.ai" | "git.hanzo.ai" => {
-            format!("run `docker login {registry}` or set FORGE_TOKEN (with read:package scope)")
+            format!("run `docker login {registry}` or set GIT_TOKEN (with read:package scope)")
         }
         "ghcr.io" => "run `gh auth login` or `docker login ghcr.io`, or set GH_TOKEN".into(),
         _ => format!("run `docker login {registry}`"),
@@ -1146,11 +1146,11 @@ mod tests {
         assert_eq!(pinned, format!("127.0.0.1:{port}/hanzoai/cloud@sha256:arm"));
     }
 
-    /// Private Forgejo (`forge.hanzo.ai` / `git.hanzo.ai`) shape: `/v2/token`
+    /// Private Hanzo Factory (`git.hanzo.ai` / legacy `forge.hanzo.ai`) shape: `/v2/token`
     /// returns `200 OK` with an anonymous JWT (`uid=-1`), and the manifest
     /// returns `404` until `/v2/token` is re-asked with Basic credentials.
     #[tokio::test]
-    async fn forgejo_anonymous_token_404_retries_with_authenticated_token() {
+    async fn factory_anonymous_token_404_retries_with_authenticated_token() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {

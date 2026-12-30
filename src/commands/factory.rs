@@ -16,7 +16,7 @@
 //! `status` is a view, and its law is the one `hanzo status` keeps: what is
 //! broken leads, and a surface that did not answer is UNAVAILABLE, never zero. A
 //! pool with jobs queued and no runner online is named before anything else, and
-//! a forge that could not be read says so instead of reporting no runners.
+//! a Factory instance that could not be read says so instead of reporting no runners.
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Subcommand;
@@ -225,7 +225,7 @@ fn payload(body: &Value) -> &Value {
     }
 }
 
-/// What the forge's runners answered: each pool, and a fault when the forge
+/// What Factory's runners answered: each pool, and a fault when Factory
 /// could not be read.
 fn pools(body: &Value) -> std::result::Result<Value, String> {
     let p = payload(body);
@@ -354,7 +354,7 @@ fn render(doc: &Value) -> Vec<String> {
         if let Some(fault) = r["fault"].as_str() {
             out.push(format!(
                 "  {} ({fault})",
-                "forge runners unreadable".yellow()
+                "Factory runners unreadable".yellow()
             ));
         } else if pools.is_empty() {
             out.push("  none registered, nothing queued".to_string());
@@ -834,18 +834,18 @@ mod tests {
         assert!(p["fault"].is_null());
     }
 
-    /// The forge that could not be read is not a fleet of none: the fault is carried.
+    /// Factory that could not be read is not a fleet of none: the fault is carried.
     #[test]
-    fn a_forge_that_could_not_be_read_carries_its_fault_and_never_reads_as_zero_runners() {
+    fn a_factory_that_could_not_be_read_carries_its_fault_and_never_reads_as_zero_runners() {
         let body =
-            json!({"data": [], "pools": [], "fault": "the forge's runners could not be read"});
+            json!({"data": [], "pools": [], "fault": "Factory's runners could not be read"});
         let doc = compose(pools(&body), Ok(json!([])));
         assert_eq!(
             doc["runners"]["fault"],
-            json!("the forge's runners could not be read")
+            json!("Factory's runners could not be read")
         );
         let text = render(&doc).join("\n");
-        assert!(text.contains("forge runners unreadable"), "{text}");
+        assert!(text.contains("Factory runners unreadable"), "{text}");
         assert!(!text.contains("none registered"), "{text}");
         assert!(!text.contains("queue: 0"), "{text}");
     }
@@ -926,12 +926,12 @@ mod tests {
     #[test]
     fn a_surface_that_did_not_answer_is_unavailable_with_its_reason() {
         let doc = compose(
-            Err("403 the forge refused this read for you".into()),
+            Err("403 Factory refused this read for you".into()),
             Err("401 x".into()),
         );
         let text = render(&doc).join("\n");
         assert!(
-            text.contains("the forge refused this read for you"),
+            text.contains("Factory refused this read for you"),
             "{text}"
         );
         assert!(

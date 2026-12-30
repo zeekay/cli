@@ -171,7 +171,7 @@ impl recover::Run for GitRun<'_> {
         if again {
             let _ = writeln!(
                 self.stderr,
-                "hanzo-git-ssh: the forge refused the certificate; trying a newer one"
+                "hanzo-git-ssh: Hanzo Factory refused the certificate; trying a newer one"
             );
         }
         Ok(again)
@@ -182,7 +182,7 @@ impl recover::Run for GitRun<'_> {
 const REFUSAL_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// A certificate to try after `offered` was refused: the one another run has
-/// since written, else a new one, at most one per [`REFUSAL_COOLDOWN`]. The forge
+/// since written, else a new one, at most one per [`REFUSAL_COOLDOWN`]. Factory
 /// refuses with the same words when IAM is down or the account may not push, so
 /// every run minting would only load IAM.
 async fn remint(

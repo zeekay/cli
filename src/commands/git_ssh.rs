@@ -1720,7 +1720,7 @@ struct KexInfo {
 }
 
 struct SessionOutcome {
-    /// The forge's refusal of the certificate, held back from stderr.
+    /// Factory's refusal of the certificate, held back from stderr.
     unvouched: Option<String>,
     exit_code: i32,
     bytes_in: i64,
@@ -2683,7 +2683,7 @@ impl SshConnection {
     }
 }
 
-/// What the forge says when IAM will not stand behind the certificate: an exit
+/// What Factory says when IAM will not stand behind the certificate: an exit
 /// with that on stderr and not a byte of git data.
 fn certificate_refusal(bytes_in: i64, exit: i32, stderr: &[u8]) -> Option<String> {
     let said = String::from_utf8_lossy(stderr);

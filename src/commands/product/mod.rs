@@ -786,13 +786,9 @@ pub fn resolve(hand: &Command, matches: &ArgMatches) -> Option<Resolved> {
 
     let product = if is_product(top) {
         top
-    } else if let Some(alias_prod) = hand
-        .find_subcommand(top)
-        .and_then(|c| c.get_all_aliases().find(|a| is_product(a)))
-    {
-        alias_prod
     } else {
-        return None;
+        hand.find_subcommand(top)
+            .and_then(|c| c.get_all_aliases().find(|a| is_product(a)))?
     };
     // Walk to the deepest matched subcommand. A RUNNABLE GROUP invoked bare stops
     // here (no sub-subcommand), so `find_op` resolves its own collection op.
