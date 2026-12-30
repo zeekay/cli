@@ -1267,13 +1267,13 @@ checkout (`$HANZO_HOST_BIN` overrides; never `$PATH`, where `host` is the DNS to
     Forgetting this is what broke the windows-amd64 release asset in v1.9.3:
     `tokio::net::UnixStream` does not exist there, and no CI caught it because the
     release matrix had been deleted the same day.
-  - Wire notes that will bite a reimplementation: the socket's 4-byte length prefix is
-    BIG-endian and everything inside the frame is LITTLE-endian; a slot's `relOffset`
-    is measured from the slot's own position; `relOffset == 0` is NULL regardless of
-    the length word; an empty field is a `{0,0}` slot, NOT a zero-length entry.
-  - Remote stays HTTPS: zaphttp has no session crypto yet (its transport reserves an
-    X-Wing PQ KEM handshake for later), so TLS still terminates at the ingress. That
-    is the EXCEPTION, and it ends when the ZAP transport carries its own.
+  - Wire notes: local and remote ZAP sessions speak pure binary zero-copy `ZAP\0` v2
+    (`FRAME_RPC_REQ = 0x10` / `FRAME_RPC_RESP = 0x11` locally, `FRAME_ROUTER = 200` on
+    `/v1/ws`) over RFC 6455 Binary WebSocket (`OP_BIN = 0x2`) with little-endian fixed
+    8-byte aligned root slots and relative `{relOffset, length}` pointers (`relOffset == 0`
+    is NULL).
+  - Remote transport uses TLS 1.3 Binary WebSocket (`wss://.../v1/ws`) with `METHOD_ZAP_AUTH`
+    and stateless `"ZPT1"` session tickets.
   - Measured, so nobody has to guess: steady state ~66µs (ZAP/unix) vs ~98µs
     (HTTP/loopback) mean over 3000 requests; isolating the WIRE alone (both over TCP)
     it is ~91µs vs ~100µs. Real but ~32µs — against ~10-20ms of CLI process startup

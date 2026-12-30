@@ -68,9 +68,9 @@ pub enum Origin {
     #[cfg(not(unix))]
     Local(String),
     /// A configured Pure-PQ ZAP endpoint (`HANZO_ZAP_ENDPOINT`, `HANZO_ZAP_URL`,
-    /// or network `zap`), spoken natively over TLS 1.3 or loopback TCP/Unix.
+    /// or network `zap`), spoken natively over TLS 1.3 or loopback Binary ZAP WebSocket.
     Zap(crate::zap::ZapEndpoint),
-    /// A published `api.*` origin over HTTPS (fallback when no ZAP endpoint is configured).
+    /// A published `api.*` origin over HTTPS (or `/v1/ws` Binary ZAP WebSocket).
     Http(String),
 }
 
@@ -322,10 +322,7 @@ pub(crate) async fn probe_daemon_in(dir: &Path, addr: &str) -> DaemonProbe {
 
     #[cfg(not(unix))]
     {
-        use hanzo_client::{Http, Request, Transport};
-        let http = Http::default();
-        let url = format!("http://{addr}/healthz");
-        let probe = http.send(Request::new(Method::GET, url));
+        let probe = crate::zap::send_ws_addr(addr, &Method::GET, "/healthz", "", None, None);
         match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
             Ok(Ok(reply)) if (200..300).contains(&reply.status) => DaemonProbe::Running {
                 pid: live_pid,
@@ -336,7 +333,7 @@ pub(crate) async fn probe_daemon_in(dir: &Path, addr: &str) -> DaemonProbe {
                 pid: live_pid,
                 socket: None,
                 reason: format!(
-                    "peer at http://{addr} answered /healthz with HTTP {}",
+                    "peer at ws://{addr}/v1/ws answered /healthz with status {}",
                     reply.status
                 ),
             },
@@ -346,7 +343,7 @@ pub(crate) async fn probe_daemon_in(dir: &Path, addr: &str) -> DaemonProbe {
                         pid: Some(pid),
                         socket: None,
                         reason: format!(
-                            "recorded hanzod pid {pid} is alive, but http://{addr}/healthz is unreachable"
+                            "recorded hanzod pid {pid} is alive, but ws://{addr}/v1/ws is unreachable"
                         ),
                     }
                 } else {

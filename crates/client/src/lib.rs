@@ -1,4 +1,4 @@
-//! The Rust client for `api.hanzo.ai`.
+//! The Rust client for `api.hanzo.ai` — native ZAP by default.
 //!
 //! Four rules, and the types enforce all four.
 //!
@@ -58,21 +58,22 @@ pub use crate::http::{
     Transport,
 };
 pub use crate::result::{Approval, Outcome};
-pub use crate::zap::ZapClient;
+pub use crate::zap::{Zap, ZapClient};
 pub use crate::zap_stream::{ZapEvent, ZapReplay, ZapStream};
 pub use crate::zoo::ZooClient;
 pub use crate::zoo_sse::ZooSseStream;
 pub use crate::zoo_zap::{ZooZapReplay, ZooZapStream};
 
-/// Where the platform answers.
+/// Where the platform answers over native ZAP (`zap+pq://` -> TLS 1.3 Binary WebSocket).
 pub const API: &str = "https://api.hanzo.ai";
 
 /// Canonical admin Zero-Trust network registry reconcile endpoint.
 pub const NETWORK_REGISTRY_RECONCILE_PATH: &str = "/v1/admin/network/registry/reconcile";
 
 /// A credential, an address, and — once scoped — a subject to act as.
-pub struct Client<T: Transport = Http> {
-    wire: Arc<T>,
+/// Defaults to pure native binary [`Zap`] over [`::zap::transport::Conn`].
+pub struct Client<T: Transport = Zap> {
+    transport: Arc<T>,
     base: String,
     issuer: String,
     /// The operator credential. On a scoped client this is what MINTS; it is
@@ -81,18 +82,30 @@ pub struct Client<T: Transport = Http> {
     grant: Option<Arc<Grant>>,
 }
 
-impl Client<Http> {
-    /// A client over HTTPS, holding an operator credential.
+impl Client<Zap> {
+    /// A native binary ZAP client holding an operator credential.
     pub fn new(key: impl Into<String>) -> Self {
-        Client::over(Http::default(), key)
+        Client::over(Zap::default(), key)
+    }
+
+    /// Invoke a native binary `.zap` RPC method ordinal (`u32`) directly over
+    /// the multiplexed [`::zap::transport::Conn`] with zero JSON serialization.
+    pub async fn invoke(&self, method: u32, payload: &[u8]) -> Result<::zap::rpc::Response, Error> {
+        let token = match &self.grant {
+            Some(grant) => grant.token(&*self.transport, &self.key).await?,
+            None => self.key.clone(),
+        };
+        self.transport
+            .invoke(&self.base, method, &token, None, payload)
+            .await
     }
 }
 
 impl<T: Transport> Client<T> {
-    /// A client over a given transport — the shipped [`Http`], or a stub.
-    pub fn over(wire: T, key: impl Into<String>) -> Self {
+    /// A client over an explicit transport (such as an in-memory test stub).
+    pub fn over(transport: T, key: impl Into<String>) -> Self {
         Client {
-            wire: Arc::new(wire),
+            transport: Arc::new(transport),
             base: API.to_string(),
             issuer: ISSUER.to_string(),
             key: key.into(),
@@ -115,12 +128,9 @@ impl<T: Transport> Client<T> {
     /// Act as one subject — a subject id, or the external id the operator filed
     /// the member under. The returned client shares this one's transport and
     /// credential, and reaches nothing but that subject.
-    ///
-    /// Spelled `r#as` at the call site because `as` is a Rust keyword. The name
-    /// is `as`; the escape is syntax.
     pub fn r#as(&self, subject: impl Into<String>) -> Self {
         Client {
-            wire: self.wire.clone(),
+            transport: self.transport.clone(),
             base: self.base.clone(),
             issuer: self.issuer.clone(),
             key: self.key.clone(),
@@ -134,12 +144,6 @@ impl<T: Transport> Client<T> {
     }
 
     /// Send one `/v1` call.
-    ///
-    /// A 202 is [`Outcome::Held`] carrying the approval; any other 2xx is
-    /// [`Outcome::Done`] with the parsed body; a non-2xx is [`Error::Api`]. A
-    /// 401 on a scoped client drops its minted token. Replay-safe requests
-    /// retry once with a new grant; non-idempotent writes without a requestId
-    /// surface the 401 instead of risking duplicate side effects.
     pub async fn call<R: DeserializeOwned>(
         &self,
         method: Method,
@@ -151,9 +155,6 @@ impl<T: Transport> Client<T> {
         if reply.status == 401 {
             if let Some(grant) = &self.grant {
                 grant.invalidate();
-                // Keep 401 token-refresh retries under the same idempotency
-                // rule as transport retries: an unnamed POST/PATCH may have
-                // reached the server, and repeating it may create two effects.
                 let mut request = Request::new(method.clone(), url.as_str());
                 if let Some(body) = &body {
                     request = request.body(body.clone());
@@ -164,12 +165,6 @@ impl<T: Transport> Client<T> {
             }
         }
         if reply.status == 202 {
-            // THE BODY DECIDES, NOT THE CODE. A 202 alone does not mean a person
-            // was asked: a dozen platform operations answer 202 for "accepted,
-            // working on it" and carry a real schema — a deployment, a preview, a
-            // build. Reading the code alone turns each of those into an approval
-            // nobody is waiting on. The server omits an empty field, so a partial
-            // body still reads.
             let held: Approval = serde_json::from_value(reply.body.clone()).unwrap_or_default();
             if held.status == "held" {
                 return Ok(Outcome::Held(held));
@@ -182,17 +177,16 @@ impl<T: Transport> Client<T> {
             .map_err(|source| Error::Decode { status, source })
     }
 
-    /// The wire under this client, for a caller addressing a host that is not
-    /// the platform (a local probe, a hosted plane on its own origin).
-    pub fn wire(&self) -> &T {
-        &self.wire
+    /// The underlying transport of this client.
+    pub fn transport(&self) -> &T {
+        &self.transport
     }
 
-    /// A typed `/v1/zoo/*` Global AI Zoo client sharing this client's wire,
+    /// A typed `/v1/zoo/*` Global AI Zoo client sharing this client's transport,
     /// API base, and operator credential.
     pub fn zoo(&self) -> ZooClient<T> {
         ZooClient::from_shared(
-            self.wire.clone(),
+            self.transport.clone(),
             self.base.clone(),
             (!self.key.is_empty()).then(|| self.key.clone()),
             None,
@@ -215,21 +209,21 @@ impl<T: Transport> Client<T> {
 
     async fn once(&self, url: &str, method: &Method, body: &Option<Value>) -> Result<Reply, Error> {
         let token = match &self.grant {
-            Some(grant) => grant.token(&*self.wire, &self.key).await?,
+            Some(grant) => grant.token(&*self.transport, &self.key).await?,
             None => self.key.clone(),
         };
         let mut request = Request::new(method.clone(), url).token(&token);
         if let Some(body) = body {
             request = request.body(body.clone());
         }
-        self.wire.send(request).await
+        self.transport.send(request).await
     }
 }
 
 impl<T: Transport> Clone for Client<T> {
     fn clone(&self) -> Self {
         Client {
-            wire: self.wire.clone(),
+            transport: self.transport.clone(),
             base: self.base.clone(),
             issuer: self.issuer.clone(),
             key: self.key.clone(),
@@ -258,14 +252,15 @@ pub async fn reconcile_zt_registry(
     manifest: Option<Value>,
 ) -> Result<Value, Error> {
     let url = join(base, NETWORK_REGISTRY_RECONCILE_PATH);
-    let wire = if crate::zoo::is_loopback_url(base) {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .map_err(|e| Error::Wire {
-                url: url.clone(),
-                cause: e.to_string(),
-            })?;
+    let transport = if crate::zoo::is_loopback_url(base) {
+        let client =
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .map_err(|e| Error::Transport {
+                    url: url.clone(),
+                    cause: e.to_string(),
+                })?;
         Http::new(client)
     } else {
         Http::default()
@@ -277,7 +272,7 @@ pub async fn reconcile_zt_registry(
     if let Some(o) = org.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.org(o);
     }
-    wire.send(req).await?.ok()
+    transport.send(req).await?.ok()
 }
 
 #[cfg(test)]
@@ -318,7 +313,8 @@ mod reconcile_tests {
                 }
                 raw.extend_from_slice(&buf[..n]);
             }
-            let body = String::from_utf8_lossy(&raw[body_start..body_start + content_len]).to_string();
+            let body =
+                String::from_utf8_lossy(&raw[body_start..body_start + content_len]).to_string();
             let reply_body = r#"{"ok":true,"reconciled":4,"drift":0}"#;
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
@@ -339,9 +335,14 @@ mod reconcile_tests {
         let (head, body) = srv.await.unwrap();
 
         assert!(head.starts_with("POST /v1/admin/network/registry/reconcile "));
-        assert!(head.to_ascii_lowercase().contains("authorization: bearer tok-admin"));
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("authorization: bearer tok-admin"));
         assert!(head.to_ascii_lowercase().contains("x-org-id: hanzo"));
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"nodes": ["dgx", "spark"]}));
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"nodes": ["dgx", "spark"]})
+        );
         assert_eq!(out["reconciled"], json!(4));
     }
 

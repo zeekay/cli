@@ -470,7 +470,6 @@ pub fn normalize_mesh_execution_classes(raw_classes: &[String], os: &str) -> Vec
             push_unique("gpu");
         }
     }
-    drop(push_unique);
     if out.is_empty() {
         out.push(default_host_class.to_string());
     }
@@ -804,7 +803,11 @@ pub async fn leave(
             if (200..300).contains(&reply.status) || reply.status == 404 {
                 remote_revoked = true;
             } else {
-                bail!("network leave refused via ZAP ({}): {}", reply.status, reply.body);
+                bail!(
+                    "network leave refused via ZAP ({}): {}",
+                    reply.status,
+                    reply.body
+                );
             }
         } else {
             let api = net.api.trim_end_matches('/');
@@ -1147,11 +1150,7 @@ pub fn verify_receipt_at(
         receipt.payload_sha256.as_bytes(),
         &sig_bytes,
     )
-    .map_err(|e| {
-        anyhow::Error::from(ReceiptRejected(format!(
-            "fraud check failed: {e}"
-        )))
-    })?;
+    .map_err(|e| anyhow::Error::from(ReceiptRejected(format!("fraud check failed: {e}"))))?;
 
     if receipt.issued_at_unix > now_unix + MAX_FUTURE_SKEW_SECS {
         reject!(
@@ -1543,8 +1542,8 @@ mod tests {
     #[test]
     fn mldsa65_admission_and_receipt_roundtrip_and_reject_tamper_or_downgrade() {
         let dir = tempfile::tempdir().unwrap();
-        let kp = host::load_or_create_mldsa65_keypair(&dir.path().join("source-key.mldsa65"))
-            .unwrap();
+        let kp =
+            host::load_or_create_mldsa65_keypair(&dir.path().join("source-key.mldsa65")).unwrap();
         assert_eq!(kp.public_key_bytes().len(), host::MLDSA65_PUBLIC_KEY_BYTES);
 
         let mut env = sign_admission_mldsa65(
@@ -1597,8 +1596,8 @@ mod tests {
     #[test]
     fn join_payload_builds_oss_free_mldsa65_admission_with_hip1473_classes_and_failure_domain() {
         let dir = tempfile::tempdir().unwrap();
-        let kp = host::load_or_create_mldsa65_keypair(&dir.path().join("join-key.mldsa65"))
-            .unwrap();
+        let kp =
+            host::load_or_create_mldsa65_keypair(&dir.path().join("join-key.mldsa65")).unwrap();
         let caps = NodeCapabilities {
             node_id: kp.node_id(),
             public_key_b64: B64.encode(kp.public_key_bytes()),
@@ -1666,7 +1665,10 @@ mod tests {
             payload["executionClasses"],
             json!(["desktop", "gpu", "server"])
         );
-        assert_eq!(payload["signatureAlg"], json!(host::DEFAULT_SIGNATURE_ALGORITHM));
+        assert_eq!(
+            payload["signatureAlg"],
+            json!(host::DEFAULT_SIGNATURE_ALGORITHM)
+        );
         assert_eq!(payload["availableHoursPerDay"], json!(12.0));
         assert_eq!(payload["admission"]["node_id"], json!(kp.node_id()));
         assert_eq!(
@@ -1730,7 +1732,10 @@ mod tests {
             "partner-org"
         );
         assert_eq!(
-            resolve_leave_org(Some("override-org"), read_recorded_join_org(&rec_path).as_deref()),
+            resolve_leave_org(
+                Some("override-org"),
+                read_recorded_join_org(&rec_path).as_deref()
+            ),
             "override-org"
         );
     }

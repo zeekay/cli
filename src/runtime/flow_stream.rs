@@ -86,8 +86,11 @@ impl FlowEvent {
         } else {
             event_name.to_string()
         };
-        let wf = jstr_nested(&v, &["workflow_id", "flow_id", "activityId", "id", "job_id"])
-            .to_string();
+        let wf = jstr_nested(
+            &v,
+            &["workflow_id", "flow_id", "activityId", "id", "job_id"],
+        )
+        .to_string();
         let rid = {
             let r = jstr_nested(&v, &["run_id", "runId"]);
             if r.is_empty() {
@@ -339,23 +342,22 @@ pub async fn stream_flow_events_zap(
     let deadline = Instant::now() + timeout.max(Duration::from_millis(50));
     let connect_timeout = timeout.min(Duration::from_secs(30));
 
-    let mut stream = match ZapStream::connect(&base, token, org, &topic, cursor, connect_timeout)
-        .await
-    {
-        Ok(s) => s,
-        Err(err) if is_local_ws_unsupported(&base, &err) => {
-            return stream_flow_events_sse_fallback(
-                seam,
-                namespace,
-                tracked,
-                timeout,
-                opts.persist_cursor,
-                on_event,
-            )
-            .await;
-        }
-        Err(err) => return Err(format_zap_error(&topic, err)),
-    };
+    let mut stream =
+        match ZapStream::connect(&base, token, org, &topic, cursor, connect_timeout).await {
+            Ok(s) => s,
+            Err(err) if is_local_ws_unsupported(&base, &err) => {
+                return stream_flow_events_sse_fallback(
+                    seam,
+                    namespace,
+                    tracked,
+                    timeout,
+                    opts.persist_cursor,
+                    on_event,
+                )
+                .await;
+            }
+            Err(err) => return Err(format_zap_error(&topic, err)),
+        };
 
     let mut seen = Vec::new();
     let mut rem_jobs = tracked.clone();
@@ -519,7 +521,7 @@ mod tests {
     use hanzo_client::zap::router_request_parts;
     use hanzo_client::zap_stream::{
         encode_event_push, encode_length_prefixed_envelopes, encode_zap_response, METHOD_ACK,
-        METHOD_SUBSCRIBE, ZAP_CONTENT_TYPE, ZAP_WIRE_V1,
+        METHOD_SUBSCRIBE, ZAP_CODEC_V1, ZAP_CONTENT_TYPE,
     };
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -562,12 +564,14 @@ mod tests {
             *seen_topic_bg.lock().unwrap() = topic.clone();
 
             let mut ack_body = [0u8; 13];
-            ack_body[0] = ZAP_WIRE_V1;
+            ack_body[0] = ZAP_CODEC_V1;
             ack_body[1..5].copy_from_slice(&sub_id.to_le_bytes());
             ack_body[5..13].copy_from_slice(&40u64.to_le_bytes());
-            ws.send(Message::Binary(encode_zap_response(200, promise, &ack_body).into()))
-                .await
-                .unwrap();
+            ws.send(Message::Binary(
+                encode_zap_response(200, promise, &ack_body).into(),
+            ))
+            .await
+            .unwrap();
 
             let push1 = encode_event_push(
                 41,
@@ -575,9 +579,11 @@ mod tests {
                 &topic,
                 br#"{"kind":"activity.log","namespace":"runs","workflow_id":"run-9","run_id":"run-9","line":"compiling"}"#,
             );
-            ws.send(Message::Binary(encode_zap_response(200, promise, &push1).into()))
-                .await
-                .unwrap();
+            ws.send(Message::Binary(
+                encode_zap_response(200, promise, &push1).into(),
+            ))
+            .await
+            .unwrap();
 
             let push2 = encode_event_push(
                 42,
@@ -679,7 +685,7 @@ mod tests {
             assert_eq!(&payload[15..15 + tlen], b"t-hanzo-workflow.gpu");
 
             let mut ack_body = [0u8; 13];
-            ack_body[0] = ZAP_WIRE_V1;
+            ack_body[0] = ZAP_CODEC_V1;
             ack_body[1..5].copy_from_slice(&sub_id.to_le_bytes());
             ack_body[5..13].copy_from_slice(&102u64.to_le_bytes());
             let ack_env = encode_zap_response(200, promise, &ack_body);

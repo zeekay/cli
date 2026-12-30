@@ -925,9 +925,17 @@ impl Seam {
                 .await
             }
             #[cfg(not(unix))]
-            Origin::Local(base) => {
-                self.over_http(&format!("{base}{target}"), method, body)
-                    .await
+            Origin::Local(_) => {
+                let token = self.current_token()?;
+                zap::send_ws_addr(
+                    &host::zap_ws_addr(),
+                    &method,
+                    &target,
+                    &token,
+                    self.org.as_deref(),
+                    body.as_ref(),
+                )
+                .await
             }
             Origin::Http(base) => {
                 self.over_http(&format!("{base}{target}"), method, body)
@@ -972,7 +980,17 @@ impl Seam {
                 .await;
             }
             #[cfg(not(unix))]
-            (None, Origin::Local(base)) => base.clone(),
+            (None, Origin::Local(_)) => {
+                return zap::send_ws_bytes_with_org(
+                    &host::zap_ws_addr(),
+                    &Method::GET,
+                    &target,
+                    &self.token,
+                    self.org.as_deref(),
+                    None,
+                )
+                .await;
+            }
             (None, Origin::Http(base)) => base.clone(),
         };
         let mut request = Request::new(Method::GET, format!("{base}{target}")).token(&self.token);

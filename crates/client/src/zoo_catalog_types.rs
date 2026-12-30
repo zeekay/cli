@@ -180,7 +180,11 @@ pub struct ZooModel {
         deserialize_with = "null_as_default"
     )]
     pub looping_mode: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub capabilities: Vec<String>,
     #[serde(
         default,
@@ -202,11 +206,23 @@ pub struct ZooModel {
     pub certified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gates_summary: Option<ZooGatesSummary>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub formats: Vec<ZooModelFormat>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub hf_repos: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub blockers: Vec<String>,
     #[serde(
         default,
@@ -238,7 +254,11 @@ pub struct ZooModel {
         deserialize_with = "null_as_default"
     )]
     pub published_summary: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub published_claims: Vec<PublishedClaim>,
     #[serde(default)]
     pub publish_gate_receipts: bool,

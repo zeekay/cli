@@ -21,7 +21,9 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, Connector, MaybeTlsStream, WebSocketStream,
+};
 
 use crate::error::Error;
 use crate::http::{local_ca_path, tls_builder};
@@ -30,7 +32,7 @@ use crate::zap::{
     METHOD_ZAP_AUTH, METHOD_ZAP_EVENT_PUSH, METHOD_ZAP_PING, METHOD_ZAP_SUBSCRIBE,
     METHOD_ZAP_UNSUBSCRIBE,
 };
-pub use crate::zap::{CANONICAL_ZAP_PATH, ZAP_CONTENT_TYPE, ZAP_WIRE_V1};
+pub use crate::zap::{CANONICAL_ZAP_PATH, ZAP_CODEC_V1, ZAP_CONTENT_TYPE};
 use crate::zoo::is_loopback_url;
 
 pub const ZAP_MAGIC: &[u8; 4] = b"ZAP\0";
@@ -188,7 +190,7 @@ pub fn encode_subscribe_payload(sub_id: u32, cursor_seq: u64, topic: &str) -> Ve
     let tb = topic.as_bytes();
     let tn = tb.len().min(u16::MAX as usize);
     let mut out = Vec::with_capacity(1 + 4 + 8 + 2 + tn);
-    out.push(ZAP_WIRE_V1);
+    out.push(ZAP_CODEC_V1);
     out.extend_from_slice(&sub_id.to_le_bytes());
     out.extend_from_slice(&cursor_seq.to_le_bytes());
     out.extend_from_slice(&(tn as u16).to_le_bytes());
@@ -199,7 +201,7 @@ pub fn encode_subscribe_payload(sub_id: u32, cursor_seq: u64, topic: &str) -> Ve
 /// Decode `0x0010` Subscribe acknowledgement body:
 /// `[1u8][sub_id: u32 LE][latest_seq: u64 LE]`.
 pub fn decode_subscribe_ack(body: &[u8]) -> io::Result<ZapSubscribeAck> {
-    if body.len() != 13 || body[0] != ZAP_WIRE_V1 {
+    if body.len() != 13 || body[0] != ZAP_CODEC_V1 {
         return Err(bad_wire("invalid ZAP subscribe ack"));
     }
     let sub_id = u32::from_le_bytes(body[1..5].try_into().unwrap());
@@ -210,7 +212,7 @@ pub fn decode_subscribe_ack(body: &[u8]) -> io::Result<ZapSubscribeAck> {
 /// Encode `0x0011` Unsubscribe payload: `[1u8][sub_id: u32 LE]`.
 pub fn encode_unsubscribe_payload(sub_id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
-    out.push(ZAP_WIRE_V1);
+    out.push(ZAP_CODEC_V1);
     out.extend_from_slice(&sub_id.to_le_bytes());
     out
 }
@@ -218,7 +220,7 @@ pub fn encode_unsubscribe_payload(sub_id: u32) -> Vec<u8> {
 /// Encode `0x0012` Ack payload: `[1u8][seq: u64 LE]`.
 pub fn encode_ack_payload(seq: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(9);
-    out.push(ZAP_WIRE_V1);
+    out.push(ZAP_CODEC_V1);
     out.extend_from_slice(&seq.to_le_bytes());
     out
 }
@@ -230,7 +232,7 @@ pub fn encode_event_push(seq: u64, sub_id: u32, topic: &str, payload: &[u8]) -> 
     let tn = tb.len().min(u16::MAX as usize);
     let mut out = Vec::with_capacity(4 + 1 + 8 + 4 + 2 + tn + 4 + payload.len());
     out.extend_from_slice(&METHOD_EVENT_PUSH.to_le_bytes());
-    out.push(ZAP_WIRE_V1);
+    out.push(ZAP_CODEC_V1);
     out.extend_from_slice(&seq.to_le_bytes());
     out.extend_from_slice(&sub_id.to_le_bytes());
     out.extend_from_slice(&(tn as u16).to_le_bytes());
@@ -246,7 +248,7 @@ pub fn decode_event_push(frame: &[u8]) -> io::Result<ZapEventPush<'_>> {
         return Err(bad_wire("truncated EventPush frame"));
     }
     let op = u32::from_le_bytes(frame[0..4].try_into().unwrap());
-    if op != METHOD_EVENT_PUSH || frame[4] != ZAP_WIRE_V1 {
+    if op != METHOD_EVENT_PUSH || frame[4] != ZAP_CODEC_V1 {
         return Err(bad_wire("not a v1 EventPush frame"));
     }
     let seq = u64::from_le_bytes(frame[5..13].try_into().unwrap());
@@ -326,7 +328,7 @@ pub fn decode_zap_http_envelopes(raw: &[u8]) -> io::Result<Vec<&[u8]>> {
 
 /// Canonical unary/replay binary ZAP URL (`{http_base}/v1/zap`), rejecting plain `zap://`.
 pub fn zap_url_for(api_base: &str) -> Result<String, Error> {
-    let base = http_base_for(api_base).map_err(|e| Error::Wire {
+    let base = http_base_for(api_base).map_err(|e| Error::Transport {
         url: api_base.to_string(),
         cause: e.to_string(),
     })?;
@@ -343,7 +345,7 @@ pub fn ws_url_for(api_base: &str) -> Result<String, Error> {
     let raw = api_base.trim().trim_end_matches('/');
     let lower = raw.to_ascii_lowercase();
     if lower.starts_with("zap://") {
-        return Err(Error::Wire {
+        return Err(Error::Transport {
             url: raw.to_string(),
             cause: format!("fail-closed: plain zap:// is forbidden ({raw}); use zap+pq://"),
         });
@@ -363,7 +365,7 @@ pub fn ws_url_for(api_base: &str) -> Result<String, Error> {
         .or_else(|| raw.strip_prefix("ZAP+PQ://"))
     {
         if rest.is_empty() {
-            return Err(Error::Wire {
+            return Err(Error::Transport {
                 url: raw.to_string(),
                 cause: "zap+pq:// endpoint is missing host".to_string(),
             });
@@ -372,7 +374,7 @@ pub fn ws_url_for(api_base: &str) -> Result<String, Error> {
     } else if lower.starts_with("ws://") || lower.starts_with("wss://") {
         raw.to_string()
     } else if raw.is_empty() {
-        return Err(Error::Wire {
+        return Err(Error::Transport {
             url: String::new(),
             cause: "empty API base URL".to_string(),
         });
@@ -438,7 +440,7 @@ fn ws_connect_error(url: &str, err: WsError) -> Error {
             let raw = resp.body().as_deref().unwrap_or(&[]);
             status_error(u32::from(status), raw)
         }
-        other => Error::Wire {
+        other => Error::Transport {
             url: url.to_string(),
             cause: other.to_string(),
         },
@@ -472,7 +474,7 @@ pub async fn subscribe_replay(
         tls_builder()
     };
     builder = builder.connect_timeout(timeout).timeout(timeout);
-    let http = builder.build().map_err(|e| Error::Wire {
+    let http = builder.build().map_err(|e| Error::Transport {
         url: url.clone(),
         cause: e.to_string(),
     })?;
@@ -488,12 +490,12 @@ pub async fn subscribe_replay(
         req = req.header("X-Org-Id", o);
     }
 
-    let resp = req.send().await.map_err(|e| Error::Wire {
+    let resp = req.send().await.map_err(|e| Error::Transport {
         url: url.clone(),
         cause: e.to_string(),
     })?;
     let http_status = resp.status().as_u16();
-    let raw = resp.bytes().await.map_err(|e| Error::Wire {
+    let raw = resp.bytes().await.map_err(|e| Error::Transport {
         url: url.clone(),
         cause: e.to_string(),
     })?;
@@ -501,7 +503,7 @@ pub async fn subscribe_replay(
         return Err(status_error(u32::from(http_status), &raw));
     }
 
-    let envelopes = decode_zap_http_envelopes(&raw).map_err(|e| Error::Wire {
+    let envelopes = decode_zap_http_envelopes(&raw).map_err(|e| Error::Transport {
         url: url.clone(),
         cause: format!("decoding /v1/zap replay envelopes: {e}"),
     })?;
@@ -511,7 +513,7 @@ pub async fn subscribe_replay(
     let mut events = Vec::new();
     for frame in envelopes {
         if frame.len() >= 4 && &frame[0..4] == ZAP_MAGIC {
-            let decoded = decode_zap_response(frame).map_err(|e| Error::Wire {
+            let decoded = decode_zap_response(frame).map_err(|e| Error::Transport {
                 url: url.clone(),
                 cause: format!("decoding ZAP response envelope: {e}"),
             })?;
@@ -519,21 +521,21 @@ pub async fn subscribe_replay(
                 return Err(status_error(decoded.status, decoded.body));
             }
             if is_event_push_bytes(decoded.body) {
-                let push = decode_event_push(decoded.body).map_err(|e| Error::Wire {
+                let push = decode_event_push(decoded.body).map_err(|e| Error::Transport {
                     url: url.clone(),
                     cause: format!("decoding ZAP EventPush: {e}"),
                 })?;
                 let ev = ZapEvent::from_push(push);
                 latest_seq = latest_seq.max(ev.seq);
                 events.push(ev);
-            } else if decoded.body.len() == 13 && decoded.body[0] == ZAP_WIRE_V1 {
+            } else if decoded.body.len() == 13 && decoded.body[0] == ZAP_CODEC_V1 {
                 if let Ok(ack) = decode_subscribe_ack(decoded.body) {
                     ack_sub_id = ack.sub_id;
                     latest_seq = latest_seq.max(ack.latest_seq);
                 }
             }
         } else if is_event_push_bytes(frame) {
-            let push = decode_event_push(frame).map_err(|e| Error::Wire {
+            let push = decode_event_push(frame).map_err(|e| Error::Transport {
                 url: url.clone(),
                 cause: format!("decoding raw ZAP EventPush: {e}"),
             })?;
@@ -578,19 +580,23 @@ impl ZapStream {
         let url = ws_url_for(base)?;
         let topic = topic.trim().to_string();
 
-        let mut request = url.as_str().into_client_request().map_err(|e| Error::Wire {
-            url: url.clone(),
-            cause: e.to_string(),
-        })?;
-        if let Some(tok) = token.filter(|s| !s.is_empty()) {
-            let val = HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|e| Error::Wire {
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| Error::Transport {
                 url: url.clone(),
                 cause: e.to_string(),
             })?;
+        if let Some(tok) = token.filter(|s| !s.is_empty()) {
+            let val =
+                HeaderValue::from_str(&format!("Bearer {tok}")).map_err(|e| Error::Transport {
+                    url: url.clone(),
+                    cause: e.to_string(),
+                })?;
             request.headers_mut().insert("Authorization", val);
         }
         if let Some(o) = org.filter(|s| !s.is_empty()) {
-            let val = HeaderValue::from_str(o).map_err(|e| Error::Wire {
+            let val = HeaderValue::from_str(o).map_err(|e| Error::Transport {
                 url: url.clone(),
                 cause: e.to_string(),
             })?;
@@ -608,7 +614,7 @@ impl ZapStream {
             connect_async_tls_with_config(request, None, false, connector),
         )
         .await
-        .map_err(|_| Error::Wire {
+        .map_err(|_| Error::Transport {
             url: url.clone(),
             cause: format!(
                 "WebSocket connect timed out after {}s",
@@ -625,7 +631,7 @@ impl ZapStream {
 
         ws.send(Message::Binary(sub_frame.into()))
             .await
-            .map_err(|e| Error::Wire {
+            .map_err(|e| Error::Transport {
                 url: url.clone(),
                 cause: format!("sending ZAP Subscribe frame: {e}"),
             })?;
@@ -635,14 +641,14 @@ impl ZapStream {
         let ack_sub_id = loop {
             let msg = tokio::time::timeout(connect_timeout, ws.next())
                 .await
-                .map_err(|_| Error::Wire {
+                .map_err(|_| Error::Transport {
                     url: url.clone(),
                     cause: "timed out waiting for ZAP Subscribe ack".to_string(),
                 })?;
             match msg {
                 Some(Ok(Message::Binary(bytes))) => {
                     if bytes.len() >= 4 && &bytes[0..4] == ZAP_MAGIC {
-                        let resp = decode_zap_response(&bytes).map_err(|e| Error::Wire {
+                        let resp = decode_zap_response(&bytes).map_err(|e| Error::Transport {
                             url: url.clone(),
                             cause: format!("decoding ZAP Subscribe response: {e}"),
                         })?;
@@ -650,21 +656,23 @@ impl ZapStream {
                             return Err(status_error(resp.status, resp.body));
                         }
                         if is_event_push_bytes(resp.body) {
-                            let push = decode_event_push(resp.body).map_err(|e| Error::Wire {
-                                url: url.clone(),
-                                cause: format!("decoding pre-ack EventPush: {e}"),
-                            })?;
+                            let push =
+                                decode_event_push(resp.body).map_err(|e| Error::Transport {
+                                    url: url.clone(),
+                                    cause: format!("decoding pre-ack EventPush: {e}"),
+                                })?;
                             pending.push_back(ZapEvent::from_push(push));
                             continue;
                         }
-                        let ack = decode_subscribe_ack(resp.body).map_err(|e| Error::Wire {
-                            url: url.clone(),
-                            cause: format!("decoding ZAP Subscribe ack body: {e}"),
-                        })?;
+                        let ack =
+                            decode_subscribe_ack(resp.body).map_err(|e| Error::Transport {
+                                url: url.clone(),
+                                cause: format!("decoding ZAP Subscribe ack body: {e}"),
+                            })?;
                         latest_seq = latest_seq.max(ack.latest_seq);
                         break ack.sub_id;
                     } else if is_event_push_bytes(&bytes) {
-                        let push = decode_event_push(&bytes).map_err(|e| Error::Wire {
+                        let push = decode_event_push(&bytes).map_err(|e| Error::Transport {
                             url: url.clone(),
                             cause: format!("decoding pre-ack raw EventPush: {e}"),
                         })?;
@@ -678,13 +686,13 @@ impl ZapStream {
                 | Some(Ok(Message::Text(_)))
                 | Some(Ok(Message::Frame(_))) => {}
                 Some(Ok(Message::Close(_))) | None => {
-                    return Err(Error::Wire {
+                    return Err(Error::Transport {
                         url: url.clone(),
                         cause: "WebSocket closed before ZAP Subscribe ack".to_string(),
                     });
                 }
                 Some(Err(e)) => {
-                    return Err(Error::Wire {
+                    return Err(Error::Transport {
                         url: url.clone(),
                         cause: e.to_string(),
                     });
@@ -734,7 +742,7 @@ impl ZapStream {
         self.ws
             .send(Message::Binary(frame.into()))
             .await
-            .map_err(|e| Error::Wire {
+            .map_err(|e| Error::Transport {
                 url: self.url.clone(),
                 cause: format!("sending ZAP Ack for seq {seq}: {e}"),
             })
@@ -747,7 +755,7 @@ impl ZapStream {
         self.ws
             .send(Message::Binary(frame.into()))
             .await
-            .map_err(|e| Error::Wire {
+            .map_err(|e| Error::Transport {
                 url: self.url.clone(),
                 cause: format!("sending ZAP Ping: {e}"),
             })
@@ -765,9 +773,10 @@ impl ZapStream {
         loop {
             match self.ws.next().await {
                 Some(Ok(Message::Binary(bytes))) => {
-                    let event_slice: Option<&[u8]> = if bytes.len() >= 4 && &bytes[0..4] == ZAP_MAGIC
+                    let event_slice: Option<&[u8]> = if bytes.len() >= 4
+                        && &bytes[0..4] == ZAP_MAGIC
                     {
-                        let resp = decode_zap_response(&bytes).map_err(|e| Error::Wire {
+                        let resp = decode_zap_response(&bytes).map_err(|e| Error::Transport {
                             url: self.url.clone(),
                             cause: format!("decoding ZAP frame: {e}"),
                         })?;
@@ -787,7 +796,7 @@ impl ZapStream {
                     };
 
                     if let Some(raw_push) = event_slice {
-                        let push = decode_event_push(raw_push).map_err(|e| Error::Wire {
+                        let push = decode_event_push(raw_push).map_err(|e| Error::Transport {
                             url: self.url.clone(),
                             cause: format!("decoding EventPush: {e}"),
                         })?;
@@ -805,7 +814,7 @@ impl ZapStream {
                 | Some(Ok(Message::Frame(_))) => {}
                 Some(Ok(Message::Close(_))) | None => return Ok(None),
                 Some(Err(e)) => {
-                    return Err(Error::Wire {
+                    return Err(Error::Transport {
                         url: self.url.clone(),
                         cause: e.to_string(),
                     });
@@ -858,10 +867,7 @@ mod tests {
             topic_for_namespace(Some("hanzo"), "deploy"),
             "t-hanzo-deploy.events"
         );
-        assert_eq!(
-            topic_for_namespace(None, "deploy.events"),
-            "deploy.events"
-        );
+        assert_eq!(topic_for_namespace(None, "deploy.events"), "deploy.events");
     }
 
     #[tokio::test]

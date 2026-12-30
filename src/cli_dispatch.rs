@@ -1,7 +1,5 @@
 //! Top-level `Commands` dispatcher for the consolidated 25-command Hanzo CLI.
 
-use anyhow::Result;
-use clap::CommandFactory;
 use crate::commands::dev::Target;
 use crate::commands::lifecycle::{self, resources, RuntimeChoice};
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
@@ -9,9 +7,11 @@ use crate::{commands, config, iam, runtime};
 use crate::{
     AgentCommands, AppCommands, BotCommands, CdCommands, ChainCommands, CiCommands, Cli,
     CloudCommands, Commands, ComputeCommands, ConfigCommands, HostCommands, LinkCommands,
-    MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands,
-    ServiceCommands, UpCommands, ValidateCommands, WalletCommands,
+    MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
+    UpCommands, ValidateCommands, WalletCommands,
 };
+use anyhow::Result;
+use clap::CommandFactory;
 
 fn print_subcommand_help(name: &str) -> Result<()> {
     let merged = if name == "cloud" {
@@ -61,9 +61,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         },
 
         // ── 10 Universal Lifecycle Verbs ─────────────────────────────────────
-        Commands::Build(args) => {
-            commands::native_build_test::run_build(&mut config, args).await?
-        }
+        Commands::Build(args) => commands::native_build_test::run_build(&mut config, args).await?,
         Commands::Test(args) => commands::native_build_test::run_test(args).await?,
         Commands::Run { target, exec, args } => {
             if exec.has_placement_override() {
@@ -312,7 +310,7 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
     match command {
         CdCommands::Status { json } => commands::cd::status(config, json).await,
         CdCommands::Gitops { json } => commands::cd::gitops(config, json).await,
-        CdCommands::Deploy(args) => commands::cd::deploy(config, args).await,
+        CdCommands::Deploy(args) => commands::cd::deploy(config, *args).await,
         CdCommands::Releases { name, json } => commands::cd::releases(config, &name, json).await,
         CdCommands::Adopt(args) => commands::cd::adopt(config, args).await,
         CdCommands::Sync {
@@ -954,4 +952,3 @@ async fn load_cluster_fleet(node: &str, model: Option<&str>) -> Result<()> {
     let target = model.unwrap_or("zen7");
     commands::engine::pull(target, node).await
 }
-

@@ -79,7 +79,13 @@ fn zap_v2_envelope_and_opcodes_exact_bytes() {
     assert_eq!(r1.status, 200);
     assert_eq!(r1.promise_id, 99);
     let sub_ack = decode_subscribe_ack(r1.body).unwrap();
-    assert_eq!(sub_ack, ZapSubscribeAck { sub_id: 7, latest_seq: 108 });
+    assert_eq!(
+        sub_ack,
+        ZapSubscribeAck {
+            sub_id: 7,
+            latest_seq: 108
+        }
+    );
     let r2 = decode_zap_response(decoded[1]).unwrap();
     assert_eq!(decode_event_push(r2.body).unwrap().seq, 108);
 }
@@ -92,10 +98,22 @@ fn subjects_and_urls_match_canonical_contract() {
     assert_eq!(zoo_subject(Some("  "), false), "zoo.public");
     assert_eq!(zoo_subject(None, true), "zoo.private");
 
-    assert_eq!(zap_url_for("https://api.hanzo.ai/").unwrap(), "https://api.hanzo.ai/v1/zap");
-    assert_eq!(ws_url_for("https://api.hanzo.ai/").unwrap(), "wss://api.hanzo.ai/v1/ws");
-    assert_eq!(ws_url_for("http://127.0.0.1:8080/").unwrap(), "ws://127.0.0.1:8080/v1/ws");
-    assert_eq!(ws_url_for("zap+pq://api.hanzo.ai").unwrap(), "wss://api.hanzo.ai/v1/ws");
+    assert_eq!(
+        zap_url_for("https://api.hanzo.ai/").unwrap(),
+        "https://api.hanzo.ai/v1/zap"
+    );
+    assert_eq!(
+        ws_url_for("https://api.hanzo.ai/").unwrap(),
+        "wss://api.hanzo.ai/v1/ws"
+    );
+    assert_eq!(
+        ws_url_for("http://127.0.0.1:8080/").unwrap(),
+        "ws://127.0.0.1:8080/v1/ws"
+    );
+    assert_eq!(
+        ws_url_for("zap+pq://api.hanzo.ai").unwrap(),
+        "wss://api.hanzo.ai/v1/ws"
+    );
     assert!(ws_url_for("zap://api.hanzo.ai").is_err());
 }
 
@@ -117,7 +135,9 @@ async fn binary_http_zap_replay_decodes_ack_and_events() {
         };
         let head = String::from_utf8_lossy(&raw[..body_start]).to_string();
         assert!(head.starts_with("POST /v1/zap "));
-        assert!(head.to_ascii_lowercase().contains("content-type: application/x-zap"));
+        assert!(head
+            .to_ascii_lowercase()
+            .contains("content-type: application/x-zap"));
         let content_len: usize = head
             .lines()
             .find_map(|l| {
@@ -145,7 +165,7 @@ async fn binary_http_zap_replay_decodes_ack_and_events() {
         assert_eq!(&payload[15..15 + tlen], b"t-hanzo-zoo.private");
 
         let mut ack_body = [0u8; 13];
-        ack_body[0] = ZAP_WIRE_V1;
+        ack_body[0] = ZAP_CODEC_V1;
         ack_body[1..5].copy_from_slice(&sub_id.to_le_bytes());
         ack_body[5..13].copy_from_slice(&52u64.to_le_bytes());
         let ack_env = encode_zap_response(200, promise, &ack_body);
@@ -213,7 +233,7 @@ async fn full_duplex_binary_ws_tracks_cursor_and_sends_acks() {
         assert_eq!(&payload[15..15 + tlen], b"t-hanzo-zoo.public");
 
         let mut ack_body = [0u8; 13];
-        ack_body[0] = ZAP_WIRE_V1;
+        ack_body[0] = ZAP_CODEC_V1;
         ack_body[1..5].copy_from_slice(&sub_id.to_le_bytes());
         ack_body[5..13].copy_from_slice(&10u64.to_le_bytes());
         ws.send(Message::Binary(
@@ -228,9 +248,11 @@ async fn full_duplex_binary_ws_tracks_cursor_and_sends_acks() {
             "t-hanzo-zoo.public",
             br#"{"event":"generation_updated","org":"hanzo","family":"zen","species":"zen","generation":"zen7","visibility":"public","timestamp":"2026-12-28T01:01:00Z","data":{"id":"zen7","stage":"public"}}"#,
         );
-        ws.send(Message::Binary(encode_zap_response(200, promise, &ev1).into()))
-            .await
-            .unwrap();
+        ws.send(Message::Binary(
+            encode_zap_response(200, promise, &ev1).into(),
+        ))
+        .await
+        .unwrap();
 
         let ev2 = encode_event_push(
             12,
@@ -248,7 +270,7 @@ async fn full_duplex_binary_ws_tracks_cursor_and_sends_acks() {
             let (m, p, _, pay) = router_request_parts(&b).unwrap();
             assert_eq!(m, METHOD_ACK);
             assert_eq!(pay.len(), 9);
-            assert_eq!(pay[0], ZAP_WIRE_V1);
+            assert_eq!(pay[0], ZAP_CODEC_V1);
             let seq = u64::from_le_bytes(pay[1..9].try_into().unwrap());
             acked_bg.lock().unwrap().push(seq);
             ws.send(Message::Binary(encode_zap_response(200, p, &[1, 1]).into()))

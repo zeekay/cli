@@ -88,7 +88,7 @@ pub(crate) enum CdCommands {
         json: bool,
     },
     /// Deploy a Docker/OCI image, function, Compose file, Helm v3 chart, or K8s YAML via `/v1/cd/deploy`
-    Deploy(commands::cd::DeployArgs),
+    Deploy(Box<commands::cd::DeployArgs>),
     /// List release history for an application (`GET /v1/cd/applications/{name}/releases`)
     Releases {
         /// Application name (DNS-1123 label, e.g. `cloud`, `api`)

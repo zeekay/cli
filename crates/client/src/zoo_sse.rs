@@ -159,13 +159,28 @@ impl ZooSseStream {
         connect_timeout: Duration,
     ) -> Result<Self, Error> {
         let mut pairs: Vec<(&str, String)> = Vec::new();
-        if let Some(s) = query.species.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(s) = query
+            .species
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             pairs.push(("species", s.to_string()));
         }
-        if let Some(f) = query.family.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(f) = query
+            .family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             pairs.push(("family", f.to_string()));
         }
-        if let Some(e) = query.event.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(e) = query
+            .event
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             pairs.push(("event", e.to_string()));
         }
         if let Some(o) = org.map(str::trim).filter(|s| !s.is_empty()) {
@@ -194,7 +209,7 @@ impl ZooSseStream {
             tls_builder()
         };
         builder = builder.connect_timeout(connect_timeout);
-        let client = builder.build().map_err(|e| Error::Wire {
+        let client = builder.build().map_err(|e| Error::Transport {
             url: url.clone(),
             cause: e.to_string(),
         })?;
@@ -218,7 +233,7 @@ impl ZooSseStream {
             req = req.header("Last-Event-ID", id);
         }
 
-        let response = req.send().await.map_err(|e| Error::Wire {
+        let response = req.send().await.map_err(|e| Error::Transport {
             url: url.clone(),
             cause: e.to_string(),
         })?;
@@ -262,7 +277,7 @@ impl ZooSseStream {
                     self.parser.finish();
                 }
                 Err(e) => {
-                    return Err(Error::Wire {
+                    return Err(Error::Transport {
                         url: self.url.clone(),
                         cause: e.to_string(),
                     });
@@ -370,7 +385,11 @@ mod tests {
         .await
         .unwrap();
 
-        let ev = stream.next_event().await.unwrap().expect("matching zen event");
+        let ev = stream
+            .next_event()
+            .await
+            .unwrap()
+            .expect("matching zen event");
         assert_eq!(ev.id, "10");
         assert_eq!(ev.event, "update");
         assert_eq!(ev.data["title"], "G1 pass");

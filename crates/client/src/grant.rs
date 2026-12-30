@@ -65,10 +65,10 @@ impl Grant {
 
     /// The live token for this subject, minted only when there is not already a
     /// good one.
-    pub async fn token<T: Transport>(&self, wire: &T, key: &str) -> Result<String, Error> {
+    pub async fn token<T: Transport>(&self, transport: &T, key: &str) -> Result<String, Error> {
         match self.cached() {
             Some(token) => Ok(token),
-            None => self.mint(wire, key).await,
+            None => self.mint(transport, key).await,
         }
     }
 
@@ -84,9 +84,9 @@ impl Grant {
             .then(|| minted.token.clone())
     }
 
-    async fn mint<T: Transport>(&self, wire: &T, key: &str) -> Result<String, Error> {
+    async fn mint<T: Transport>(&self, transport: &T, key: &str) -> Result<String, Error> {
         let url = url(&self.issuer, &self.subject)?;
-        let reply = wire
+        let reply = transport
             .send(Request::new(Method::POST, url).token(key))
             .await?;
         let status = reply.status;
@@ -111,7 +111,7 @@ impl Grant {
 /// subject holding `&` or a space cannot forge a second parameter.
 fn url(issuer: &str, subject: &str) -> Result<String, Error> {
     let base = format!("{}{ISSUE}", issuer.trim_end_matches('/'));
-    let mut url = reqwest::Url::parse(&base).map_err(|e| Error::Wire {
+    let mut url = reqwest::Url::parse(&base).map_err(|e| Error::Transport {
         url: base.clone(),
         cause: e.to_string(),
     })?;

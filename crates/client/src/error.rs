@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::result::Approval;
 
-/// A failure from the platform, the wire, or a body that did not fit.
+/// A failure from the platform, the transport, or a body that did not fit.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The server answered, and refused. Status and body are the SERVER's,
@@ -28,7 +28,7 @@ pub enum Error {
 
     /// The request never reached a server, or the target could not be addressed.
     #[error("{url}: {cause}")]
-    Wire { url: String, cause: String },
+    Transport { url: String, cause: String },
 
     /// A 2xx body that did not fit the shape the caller asked for.
     #[error("decoding the {status} body: {source}")]

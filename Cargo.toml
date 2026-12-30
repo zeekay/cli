@@ -57,12 +57,14 @@ members = ["crates/event", "crates/client", "crates/identity", "crates/lens"]
 # Pinned by commit; a Gen release moves it.
 [workspace.dependencies]
 hanzo-gen = { git = "https://factory.hanzo.ai/hanzoai/gen.git", rev = "490d8bde588ea8809e5beb9852fd471c8e523c7d" }
+zap = { git = "https://factory.hanzo.ai/hanzoai/zap.git", rev = "46a536e80ac02e2519341b4138689e354c17eede" }
 
 [dependencies]
 hanzo-event = { path = "crates/event", version = "0.1.0" }
 hanzo-client = { path = "crates/client", version = "0.1.0" }
 hanzo-identity = { path = "crates/identity", version = "0.1.0" }
 hanzo-lens = { path = "crates/lens", version = "0.1.0" }
+zap = { workspace = true }
 # The coding-agent harness: `hanzo dev`, a bare `hanzo`, `hanzo desktop` and the
 # session, target and kit clients all run it, with this CLI as its host
 # (`commands::dev::Store`).

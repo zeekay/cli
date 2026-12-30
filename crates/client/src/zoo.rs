@@ -23,16 +23,15 @@ use crate::zoo_types::{
     OverviewOut, PostUpdateOut, PostUpdateRequest, RecordAuditRequest, ReleaseIndexOut,
     ReleaseIndexQuery, ReleaseLeaseRequest, RenewLeaseRequest, ResourceQuery, RunsOut, RunsQuery,
     ScopeQuery, UpdateGenerationRequest, UpdatesOut, UpdatesQuery, ZooAncestorsOut,
-    ZooDescendantsOut, ZooFleetOut, ZooFleetQuery, ZooGenerationsOut, ZooHomeOut,
-    ZooSpecimenOut, ZooSseQuery, ZooStreamQuery, ZooUpdateEntry, ZooUpdatePostRequest,
-    ZooZapEvent,
+    ZooDescendantsOut, ZooFleetOut, ZooFleetQuery, ZooGenerationsOut, ZooHomeOut, ZooSpecimenOut,
+    ZooSseQuery, ZooStreamQuery, ZooUpdateEntry, ZooUpdatePostRequest, ZooZapEvent,
 };
 use crate::zoo_zap::{self, ZooZapReplay, ZooZapStream};
 use crate::API;
 
 /// Typed client for all `/v1/zoo/*` endpoints.
 pub struct ZooClient<T: Transport = Http> {
-    wire: Arc<T>,
+    transport: Arc<T>,
     base: String,
     token: Option<String>,
     org: Option<String>,
@@ -55,7 +54,7 @@ impl ZooClient<Http> {
         let base = url.into().trim_end_matches('/').to_string();
         if is_loopback_url(&base) {
             if let Ok(client) = reqwest::Client::builder().no_proxy().build() {
-                self.wire = Arc::new(Http::new(client));
+                self.transport = Arc::new(Http::new(client));
             }
         }
         self.base = base;
@@ -65,7 +64,10 @@ impl ZooClient<Http> {
     /// Perform one-shot binary `POST /v1/zap` (`0x0010` Subscribe) cursor replay
     /// catch-up from `query.cursor`, returning the server's `latest_seq` and all
     /// replayed events matching `query`.
-    pub async fn subscribe_zap_replay(&self, query: &ZooStreamQuery) -> Result<ZooZapReplay, Error> {
+    pub async fn subscribe_zap_replay(
+        &self,
+        query: &ZooStreamQuery,
+    ) -> Result<ZooZapReplay, Error> {
         self.subscribe_zap_replay_with_timeout(query, Duration::from_secs(30))
             .await
     }
@@ -144,9 +146,9 @@ impl Default for ZooClient<Http> {
 
 impl<T: Transport> ZooClient<T> {
     /// Construct a `ZooClient` over a custom transport (e.g. a mock stub).
-    pub fn over(wire: T, base: impl Into<String>) -> Self {
+    pub fn over(transport: T, base: impl Into<String>) -> Self {
         Self {
-            wire: Arc::new(wire),
+            transport: Arc::new(transport),
             base: base.into().trim_end_matches('/').to_string(),
             token: None,
             org: None,
@@ -154,13 +156,13 @@ impl<T: Transport> ZooClient<T> {
     }
 
     pub(crate) fn from_shared(
-        wire: Arc<T>,
+        transport: Arc<T>,
         base: String,
         token: Option<String>,
         org: Option<String>,
     ) -> Self {
         Self {
-            wire,
+            transport,
             base: base.trim_end_matches('/').to_string(),
             token: token.filter(|t| !t.trim().is_empty()),
             org: org.filter(|o| !o.trim().is_empty()),
@@ -358,11 +360,7 @@ impl<T: Transport> ZooClient<T> {
     /// (`hypotheses`, `experiments`, `evaluations`, `benchmarks`, `papers`,
     /// `network`, `contributions`, `verifications`, `rewards`, `releases`,
     /// `receipts`, `models/{id}/artifacts`, and their `/{id}` detail routes).
-    pub async fn resource_get(
-        &self,
-        path: &str,
-        query: &ResourceQuery,
-    ) -> Result<Value, Error> {
+    pub async fn resource_get(&self, path: &str, query: &ResourceQuery) -> Result<Value, Error> {
         let path = validate_zoo_resource_path(path)?;
         let mut pairs = Vec::new();
         push_opt(&mut pairs, "q", query.q.as_deref());
@@ -547,10 +545,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::PUT, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -560,10 +556,8 @@ impl<T: Transport> ZooClient<T> {
         &self,
         req: &ZooUpdatePostRequest,
     ) -> Result<ZooUpdateEntry, Error> {
-        let body = serde_json::to_value(req).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(req).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, "/v1/zoo/updates", &[], Some(body), None)
             .await
     }
@@ -582,10 +576,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -604,10 +596,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -626,10 +616,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -648,10 +636,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -670,10 +656,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -692,10 +676,8 @@ impl<T: Transport> ZooClient<T> {
         if payload.org.is_none() {
             payload.org = self.org.clone();
         }
-        let body = serde_json::to_value(&payload).map_err(|source| Error::Decode {
-            status: 0,
-            source,
-        })?;
+        let body =
+            serde_json::to_value(&payload).map_err(|source| Error::Decode { status: 0, source })?;
         self.send_json(Method::POST, &path, &[], Some(body), payload.org.as_deref())
             .await
     }
@@ -763,7 +745,7 @@ impl<T: Transport> ZooClient<T> {
         if let Some(b) = body {
             req = req.body(b);
         }
-        let reply = self.wire.send(req).await?;
+        let reply = self.transport.send(req).await?;
         let status = reply.status;
         let value = reply.ok()?;
         serde_json::from_value(value).map_err(|source| Error::Decode { status, source })
@@ -773,7 +755,7 @@ impl<T: Transport> ZooClient<T> {
 impl<T: Transport> Clone for ZooClient<T> {
     fn clone(&self) -> Self {
         Self {
-            wire: self.wire.clone(),
+            transport: self.transport.clone(),
             base: self.base.clone(),
             token: self.token.clone(),
             org: self.org.clone(),
@@ -802,7 +784,7 @@ fn push_opt(pairs: &mut Vec<(&'static str, String)>, key: &'static str, val: Opt
 /// any URL is constructed or HTTP request is sent.
 pub fn validate_zoo_segment(raw: &str) -> Result<String, Error> {
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(Error::Wire {
+        return Err(Error::Transport {
             url: format!("invalid zoo path segment {raw:?}"),
             cause: "path segment must not contain ASCII control characters".to_string(),
         });
@@ -813,7 +795,7 @@ pub fn validate_zoo_segment(raw: &str) -> Result<String, Error> {
         || trimmed == ".."
         || trimmed.contains(['/', '\\', '%', '?', '#'])
     {
-        return Err(Error::Wire {
+        return Err(Error::Transport {
             url: format!("invalid zoo path segment {raw:?}"),
             cause: "path segment must be non-empty and must not be '.', '..' or contain '/', '\\', '%', '?', or '#'".to_string(),
         });
@@ -828,22 +810,21 @@ pub fn validate_zoo_segment(raw: &str) -> Result<String, Error> {
 /// any percent-encoded sequences (`%`), and ASCII control chars.
 pub fn validate_zoo_resource_path(path: &str) -> Result<&str, Error> {
     if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(Error::Wire {
+        return Err(Error::Transport {
             url: path.to_string(),
             cause: "zoo resource path must not contain ASCII control characters".to_string(),
         });
     }
     if path != "/v1/zoo" && !path.starts_with("/v1/zoo/") {
-        return Err(Error::Wire {
+        return Err(Error::Transport {
             url: path.to_string(),
             cause: "zoo resource path must be '/v1/zoo' or start with '/v1/zoo/'".to_string(),
         });
     }
     if path.contains("..") || path.contains(['\\', '?', '#', '%']) {
-        return Err(Error::Wire {
+        return Err(Error::Transport {
             url: path.to_string(),
-            cause: "zoo resource path must not contain '..', '\\', '?', '#', or '%'"
-                .to_string(),
+            cause: "zoo resource path must not contain '..', '\\', '?', '#', or '%'".to_string(),
         });
     }
     if let Some(rest) = path.strip_prefix("/v1/zoo/") {
@@ -852,7 +833,7 @@ pub fn validate_zoo_resource_path(path: &str) -> Result<&str, Error> {
                 .split('/')
                 .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         {
-            return Err(Error::Wire {
+            return Err(Error::Transport {
                 url: path.to_string(),
                 cause: "zoo resource path contains empty or dot path segments".to_string(),
             });
@@ -915,10 +896,11 @@ mod tests {
 
     #[test]
     fn url_helpers_and_zoo_subjects() {
-        let client = ZooClient::new()
-            .base("https://api.hanzo.ai/")
-            .org("hanzo");
-        assert_eq!(client.dashboard_url(), "https://api.hanzo.ai/v1/zoo/dashboard");
+        let client = ZooClient::new().base("https://api.hanzo.ai/").org("hanzo");
+        assert_eq!(
+            client.dashboard_url(),
+            "https://api.hanzo.ai/v1/zoo/dashboard"
+        );
         assert_eq!(client.zap_url(), "https://api.hanzo.ai/v1/zap");
         assert_eq!(client.ws_url(), "wss://api.hanzo.ai/v1/ws");
         assert_eq!(
@@ -998,9 +980,7 @@ mod tests {
         ])
         .await;
 
-        let client = ZooClient::with_token("secret-tok")
-            .base(base)
-            .org("hanzo");
+        let client = ZooClient::with_token("secret-tok").base(base).org("hanzo");
 
         let ov = client
             .overview(&ScopeQuery::public().include_private(true))
@@ -1050,7 +1030,9 @@ mod tests {
         let reqs = seen.lock().unwrap();
         assert_eq!(reqs.len(), 3);
         assert!(reqs[0].starts_with("GET /v1/zoo/overview?org=hanzo&include_private=true "));
-        assert!(reqs[0].to_ascii_lowercase().contains("authorization: bearer secret-tok"));
+        assert!(reqs[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer secret-tok"));
         assert!(reqs[0].to_ascii_lowercase().contains("x-org-id: hanzo"));
         assert!(reqs[1].starts_with("PUT /v1/zoo/families/zen/generations/zen7 "));
         assert!(reqs[2].starts_with("POST /v1/zoo/families/zen/generations/zen7/updates "));
@@ -1070,7 +1052,8 @@ mod tests {
             let Message::Binary(sub_raw) = ws.next().await.unwrap().unwrap() else {
                 panic!("expected binary Subscribe");
             };
-            let (method, promise, cap, payload) = crate::zap::router_request_parts(&sub_raw).unwrap();
+            let (method, promise, cap, payload) =
+                crate::zap::router_request_parts(&sub_raw).unwrap();
             assert_eq!(method, zoo_zap::METHOD_SUBSCRIBE);
             assert_eq!(cap, b"tok-zap");
             let sub_id = u32::from_le_bytes(payload[1..5].try_into().unwrap());
@@ -1115,7 +1098,10 @@ mod tests {
                 };
                 let (m, p, _, pay) = crate::zap::router_request_parts(&ack_raw).unwrap();
                 assert_eq!(m, zoo_zap::METHOD_ACK);
-                assert_eq!(u64::from_le_bytes(pay[1..9].try_into().unwrap()), expected_seq);
+                assert_eq!(
+                    u64::from_le_bytes(pay[1..9].try_into().unwrap()),
+                    expected_seq
+                );
                 ws.send(Message::Binary(
                     zoo_zap::encode_zap_response(200, p, &[1, 1]).into(),
                 ))
@@ -1170,7 +1156,10 @@ mod tests {
         }
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let client = ZooClient::over(CountingTransport(Arc::clone(&counter)), "https://api.hanzo.ai");
+        let client = ZooClient::over(
+            CountingTransport(Arc::clone(&counter)),
+            "https://api.hanzo.ai",
+        );
         let scope = ScopeQuery::public();
 
         for bad_seg in [

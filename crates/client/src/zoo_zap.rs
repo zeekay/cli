@@ -8,13 +8,13 @@ use serde_json::Value;
 
 use crate::error::Error;
 pub use crate::zap_stream::{
-    decode_event_push, decode_length_prefixed_envelopes, decode_subscribe_ack,
-    decode_zap_response, encode_ack_payload, encode_event_push, encode_length_prefixed_envelopes,
+    decode_event_push, decode_length_prefixed_envelopes, decode_subscribe_ack, decode_zap_response,
+    encode_ack_payload, encode_event_push, encode_length_prefixed_envelopes,
     encode_subscribe_payload, encode_unsubscribe_payload, encode_zap_request, encode_zap_response,
     scoped_topic, ws_url_for, zap_url_for, ZapEvent, ZapEventPush, ZapResponse, ZapStream,
     ZapSubscribeAck, CANONICAL_WS_PATH, CANONICAL_ZAP_PATH, METHOD_ACK, METHOD_AUTH,
     METHOD_EVENT_PUSH, METHOD_PING, METHOD_SUBSCRIBE, METHOD_UNSUBSCRIBE, TOPIC_ZOO_PRIVATE,
-    TOPIC_ZOO_PUBLIC, ZAP_CONTENT_TYPE, ZAP_FRAME_ROUTER, ZAP_MAGIC, ZAP_VERSION, ZAP_WIRE_V1,
+    TOPIC_ZOO_PUBLIC, ZAP_CODEC_V1, ZAP_CONTENT_TYPE, ZAP_FRAME_ROUTER, ZAP_MAGIC, ZAP_VERSION,
 };
 use crate::zoo_types::{ZooStreamQuery, ZooZapEvent};
 

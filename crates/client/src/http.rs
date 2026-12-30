@@ -1,4 +1,4 @@
-//! The wire, and the one shipped way to ride it.
+//! [`Transport`] and [`Http`].
 //!
 //! [`Transport`] is the whole surface a request travels over: one request in,
 //! one `(status, body)` out. The status is HANDED BACK, never flattened — the
@@ -223,13 +223,13 @@ impl Http {
 
     /// One fetch of a body that is not text: the status and the exact bytes the server sent.
     pub async fn bytes(&self, request: &Request) -> Result<(u16, Vec<u8>), Error> {
-        let wire = |e: reqwest::Error| Error::Wire {
+        let fault = |e: reqwest::Error| Error::Transport {
             url: request.url.clone(),
             cause: e.to_string(),
         };
-        let answer = self.prepared(request).send().await.map_err(wire)?;
+        let answer = self.prepared(request).send().await.map_err(fault)?;
         let status = answer.status().as_u16();
-        let body = answer.bytes().await.map_err(wire)?;
+        let body = answer.bytes().await.map_err(fault)?;
         Ok((status, body.to_vec()))
     }
 
@@ -238,7 +238,7 @@ impl Http {
         let call = self.prepared(request);
         let fault = |e: reqwest::Error| {
             (
-                Error::Wire {
+                Error::Transport {
                     url: request.url.clone(),
                     cause: e.to_string(),
                 },
