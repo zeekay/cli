@@ -9,6 +9,9 @@
 # exactly, so the next version needs a new decision. It holds only if the suite
 # passes with that test excluded and the test still fails on its own; a waiver
 # for a test that passes fails the release. Every use is printed in the log and
-# added to the release notes.
+# added to the release notes from the entry committed at the released commit.
+#
+# Only the drift gate can be waived, and only while what it finds equals
+# release-waivers.findings line for line (`driftgate --findings` writes it).
 #
 # No entry below this line means nothing is waived.
