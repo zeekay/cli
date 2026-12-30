@@ -2,6 +2,7 @@
 //! tunnel, and when it was last restarted.
 
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -18,6 +19,17 @@ pub(crate) const RESTART_WAIT: Duration = SUPERVISOR_GRACE.saturating_add(SUPERV
 /// How long a run waits for its share before it says why.
 const SAY_AFTER: Duration = Duration::from_secs(1);
 
+/// Options for a file that is its owner's alone.
+fn private() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts
+}
+
 fn stamp_of(port: u16) -> String {
     format!("git-tunnel-{port}.restarted")
 }
@@ -33,7 +45,7 @@ fn lock_file(home: &Path, port: u16) -> Result<File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    OpenOptions::new()
+    private()
         .create(true)
         .truncate(false)
         .read(true)
@@ -99,7 +111,13 @@ pub(super) fn stamp(home: &Path, name: &str) -> Result<()> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    std::fs::write(&path, now.to_string()).with_context(|| format!("writing {}", path.display()))
+    private()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(now.to_string().as_bytes()))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// How long ago `name` was stamped.
@@ -156,5 +174,17 @@ mod tests {
         let waited = std::cell::Cell::new(false);
         share(home.path(), 2224, || waited.set(true)).await.unwrap();
         assert!(waited.get());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_and_state_files_are_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        claim(home.path(), 2224).unwrap();
+        for name in ["git-tunnel-2224.lock", "git-tunnel-2224.restarted"] {
+            let meta = std::fs::metadata(run_file(home.path(), name)).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name}");
+        }
     }
 }
