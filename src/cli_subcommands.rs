@@ -646,6 +646,7 @@ pub(crate) enum NetworkCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Join the `hanzo` org OSS/free-tier compute mesh (`trustTier=community`, `workloadTier=oss-free`) with a signed ML-DSA-65 admission envelope, or attach an admin-owned production `hanzod` node (`admin` org owner only)
     Join {
         network: Option<String>,
         #[arg(long = "class", value_name = "CLASS")]
@@ -716,6 +717,7 @@ pub(crate) enum ContributeCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum ValidateCommands {
+    /// Start validating on mainnet/testnet/devnet (`admin` org owner only) or local sandbox
     Start {
         network: Option<String>,
         #[arg(long, default_value_t = 500)]
@@ -723,14 +725,17 @@ pub(crate) enum ValidateCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Stop local validator participation
     Stop {
         #[arg(long)]
         json: bool,
     },
+    /// Show local validator status
     Status {
         #[arg(long)]
         json: bool,
     },
+    /// Stake validator collateral on mainnet/testnet/devnet (`admin` org owner only) or local sandbox
     Stake {
         #[arg(long)]
         amount: String,

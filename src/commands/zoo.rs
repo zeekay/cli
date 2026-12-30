@@ -132,17 +132,8 @@ fn is_not_found(err: &ClientError) -> bool {
     matches!(err, ClientError::Api { status: 404, .. })
 }
 
-fn encode_seg(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.trim().bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+fn validate_zoo_segment(s: &str) -> Result<String> {
+    hanzo_client::zoo::validate_zoo_segment(s).map_err(|e| anyhow!("{e}"))
 }
 
 fn emit<T: Serialize>(
@@ -558,7 +549,8 @@ async fn execute_open_surface(
             emit(&view, as_json, zoo_open_render::render_lineage, out)?;
         }
         ZooCommand::Artifacts { id } => {
-            let path = format!("/v1/zoo/models/{}/artifacts", encode_seg(&id));
+            let safe_id = validate_zoo_segment(&id)?;
+            let path = format!("/v1/zoo/models/{safe_id}/artifacts");
             let query = ResourceQuery {
                 org: org.clone(),
                 include_private,
@@ -635,7 +627,7 @@ async fn execute_open_surface(
         ZooCommand::Receipts(r) => {
             let r = *r;
             let path = match &r.id {
-                Some(rid) => format!("/v1/zoo/receipts/{}", encode_seg(rid)),
+                Some(rid) => format!("/v1/zoo/receipts/{}", validate_zoo_segment(rid)?),
                 None => "/v1/zoo/receipts".to_string(),
             };
             let query = ResourceQuery {
@@ -1311,7 +1303,7 @@ async fn exec_resource(
     out: &mut impl Write,
 ) -> Result<()> {
     let path = match id {
-        Some(item_id) => format!("{base_path}/{}", encode_seg(item_id)),
+        Some(item_id) => format!("{base_path}/{}", validate_zoo_segment(item_id)?),
         None => base_path.to_string(),
     };
     let target = format!("GET {path}");
@@ -1426,4 +1418,99 @@ pub(crate) async fn stream_to_writer(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod path_security_tests {
+    use super::*;
+    use crate::commands::zoo_types::{ZooDomainListArgs, ZooReceiptsArgs};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn zoo_cli_rejects_dot_segment_and_traversal_ids_before_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let client = ZooClient::new().base(format!("http://{addr}"));
+
+        for bad_id in [".", "..", "../../admin", "a/b", "a\\b", "a%2fb", "a?b", "a#b", ""] {
+            let mut buf = Vec::new();
+            let show_args = ZooArgs {
+                json: true,
+                zoo_org: None,
+                include_private: false,
+                command: Some(ZooCommand::Show {
+                    id: bad_id.to_string(),
+                }),
+            };
+            assert!(
+                execute(&client, show_args, &mut buf).await.is_err(),
+                "zoo show {bad_id:?} must fail closed"
+            );
+
+            let art_args = ZooArgs {
+                json: true,
+                zoo_org: None,
+                include_private: false,
+                command: Some(ZooCommand::Artifacts {
+                    id: bad_id.to_string(),
+                }),
+            };
+            assert!(
+                execute(&client, art_args, &mut buf).await.is_err(),
+                "zoo artifacts {bad_id:?} must fail closed"
+            );
+
+            let rcpt_args = ZooArgs {
+                json: true,
+                zoo_org: None,
+                include_private: false,
+                command: Some(ZooCommand::Receipts(Box::new(ZooReceiptsArgs {
+                    id: Some(bad_id.to_string()),
+                    species: None,
+                    family: None,
+                    confirmed: None,
+                    limit: None,
+                }))),
+            };
+            assert!(
+                execute(&client, rcpt_args, &mut buf).await.is_err(),
+                "zoo receipts {bad_id:?} must fail closed"
+            );
+
+            let hyp_args = ZooArgs {
+                json: true,
+                zoo_org: None,
+                include_private: false,
+                command: Some(ZooCommand::Hypotheses(Box::new(ZooDomainListArgs {
+                    id: Some(bad_id.to_string()),
+                    status: None,
+                    domain: None,
+                    query: None,
+                    limit: None,
+                    cursor: None,
+                }))),
+            };
+            assert!(
+                execute(&client, hyp_args, &mut buf).await.is_err(),
+                "zoo hypotheses {bad_id:?} must fail closed"
+            );
+        }
+
+        srv.abort();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "zero HTTP requests may be issued for dot-segment or traversal IDs"
+        );
+    }
 }

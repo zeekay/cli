@@ -251,7 +251,8 @@ impl<T: Transport> ZooClient<T> {
 
     /// `GET /v1/zoo/families/{family}`
     pub async fn family(&self, family: &str, scope: &ScopeQuery) -> Result<FamilyDetailOut, Error> {
-        let path = format!("/v1/zoo/families/{}", encode_segment(family));
+        let family = validate_zoo_segment(family)?;
+        let path = format!("/v1/zoo/families/{family}");
         let pairs = self.scope_pairs(scope);
         self.get_json(&path, &pairs, scope.org.as_deref()).await
     }
@@ -263,11 +264,9 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         scope: &ScopeQuery,
     ) -> Result<GenerationDetailOut, Error> {
-        let path = format!(
-            "/v1/zoo/families/{}/generations/{}",
-            encode_segment(family),
-            encode_segment(gen)
-        );
+        let family = validate_zoo_segment(family)?;
+        let gen = validate_zoo_segment(gen)?;
+        let path = format!("/v1/zoo/families/{family}/generations/{gen}");
         let pairs = self.scope_pairs(scope);
         self.get_json(&path, &pairs, scope.org.as_deref()).await
     }
@@ -303,14 +302,16 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         scope: &ScopeQuery,
     ) -> Result<FrontierGenerationDetailOut, Error> {
-        let path = format!("/v1/zoo/generations/{}", encode_segment(gen));
+        let gen = validate_zoo_segment(gen)?;
+        let path = format!("/v1/zoo/generations/{gen}");
         let pairs = self.scope_pairs(scope);
         self.get_json(&path, &pairs, scope.org.as_deref()).await
     }
 
     /// `GET /v1/zoo/specimens/{id}`
     pub async fn specimen(&self, id: &str, scope: &ScopeQuery) -> Result<ZooSpecimenOut, Error> {
-        let path = format!("/v1/zoo/specimens/{}", encode_segment(id));
+        let id = validate_zoo_segment(id)?;
+        let path = format!("/v1/zoo/specimens/{id}");
         let pairs = self.scope_pairs(scope);
         self.get_json(&path, &pairs, scope.org.as_deref()).await
     }
@@ -321,7 +322,8 @@ impl<T: Transport> ZooClient<T> {
         id: &str,
         scope: &ScopeQuery,
     ) -> Result<ZooAncestorsOut, Error> {
-        let path = format!("/v1/zoo/specimens/{}/ancestors", encode_segment(id));
+        let id = validate_zoo_segment(id)?;
+        let path = format!("/v1/zoo/specimens/{id}/ancestors");
         let pairs = self.scope_pairs(scope);
         self.get_json(&path, &pairs, scope.org.as_deref()).await
     }
@@ -333,7 +335,8 @@ impl<T: Transport> ZooClient<T> {
         relation: Option<&str>,
         scope: &ScopeQuery,
     ) -> Result<ZooDescendantsOut, Error> {
-        let path = format!("/v1/zoo/specimens/{}/descendants", encode_segment(id));
+        let id = validate_zoo_segment(id)?;
+        let path = format!("/v1/zoo/specimens/{id}/descendants");
         let mut pairs = self.scope_pairs(scope);
         push_opt(&mut pairs, "relation", relation);
         self.get_json(&path, &pairs, scope.org.as_deref()).await
@@ -360,6 +363,7 @@ impl<T: Transport> ZooClient<T> {
         path: &str,
         query: &ResourceQuery,
     ) -> Result<Value, Error> {
+        let path = validate_zoo_resource_path(path)?;
         let mut pairs = Vec::new();
         push_opt(&mut pairs, "q", query.q.as_deref());
         push_opt(&mut pairs, "status", query.status.as_deref());
@@ -401,7 +405,8 @@ impl<T: Transport> ZooClient<T> {
 
     /// `GET /v1/zoo/models/{id}`
     pub async fn model(&self, id: &str, scope: &ScopeQuery) -> Result<ModelDetailOut, Error> {
-        let path = format!("/v1/zoo/models/{}", encode_segment(id));
+        let id = validate_zoo_segment(id)?;
+        let path = format!("/v1/zoo/models/{id}");
         let pairs = self.scope_pairs(scope);
         self.get_json(&path, &pairs, scope.org.as_deref()).await
     }
@@ -466,7 +471,8 @@ impl<T: Transport> ZooClient<T> {
         id: &str,
         scope: &ScopeQuery,
     ) -> Result<CommonsArtifact, Error> {
-        let path = format!("/v1/zoo/commons/{}", encode_segment(id));
+        let id = validate_zoo_segment(id)?;
+        let path = format!("/v1/zoo/commons/{id}");
         let pairs = self.scope_pairs(scope);
         self.get_json(&path, &pairs, scope.org.as_deref()).await
     }
@@ -491,7 +497,8 @@ impl<T: Transport> ZooClient<T> {
 
     /// `GET /v1/zoo/memory-banks/{id}`
     pub async fn memory_bank(&self, id: &str, scope: &ScopeQuery) -> Result<MemoryBank, Error> {
-        let path = format!("/v1/zoo/memory-banks/{}", encode_segment(id));
+        let id = validate_zoo_segment(id)?;
+        let path = format!("/v1/zoo/memory-banks/{id}");
         let pairs = self.scope_pairs(scope);
         self.get_json(&path, &pairs, scope.org.as_deref()).await
     }
@@ -533,11 +540,9 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         req: &UpdateGenerationRequest,
     ) -> Result<GenerationDetailOut, Error> {
-        let path = format!(
-            "/v1/zoo/families/{}/generations/{}",
-            encode_segment(family),
-            encode_segment(gen)
-        );
+        let family = validate_zoo_segment(family)?;
+        let gen = validate_zoo_segment(gen)?;
+        let path = format!("/v1/zoo/families/{family}/generations/{gen}");
         let mut payload = req.clone();
         if payload.org.is_none() {
             payload.org = self.org.clone();
@@ -570,11 +575,9 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         req: &PostUpdateRequest,
     ) -> Result<PostUpdateOut, Error> {
-        let path = format!(
-            "/v1/zoo/families/{}/generations/{}/updates",
-            encode_segment(family),
-            encode_segment(gen)
-        );
+        let family = validate_zoo_segment(family)?;
+        let gen = validate_zoo_segment(gen)?;
+        let path = format!("/v1/zoo/families/{family}/generations/{gen}/updates");
         let mut payload = req.clone();
         if payload.org.is_none() {
             payload.org = self.org.clone();
@@ -594,11 +597,9 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         req: &ClaimLeaseRequest,
     ) -> Result<LeaseOut, Error> {
-        let path = format!(
-            "/v1/zoo/families/{}/generations/{}/claim",
-            encode_segment(family),
-            encode_segment(gen)
-        );
+        let family = validate_zoo_segment(family)?;
+        let gen = validate_zoo_segment(gen)?;
+        let path = format!("/v1/zoo/families/{family}/generations/{gen}/claim");
         let mut payload = req.clone();
         if payload.org.is_none() {
             payload.org = self.org.clone();
@@ -618,11 +619,9 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         req: &RenewLeaseRequest,
     ) -> Result<LeaseOut, Error> {
-        let path = format!(
-            "/v1/zoo/families/{}/generations/{}/renew",
-            encode_segment(family),
-            encode_segment(gen)
-        );
+        let family = validate_zoo_segment(family)?;
+        let gen = validate_zoo_segment(gen)?;
+        let path = format!("/v1/zoo/families/{family}/generations/{gen}/renew");
         let mut payload = req.clone();
         if payload.org.is_none() {
             payload.org = self.org.clone();
@@ -642,11 +641,9 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         req: &ReleaseLeaseRequest,
     ) -> Result<LeaseOut, Error> {
-        let path = format!(
-            "/v1/zoo/families/{}/generations/{}/release",
-            encode_segment(family),
-            encode_segment(gen)
-        );
+        let family = validate_zoo_segment(family)?;
+        let gen = validate_zoo_segment(gen)?;
+        let path = format!("/v1/zoo/families/{family}/generations/{gen}/release");
         let mut payload = req.clone();
         if payload.org.is_none() {
             payload.org = self.org.clone();
@@ -666,11 +663,9 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         req: &RecordAuditRequest,
     ) -> Result<AuditOut, Error> {
-        let path = format!(
-            "/v1/zoo/families/{}/generations/{}/audits",
-            encode_segment(family),
-            encode_segment(gen)
-        );
+        let family = validate_zoo_segment(family)?;
+        let gen = validate_zoo_segment(gen)?;
+        let path = format!("/v1/zoo/families/{family}/generations/{gen}/audits");
         let mut payload = req.clone();
         if payload.org.is_none() {
             payload.org = self.org.clone();
@@ -690,11 +685,9 @@ impl<T: Transport> ZooClient<T> {
         gen: &str,
         req: &ConfirmAuditRequest,
     ) -> Result<AuditOut, Error> {
-        let path = format!(
-            "/v1/zoo/families/{}/generations/{}/confirm",
-            encode_segment(family),
-            encode_segment(gen)
-        );
+        let family = validate_zoo_segment(family)?;
+        let gen = validate_zoo_segment(gen)?;
+        let path = format!("/v1/zoo/families/{family}/generations/{gen}/confirm");
         let mut payload = req.clone();
         if payload.org.is_none() {
             payload.org = self.org.clone();
@@ -802,9 +795,82 @@ fn push_opt(pairs: &mut Vec<(&'static str, String)>, key: &'static str, val: Opt
     }
 }
 
-fn encode_segment(s: &str) -> String {
+/// Strictly validate and percent-encode a single `/v1/zoo/*` URL path segment.
+///
+/// Rejects empty strings, dot-segments (`.` and `..`), path/URI delimiters
+/// (`/`, `\`, `%`, `?`, `#`), and ASCII control characters fail-closed before
+/// any URL is constructed or HTTP request is sent.
+pub fn validate_zoo_segment(raw: &str) -> Result<String, Error> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(Error::Wire {
+            url: format!("invalid zoo path segment {raw:?}"),
+            cause: "path segment must not contain ASCII control characters".to_string(),
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\', '%', '?', '#'])
+    {
+        return Err(Error::Wire {
+            url: format!("invalid zoo path segment {raw:?}"),
+            cause: "path segment must be non-empty and must not be '.', '..' or contain '/', '\\', '%', '?', or '#'".to_string(),
+        });
+    }
+    Ok(percent_encode_unreserved(trimmed))
+}
+
+/// Strictly validate a `/v1/zoo/*` resource path passed to [`ZooClient::resource_get`].
+///
+/// Requires `path == "/v1/zoo"` or `path.starts_with("/v1/zoo/")` and rejects
+/// dot-segments (`..` or `.`), empty segments (`//`), `\`, `?`, `#`,
+/// percent-encoded traversal (`%2e`, `%2f`, `%5c`), and ASCII control chars.
+pub fn validate_zoo_resource_path(path: &str) -> Result<&str, Error> {
+    if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(Error::Wire {
+            url: path.to_string(),
+            cause: "zoo resource path must not contain ASCII control characters".to_string(),
+        });
+    }
+    if path != "/v1/zoo" && !path.starts_with("/v1/zoo/") {
+        return Err(Error::Wire {
+            url: path.to_string(),
+            cause: "zoo resource path must be '/v1/zoo' or start with '/v1/zoo/'".to_string(),
+        });
+    }
+    if path.contains("..") || path.contains(['\\', '?', '#']) {
+        return Err(Error::Wire {
+            url: path.to_string(),
+            cause: "zoo resource path must not contain '..', '\\', '?', or '#'".to_string(),
+        });
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return Err(Error::Wire {
+            url: path.to_string(),
+            cause: "zoo resource path must not contain encoded traversal sequences (%2e/%2f/%5c)"
+                .to_string(),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/v1/zoo/") {
+        if rest.is_empty()
+            || rest
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(Error::Wire {
+                url: path.to_string(),
+                cause: "zoo resource path contains empty or dot path segments".to_string(),
+            });
+        }
+    }
+    Ok(path)
+}
+
+fn percent_encode_unreserved(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for b in s.trim().bytes() {
+    for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 out.push(b as char)
@@ -816,7 +882,7 @@ fn encode_segment(s: &str) -> String {
 }
 
 fn encode_query(s: &str) -> String {
-    encode_segment(s)
+    percent_encode_unreserved(s.trim())
 }
 
 #[cfg(test)]
@@ -1094,5 +1160,104 @@ mod tests {
         assert_eq!(received[0].seq, 41);
         assert_eq!(received[1].event, "status_update");
         assert_eq!(received[1].seq, 42);
+    }
+
+    #[tokio::test]
+    async fn zoo_client_rejects_path_traversal_and_non_zoo_paths_before_http() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Default)]
+        struct CountingTransport(Arc<AtomicUsize>);
+
+        impl Transport for CountingTransport {
+            async fn send(&self, _req: Request) -> Result<crate::Reply, Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                panic!("transport must not be called for invalid zoo path/segment");
+            }
+        }
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let client = ZooClient::over(CountingTransport(Arc::clone(&counter)), "https://api.hanzo.ai");
+        let scope = ScopeQuery::public();
+
+        for bad_seg in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../../admin",
+            "foo/bar",
+            "foo\\bar",
+            "foo%2fbar",
+            "foo?x=1",
+            "foo#frag",
+            "bad\nid",
+            "bad\0id",
+        ] {
+            assert!(
+                validate_zoo_segment(bad_seg).is_err(),
+                "segment {bad_seg:?} must be rejected"
+            );
+            assert!(
+                client.model(bad_seg, &scope).await.is_err(),
+                "model({bad_seg:?}) must fail closed"
+            );
+            assert!(
+                client.specimen(bad_seg, &scope).await.is_err(),
+                "specimen({bad_seg:?}) must fail closed"
+            );
+            assert!(
+                client.family(bad_seg, &scope).await.is_err(),
+                "family({bad_seg:?}) must fail closed"
+            );
+        }
+
+        // Legitimate versioned/dotted IDs remain accepted.
+        assert_eq!(validate_zoo_segment("zen-7.0").unwrap(), "zen-7.0");
+        assert_eq!(validate_zoo_segment("v1.2.3_rc1").unwrap(), "v1.2.3_rc1");
+
+        // `resource_get` must enforce `/v1/zoo` prefix and block traversal/smuggling.
+        for bad_path in [
+            "",
+            "/",
+            "/v1/admin/users",
+            "/v1/zoo-evil",
+            "/v1/zoo/..",
+            "/v1/zoo/../admin",
+            "/v1/zoo/models/../../admin",
+            "/v1/zoo/models/./zen7",
+            "/v1/zoo/models//zen7",
+            "/v1/zoo/models/",
+            "/v1/zoo/models/%2e%2e/admin",
+            "/v1/zoo/models/%2E%2E/admin",
+            "/v1/zoo/models/a%2fb",
+            "/v1/zoo/models/a\\b",
+            "/v1/zoo/models/zen7?admin=1",
+            "/v1/zoo/models/zen7#frag",
+            "/v1/zoo/models/zen7\r\nX-Injected: 1",
+        ] {
+            assert!(
+                validate_zoo_resource_path(bad_path).is_err(),
+                "resource path {bad_path:?} must be rejected"
+            );
+            assert!(
+                client
+                    .resource_get(bad_path, &ResourceQuery::default())
+                    .await
+                    .is_err(),
+                "resource_get({bad_path:?}) must fail closed"
+            );
+        }
+
+        assert_eq!(validate_zoo_resource_path("/v1/zoo").unwrap(), "/v1/zoo");
+        assert_eq!(
+            validate_zoo_resource_path("/v1/zoo/models/zen-7.0/artifacts").unwrap(),
+            "/v1/zoo/models/zen-7.0/artifacts"
+        );
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "zero HTTP requests may be issued for rejected paths or segments"
+        );
     }
 }

@@ -260,7 +260,7 @@ pub(crate) enum CloudCommands {
         #[command(subcommand)]
         command: Option<ContributeCommands>,
     },
-    /// Join a Hanzo decentralized cloud network with a signed Ed25519 admission envelope
+    /// Join the `hanzo` org OSS/free-tier compute mesh (`trustTier=community`, `workloadTier=oss-free`) with a signed ML-DSA-65 admission envelope, or attach an admin-owned production `hanzod` node (`admin` org owner only)
     Join {
         network: Option<String>,
         #[arg(long = "class", value_name = "CLASS")]
@@ -282,17 +282,17 @@ pub(crate) enum CloudCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Participate as a blockchain validator (`start`, `stop`, `status`, `stake`)
+    /// Participate as a production `hanzod` blockchain validator (`start`, `stop`, `status`, `stake`; `admin` org owner only on mainnet/testnet/devnet)
     Validate {
         #[command(subcommand)]
         command: ValidateCommands,
     },
-    /// Mine AI inference and compute workloads via `hanzod`
+    /// Mine OSS/free-tier AI inference and compute workloads via `hanzod`
     Mine {
         #[command(subcommand)]
         command: MineCommands,
     },
-    /// Generate, verify, and inspect Ed25519-signed verifiable workload receipts & proofs
+    /// Generate, verify, and inspect ML-DSA-65-signed verifiable workload receipts & proofs
     Prove {
         #[command(subcommand)]
         command: ProofCommands,
