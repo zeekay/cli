@@ -996,9 +996,37 @@ fn upgrade_is_a_top_level_command() {
             .into_iter()
             .chain(tools.iter().copied());
         match Cli::try_parse_from(line).unwrap().command {
-            Some(Commands::Upgrade { tools: got }) => assert_eq!(got, tools),
+            Some(Commands::Upgrade { tools: got, .. }) => assert_eq!(got, tools),
             _ => panic!("not the upgrade command: {tools:?}"),
         }
+    }
+    match Cli::try_parse_from([
+        "hanzo",
+        "upgrade",
+        "--check",
+        "--release-url",
+        "https://hanzo.sh/releases",
+        "--force",
+        "--allow-downgrade",
+        "hanzo",
+    ])
+    .unwrap()
+    .command
+    {
+        Some(Commands::Upgrade {
+            tools,
+            check,
+            release_url,
+            force,
+            allow_downgrade,
+        }) => {
+            assert_eq!(tools, vec!["hanzo"]);
+            assert!(check);
+            assert_eq!(release_url.as_deref(), Some("https://hanzo.sh/releases"));
+            assert!(force);
+            assert!(allow_downgrade);
+        }
+        _ => panic!("not the upgrade command with flags"),
     }
     let command = Cli::try_parse_from(["hanzo", "upgrade"])
         .unwrap()

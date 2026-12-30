@@ -260,7 +260,24 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             )
             .await?;
         }
-        Commands::Upgrade { tools } => commands::upgrade::run(tools).await?,
+        Commands::Upgrade {
+            tools,
+            check,
+            release_url,
+            force,
+            allow_downgrade,
+        } => {
+            commands::upgrade::run(
+                tools,
+                commands::upgrade::Options {
+                    check,
+                    release_url,
+                    force,
+                    allow_downgrade,
+                },
+            )
+            .await?
+        }
         Commands::Doctor {
             verify,
             offline,

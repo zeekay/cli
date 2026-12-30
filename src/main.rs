@@ -334,8 +334,22 @@ enum Commands {
         command: Option<ContributeCommands>,
     },
 
-    /// Upgrade every Hanzo tool (`hanzo`, `mcp`, `zt`) to its current release
-    Upgrade { tools: Vec<String> },
+    /// Upgrade every Hanzo tool (`hanzo`, `mcp`, `zt`, `node`, `cloud`) to its current release, or audit versions with `--check`
+    Upgrade {
+        tools: Vec<String>,
+        /// Read-only audit: compare installed Hanzo binaries against latest published versions with zero mutations
+        #[arg(long)]
+        check: bool,
+        /// Override the Factory-native release base URL (`https://...` or `none` to skip directly to GitHub)
+        #[arg(long, env = "HANZO_RELEASE_BASE_URL", value_name = "URL")]
+        release_url: Option<String>,
+        /// Re-download and reinstall even when already at the latest version
+        #[arg(long)]
+        force: bool,
+        /// Allow downgrading an installed binary that is newer than the published release
+        #[arg(long)]
+        allow_downgrade: bool,
+    },
 
     /// Check auth, devices, GPU, models, runtimes, endpoints, project, and permissions (`--fix`, `--json`)
     Doctor {
