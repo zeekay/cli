@@ -1362,7 +1362,7 @@ impl App {
                 (
                     "Cluster Pulse",
                     format!(
-                        "Cluster:     {} ({})\nNodes:       {}/{} Ready\nPods:        {} total ({} unhealthy)\nAnomalies:   {}\nQuasar 2380: {}\nKine 2379:   {}\nSQL pools:   {} backends\nEmbedded:    {}",
+                        "Cluster:     {} ({})\nNodes:       {}/{} Ready\nPods:        {} total ({} unhealthy)\nAnomalies:   {}\nQuasar 2380: {}\nSQL pools:   {} backends\nEmbedded:    {}",
                         self.kube.context_name,
                         self.kube.server,
                         ready,
@@ -1371,7 +1371,6 @@ impl App {
                         unhealthy,
                         c.anomalies.len(),
                         if c.quasar_port_2380_open { "OPEN" } else { "CLOSED" },
-                        if c.kine_port_2379_open { "OPEN" } else { "CLOSED" },
                         c.postgres_backends,
                         if c.embedded_plugins.is_empty() {
                             "none (legacy external mode)".to_string()
@@ -1432,9 +1431,8 @@ impl App {
             "quorum" => (
                 "Quasar Quorum & Control-Plane Listeners",
                 format!(
-                    "Host:               {}\nKine etcd (:2379):  {}\nQuasar ZAP (:2380): {}\nNodes Ready:        {}/{}\n\nListener ownership is checked read-only; no automatic restarts.",
+                    "Host:               {}\nQuasar ZAP (:2380): {}\nNodes Ready:        {}/{}\n\nListener ownership is checked read-only; no automatic restarts.",
                     c.hostname,
-                    if c.kine_port_2379_open { "OPEN" } else { "CLOSED" },
                     if c.quasar_port_2380_open { "OPEN" } else { "CLOSED" },
                     self.nodes.iter().filter(|n| !n.unhealthy).count(),
                     self.nodes.len(),
