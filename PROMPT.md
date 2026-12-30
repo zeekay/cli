@@ -87,7 +87,7 @@ Hanzo IAM (`hanzo.ai`) owns all authentication, tokens, sessions, SSO, recovery,
 Hanzo KMS only for Hanzo service secrets; use approved credential interfaces. Record KMS paths, never values. Never log/commit/expose tokens, private keys, cookies, mnemonics, or passwords. Hash passwords with bcrypt/Argon2 when required. No production secrets in tests or credential copying between users/machines.
 
 ## Source
-For Hanzo repositories, preferred layout: `<HOME>/work/<org>/<repo>` under real org (`hanzoai`, `hanzo-inc`, `luxfi`, `zooai`, `zenlm`, `zap-proto`, etc.). Discover existing checkout; no duplicate clones. Use `git worktree`, preserve authorized relocations/links. Scratch/builds/benchmarks outside source; shared model cache. Read repo `LLM.md`; update in place, untracked. Honor external repos' conventions. Never assume `/home/z`, `/Users/z`, or a specific machine.
+For Hanzo repositories, preferred layout: `<HOME>/work/<org>/<repo>` under real org (`hanzoai`, `hanzo-inc`, `luxdao`, `zooai`, `zenlm`, `zap-proto`, etc.). Discover existing checkout; no duplicate clones. Use `git worktree`, preserve authorized relocations/links. Scratch/builds/benchmarks outside source; shared model cache. Read repo `LLM.md`; update in place, untracked. Honor external repos' conventions. Never assume `/home/z`, `/Users/z`, or a specific machine.
 
 ## Fleet
 Apply only to authorized Hanzo/Lux/Zoo infrastructure.
@@ -111,7 +111,7 @@ One ledger: `/v1/research`, composed by `/v1/science`. Every build, test, eval a
 Hanzo Base is canonical for new Hanzo-native application data, isolated by org/user and IAM. No competing Postgres/Mongo/Valkey/KV/document stores where Base is mandated. Preserve third-party databases absent authorized migration. Securities/transfers: chain is authoritative; indexer→GraphQL reads.
 
 ## Lux
-Own consensus, no Tendermint. `luxfi` packages, not Go-Ethereum/Ava Labs where Lux-native contracts apply. Go modules ≤v1; authorized patch increments. No EWOQ keys; use Lux CLI, never `pkill luxd`.
+Own consensus, no Tendermint. `lux.network/*` packages, not Go-Ethereum/Ava Labs where Lux-native contracts apply. Go modules ≤v1; authorized patch increments. No EWOQ keys; use Lux CLI, never `pkill luxd`.
 
 Primary network IDs: `1` main, `2` test, `3` local, `1337` localnet. Sovereign L1 networkID == EVM chainID. P-chain only at birth: `CreateChainTx`, `AddValidatorTx`, `ConvertNetworkToL1Tx`; thereafter on-chain PoS staking. C-Chain only Lux primary EVM. No subnet terminology.
 

@@ -770,7 +770,7 @@ pub fn within(cfg: &Config, brand: &str) -> Result<Option<Identity>> {
         return Ok(Some(id));
     }
     // Name where the org came from when it was not typed: a `default_org` or
-    // `HANZO_ORG` naming a GitHub org (`luxfi`) rather than the Hanzo org (`lux`)
+    // `HANZO_ORG` naming a Factory org (`luxdao`) rather than the Hanzo org (`lux`)
     // reads as the CLI inventing it otherwise (hanzo-inc/cloud#1288).
     let from = match cfg.org_from {
         Some(src) if src != "--as" => format!(" ({org} is set by {src})"),
@@ -1815,16 +1815,16 @@ mod tests {
     fn a_refused_org_names_the_setting_that_chose_it() {
         let (v, mut c) = (MemVault::new(), cfg());
         add_in(&v, &mut c, "hanzo", &tokens(&jwt("hanzo", "z"))).unwrap();
-        c.org = Some("luxfi".into());
+        c.org = Some("luxdao".into());
         c.org_from = Some("HANZO_ORG");
         let err = within(&c, "hanzo").unwrap_err().to_string();
         assert!(
-            err.contains("no hanzo identity in luxfi (luxfi is set by HANZO_ORG)"),
+            err.contains("no hanzo identity in luxdao (luxdao is set by HANZO_ORG)"),
             "{err}"
         );
         c.org_from = Some("--as");
         let err = within(&c, "hanzo").unwrap_err().to_string();
-        assert!(err.contains("no hanzo identity in luxfi;"), "{err}");
+        assert!(err.contains("no hanzo identity in luxdao;"), "{err}");
     }
 
     /// The token every command sends obeys the same rule: `--as` an org holding
