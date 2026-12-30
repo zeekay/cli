@@ -13,14 +13,44 @@ use serde_json::Value;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 
+pub(crate) mod pq_tls;
+
 const MAGIC: &[u8; 4] = b"ZAP\0";
 const HEADER: usize = 16;
+const VERSION_1: u16 = 1;
 const VERSION_2: u16 = 2;
+
+/// Native binary ZAP message types carried in `flags >> 8` (`0x82`/`0x83`/`0x84`).
+const MSG_OP_REQUEST: u16 = 0x82;
+const MSG_OP_RESPONSE: u16 = 0x83;
+const MSG_STREAM_FRAME: u16 = 0x84;
+
+const EDGE_FLAG_STREAMING: u32 = 1 << 2;
+const STREAM_FLAG_END: u32 = 1 << 1;
+
+/// Fixed root object layouts (matching `lux.network/zap` / `zap-proto.io/zip`).
+const OP_REQ_OP_ID: usize = 16;
+const OP_REQ_HEADERS: usize = 48;
+const OP_REQ_PAYLOAD: usize = 56;
+const OP_REQ_SLOTS: usize = 64;
+
+const OP_RESP_STATUS: usize = 0;
+const OP_RESP_EDGE_FLAGS: usize = 4;
+const OP_RESP_PAYLOAD: usize = 16;
+const OP_RESP_SLOTS: usize = 24;
+
+const SF_FLAGS: usize = 8;
+const SF_DATA: usize = 24;
+const SF_SLOTS: usize = 32;
+
+/// Maximum inbound/outbound native binary ZAP frame size (64 MiB).
+const MAX_FRAME: u32 = 64 << 20;
 
 /// Pure binary `ZAP\0` v2 RPC frame kinds (`flags >> 8`).
 pub(crate) const FRAME_RPC_REQ: u16 = 0x10;
@@ -587,6 +617,239 @@ fn read_var(f: &[u8], size: usize, slot: usize) -> Result<&[u8]> {
         bail!("field at {start}+{len} runs past {size}-byte frame");
     }
     Ok(&f[start..end])
+}
+
+// ---- Pure Native Binary ZAP (0x82 / 0x83 / 0x84) over Pure-PQ mTLS 1.3 ------
+
+/// Send a pre-encoded Pure Native Binary ZAP `OpRequest (0x82)` frame over a
+/// Strict Pure-PQ mTLS 1.3 (`ML-KEM-1024` + `ML-DSA-65`, empty ALPN) TCP
+/// connection to `addr` and return `(status, response_bytes)`.
+pub(crate) async fn send_pure_pq_frame(
+    addr: &str,
+    bundle: &pq_tls::PurePqTlsBundle,
+    frame: &[u8],
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>)> {
+    let mut tls_stream = pq_tls::connect_pure_pq_tcp(addr, bundle, timeout).await?;
+    tokio::time::timeout(timeout, send_over_stream(&mut tls_stream, frame))
+        .await
+        .with_context(|| format!("timed out exchanging Pure-PQ ZAP frame with {addr}"))?
+}
+
+/// Send one Pure Native Binary ZAP `OpRequest (0x82)` frame over a Strict Pure-PQ
+/// mTLS 1.3 (`ML-KEM-1024` + `ML-DSA-65`, empty ALPN) TCP connection to `addr`
+/// (e.g. `iam.zt:9653` or `cloud.zt:9653`) and return `(status, response_bytes)`.
+pub(crate) async fn send_pure_pq_raw(
+    addr: &str,
+    bundle: &pq_tls::PurePqTlsBundle,
+    method: &str,
+    target: &str,
+    headers: &[(&str, String)],
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>)> {
+    let frame = encode_op_request(method, target, headers, payload);
+    send_pure_pq_frame(addr, bundle, &frame, timeout).await
+}
+
+/// Exchange one `OpRequest (0x82)` -> `OpResponse (0x83)` (+ optional `0x84` stream
+/// chunks) over any async byte stream (Unix socket or Pure-PQ mTLS 1.3 stream).
+pub(crate) async fn send_over_stream<S>(conn: &mut S, frame: &[u8]) -> Result<(u16, Vec<u8>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_frame(conn, frame)
+        .await
+        .context("sending the OpRequest frame")?;
+    let reply = read_frame(conn)
+        .await
+        .context("reading the OpResponse frame")?;
+
+    let (status, edge_flags, first_payload) = decode_op_response(&reply)?;
+    if edge_flags & EDGE_FLAG_STREAMING != 0 {
+        let mut out = first_payload.to_vec();
+        loop {
+            let chunk_frame = read_frame(conn)
+                .await
+                .context("reading native ZAP StreamFrame")?;
+            let (flags, data) = decode_stream_frame(&chunk_frame)?;
+            out.extend_from_slice(data);
+            if flags & STREAM_FLAG_END != 0 {
+                break;
+            }
+        }
+        return Ok((status, out));
+    }
+    Ok((status, first_payload.to_vec()))
+}
+
+async fn write_frame<S: AsyncWrite + Unpin>(conn: &mut S, frame: &[u8]) -> Result<()> {
+    conn.write_all(&(frame.len() as u32).to_be_bytes()).await?;
+    conn.write_all(frame).await?;
+    conn.flush().await?;
+    Ok(())
+}
+
+async fn read_frame<S: AsyncRead + Unpin>(conn: &mut S) -> Result<Vec<u8>> {
+    let mut prefix = [0u8; 4];
+    conn.read_exact(&mut prefix).await?;
+    let n = u32::from_be_bytes(prefix);
+    if n == 0 || n > MAX_FRAME {
+        bail!("invalid native ZAP frame length {n}");
+    }
+    let mut buf = vec![0u8; n as usize];
+    conn.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+fn encode_binary_headers(headers: &[(&str, String)]) -> Vec<u8> {
+    if headers.is_empty() {
+        return Vec::new();
+    }
+    let count = headers.len().min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(2 + count * 32);
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    for (k, v) in headers.iter().take(count) {
+        let kb = k.as_bytes();
+        let vb = v.as_bytes();
+        let kl = kb.len().min(u16::MAX as usize);
+        let vl = vb.len().min(u16::MAX as usize);
+        out.extend_from_slice(&(kl as u16).to_le_bytes());
+        out.extend_from_slice(&kb[..kl]);
+        out.extend_from_slice(&(vl as u16).to_le_bytes());
+        out.extend_from_slice(&vb[..vl]);
+    }
+    out
+}
+
+pub(crate) fn encode_op_request(
+    method: &str,
+    target: &str,
+    headers: &[(&str, String)],
+    payload: &[u8],
+) -> Vec<u8> {
+    let op_id = format!("{method} {target}");
+    let hdr_bytes = encode_binary_headers(headers);
+
+    let mut f =
+        Vec::with_capacity(HEADER + OP_REQ_SLOTS + op_id.len() + hdr_bytes.len() + payload.len());
+    f.extend_from_slice(MAGIC);
+    f.extend_from_slice(&VERSION_2.to_le_bytes());
+    f.extend_from_slice(&(MSG_OP_REQUEST << 8).to_le_bytes());
+    f.extend_from_slice(&(HEADER as u32).to_le_bytes());
+    f.extend_from_slice(&0u32.to_le_bytes());
+
+    let obj = f.len();
+    f.resize(obj + OP_REQ_SLOTS, 0);
+
+    put_var(&mut f, obj + OP_REQ_OP_ID, op_id.as_bytes());
+    put_var(&mut f, obj + OP_REQ_HEADERS, &hdr_bytes);
+    put_var(&mut f, obj + OP_REQ_PAYLOAD, payload);
+
+    let padded = (f.len() + 7) & !7;
+    f.resize(padded, 0);
+    let size = f.len() as u32;
+    f[12..16].copy_from_slice(&size.to_le_bytes());
+    f
+}
+
+fn parse_op_header(f: &[u8], expected_type: u16, min_slots: usize) -> Result<(usize, usize)> {
+    if f.len() < HEADER {
+        bail!("short ZAP v2 frame: {} bytes", f.len());
+    }
+    if &f[0..4] != MAGIC {
+        bail!("not a ZAP frame (bad magic)");
+    }
+    let version = u16::from_le_bytes([f[4], f[5]]);
+    if version != VERSION_1 && version != VERSION_2 {
+        bail!("ZAP wire version {version} is not supported (expected 1 or 2)");
+    }
+    let msg_type = u16::from_le_bytes([f[6], f[7]]) >> 8;
+    if msg_type != expected_type {
+        bail!("unexpected native ZAP frame type {msg_type:#04x}, expected {expected_type:#04x}");
+    }
+    let root = u32::from_le_bytes([f[8], f[9], f[10], f[11]]) as usize;
+    let size = u32::from_le_bytes([f[12], f[13], f[14], f[15]]) as usize;
+    if size < HEADER || size > f.len() {
+        bail!("frame declares {size} bytes but {} arrived", f.len());
+    }
+    if root < HEADER || root + min_slots > size {
+        bail!("root object at {root} ({min_slots} bytes) does not fit in {size} bytes");
+    }
+    Ok((root, size))
+}
+
+/// Zero-copy decode of an `OpResponse (0x83)` frame into `(status, edge_flags, payload)`.
+pub(crate) fn decode_op_response(f: &[u8]) -> Result<(u16, u32, &[u8])> {
+    let (root, size) = parse_op_header(f, MSG_OP_RESPONSE, OP_RESP_SLOTS)?;
+    let status_u32 = u32::from_le_bytes([
+        f[root + OP_RESP_STATUS],
+        f[root + OP_RESP_STATUS + 1],
+        f[root + OP_RESP_STATUS + 2],
+        f[root + OP_RESP_STATUS + 3],
+    ]);
+    let status = u16::try_from(if status_u32 == 0 { 200 } else { status_u32 }).unwrap_or(500);
+    let edge_flags = u32::from_le_bytes([
+        f[root + OP_RESP_EDGE_FLAGS],
+        f[root + OP_RESP_EDGE_FLAGS + 1],
+        f[root + OP_RESP_EDGE_FLAGS + 2],
+        f[root + OP_RESP_EDGE_FLAGS + 3],
+    ]);
+    let payload = read_var(f, size, root + OP_RESP_PAYLOAD)?;
+    Ok((status, edge_flags, payload))
+}
+
+/// Zero-copy decode of a `StreamFrame (0x84)` into `(flags, data)`.
+fn decode_stream_frame(f: &[u8]) -> Result<(u32, &[u8])> {
+    let (root, size) = parse_op_header(f, MSG_STREAM_FRAME, SF_SLOTS)?;
+    let flags = u32::from_le_bytes([
+        f[root + SF_FLAGS],
+        f[root + SF_FLAGS + 1],
+        f[root + SF_FLAGS + 2],
+        f[root + SF_FLAGS + 3],
+    ]);
+    let data = read_var(f, size, root + SF_DATA)?;
+    Ok((flags, data))
+}
+
+#[cfg(test)]
+pub(crate) fn decode_op_request_for_test(
+    f: &[u8],
+) -> Result<(String, Vec<(String, String)>, Vec<u8>)> {
+    let (root, size) = parse_op_header(f, MSG_OP_REQUEST, OP_REQ_SLOTS)?;
+    let op_id = String::from_utf8(read_var(f, size, root + OP_REQ_OP_ID)?.to_vec())
+        .context("op_id UTF-8")?;
+    let hdr_bytes = read_var(f, size, root + OP_REQ_HEADERS)?;
+    let mut headers = Vec::new();
+    if !hdr_bytes.is_empty() {
+        if hdr_bytes.len() < 2 {
+            bail!("truncated binary headers");
+        }
+        let count = u16::from_le_bytes([hdr_bytes[0], hdr_bytes[1]]) as usize;
+        let mut off = 2usize;
+        for _ in 0..count {
+            if off + 2 > hdr_bytes.len() {
+                bail!("truncated header key length");
+            }
+            let kl = u16::from_le_bytes([hdr_bytes[off], hdr_bytes[off + 1]]) as usize;
+            off += 2;
+            if off + kl + 2 > hdr_bytes.len() {
+                bail!("truncated header key");
+            }
+            let k = String::from_utf8(hdr_bytes[off..off + kl].to_vec())?;
+            off += kl;
+            let vl = u16::from_le_bytes([hdr_bytes[off], hdr_bytes[off + 1]]) as usize;
+            off += 2;
+            if off + vl > hdr_bytes.len() {
+                bail!("truncated header value");
+            }
+            let v = String::from_utf8(hdr_bytes[off..off + vl].to_vec())?;
+            off += vl;
+            headers.push((k, v));
+        }
+    }
+    let payload = read_var(f, size, root + OP_REQ_PAYLOAD)?.to_vec();
+    Ok((op_id, headers, payload))
 }
 
 #[cfg(all(test, unix))]

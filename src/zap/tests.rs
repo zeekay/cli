@@ -251,3 +251,124 @@ async fn send_endpoint_roundtrips_over_loopback_tcp() {
     let target = read_var(&req_frame, req_frame.len(), HEADER + REQ_TARGET).unwrap();
     assert_eq!(target, b"/v1/dns/health");
 }
+
+#[test]
+fn pure_pq_tls_bundle_discovery_precedence() {
+    use std::collections::HashMap;
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mk_dir = |name: &str| {
+        let d = tmp.path().join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("tls.crt"), b"cert").unwrap();
+        fs::write(d.join("tls.key"), b"key").unwrap();
+        fs::write(d.join("ca.crt"), b"ca").unwrap();
+        d
+    };
+
+    let d_pq = mk_dir("hanzo-pq");
+    let d_zap = mk_dir("zap-tls");
+    let d_def = mk_dir("etc-default");
+    let home = tmp.path().join("home");
+    let d_home = home.join("local-prod").join("pq-zap-tls");
+    fs::create_dir_all(&d_home).unwrap();
+    fs::write(d_home.join("tls.crt"), b"cert").unwrap();
+    fs::write(d_home.join("tls.key"), b"key").unwrap();
+    fs::write(d_home.join("ca.crt"), b"ca").unwrap();
+
+    // 1. HANZO_PQ_TLS_DIR wins over ZAP_TLS_DIR, default, and home.
+    let mut env = HashMap::new();
+    env.insert(
+        "HANZO_PQ_TLS_DIR".to_string(),
+        d_pq.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "ZAP_TLS_DIR".to_string(),
+        d_zap.to_string_lossy().into_owned(),
+    );
+    let b = pq_tls::discover_pq_tls_bundle_from(|k| env.get(k).cloned(), Some(&home), &d_def)
+        .expect("HANZO_PQ_TLS_DIR bundle");
+    assert_eq!(b.cert_path, d_pq.join("tls.crt"));
+    assert_eq!(b.server_name, pq_tls::DEFAULT_PQ_MESH_SNI);
+
+    // 2. ZAP_TLS_DIR wins when HANZO_PQ_TLS_DIR is absent.
+    env.remove("HANZO_PQ_TLS_DIR");
+    let b = pq_tls::discover_pq_tls_bundle_from(|k| env.get(k).cloned(), Some(&home), &d_def)
+        .expect("ZAP_TLS_DIR bundle");
+    assert_eq!(b.cert_path, d_zap.join("tls.crt"));
+
+    // 3. Default /etc/hanzo/pq-zap-tls wins over ~/local-prod/pq-zap-tls.
+    env.clear();
+    let b = pq_tls::discover_pq_tls_bundle_from(|k| env.get(k).cloned(), Some(&home), &d_def)
+        .expect("default dir bundle");
+    assert_eq!(b.cert_path, d_def.join("tls.crt"));
+
+    // 4. ~/local-prod/pq-zap-tls used when default dir is absent.
+    let missing = tmp.path().join("nonexistent");
+    let b = pq_tls::discover_pq_tls_bundle_from(|k| env.get(k).cloned(), Some(&home), &missing)
+        .expect("home local-prod bundle");
+    assert_eq!(b.cert_path, d_home.join("tls.crt"));
+
+    // 5. None when no bundle exists anywhere.
+    let empty_home = tmp.path().join("empty-home");
+    assert!(pq_tls::discover_pq_tls_bundle_from(
+        |k| env.get(k).cloned(),
+        Some(&empty_home),
+        &missing
+    )
+    .is_none());
+}
+
+#[test]
+fn pure_pq_crypto_provider_pins_mlkem1024_only_and_roundtrips_mldsa65_pkcs8() {
+    use fips204::ml_dsa_65;
+    use fips204::traits::{KeyGen, SerDes};
+
+    let provider = pq_tls::pure_pq_crypto_provider();
+    assert_eq!(provider.kx_groups.len(), 1);
+    assert_eq!(provider.kx_groups[0].name(), rustls::NamedGroup::MLKEM1024);
+
+    // ML-KEM-1024 key exchange roundtrip.
+    let client_kx = provider.kx_groups[0].start().unwrap();
+    let server_done = provider.kx_groups[0]
+        .start_and_complete(client_kx.pub_key())
+        .unwrap();
+    assert_eq!(server_done.group, rustls::NamedGroup::MLKEM1024);
+    let client_ss = client_kx.complete(&server_done.pub_key).unwrap();
+    assert_eq!(client_ss.secret_bytes(), server_done.secret.secret_bytes());
+
+    // Build an RFC 9881 ML-DSA-65 PKCS#8 seed key:
+    // SEQUENCE { INTEGER 0, SEQUENCE { OID 2.16.840.1.101.3.4.3.18 }, OCTET STRING { [0] 32B seed } }
+    let seed = [0x42u8; 32];
+    let (expected_pk, _) = ml_dsa_65::KG::keygen_from_seed(&seed);
+    let mut inner_seed = vec![0x80, 32];
+    inner_seed.extend_from_slice(&seed);
+    let mut pkcs8_body = Vec::new();
+    pkcs8_body.extend_from_slice(&[0x02, 0x01, 0x00]); // version 0
+    pkcs8_body.extend_from_slice(&[
+        0x30, 0x0B, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+    ]); // ML-DSA-65 OID
+    pkcs8_body.push(0x04);
+    pkcs8_body.push(inner_seed.len() as u8);
+    pkcs8_body.extend_from_slice(&inner_seed);
+    let mut pkcs8 = vec![0x30, pkcs8_body.len() as u8];
+    pkcs8.extend_from_slice(&pkcs8_body);
+
+    let parsed = pq_tls::MlDsaPrivateKey::from_pkcs8_der(&pkcs8).unwrap();
+    let msg = b"hanzo-pure-pq-zap-tls13-verify";
+    let sig = parsed.sign_pure(msg).unwrap();
+    assert_eq!(sig.len(), ml_dsa_65::SIG_LEN);
+    let pk_check = pq_tls::MlDsaPublicKey::Dsa65(
+        ml_dsa_65::PublicKey::try_from_bytes(expected_pk.into_bytes()).unwrap(),
+    );
+    assert!(pk_check.verify(msg, &sig));
+
+    // Classical ECDSA P-256 PKCS#8 OID (1.2.840.10045.2.1) MUST be rejected fail-closed.
+    let classical_pkcs8: &[u8] = &[
+        0x30, 0x16, 0x02, 0x01, 0x00, 0x30, 0x09, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02,
+        0x01, 0x04, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+    ];
+    let err = pq_tls::MlDsaPrivateKey::from_pkcs8_der(classical_pkcs8).unwrap_err();
+    assert!(err.to_string().contains("non-ML-DSA"), "{err}");
+}

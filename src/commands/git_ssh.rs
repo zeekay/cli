@@ -1680,6 +1680,9 @@ async fn fresh_signer(
 }
 
 /// What `hanzo auth ssh-cert` does, without a word on stdout: git reads it.
+/// Mints fabric-first over private `.zt` Pure-PQ ZAP (`iam.zt:9653` / `cloud.zt:9653`)
+/// via `mint_ssh_cert`, falling back to public HTTPS only when Pure-PQ certs are
+/// absent or `.zt` is unreachable and `HANZO_ZAP_ONLY` is unset.
 async fn mint_iam_cert() -> Result<()> {
     let mut cfg = Config::load(None)?;
     mint_ssh_cert(

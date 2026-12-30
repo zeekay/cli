@@ -1347,6 +1347,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7fd99930f64d146689264c637b5af2f0233a933bef0d8570e2526bf9e083192d"
 
 [[package]]
+name = "fips204"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9fb5a367b9846933e271a3c2a992930743f82ae5e8cb7faa780715a80fa0b15"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha2",
+ "sha3",
+ "zeroize",
+]
+
+[[package]]
 name = "flatbuffers"
 version = "25.12.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1662,6 +1674,7 @@ dependencies = [
  "dialoguer",
  "dirs",
  "ed25519-dalek",
+ "fips204",
  "flate2",
  "futures-util",
  "hanzo-client",
@@ -1681,6 +1694,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_norway",

@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::iam::{context_switch, login as iam, onboarding, paths, store};
+use crate::zap::{self, pq_tls};
 
 /// `hanzo auth login` — sign in through Hanzo IAM (OIDC) by default, or pass
 /// `--provider <name>` to sign in with another provider (`claude`, `chatgpt`,
@@ -223,6 +224,10 @@ pub struct SshCertResponse {
 const SSH_CONFIG_BEGIN: &str = "# BEGIN HANZO SSH CERT";
 const SSH_CONFIG_END: &str = "# END HANZO SSH CERT";
 const PQ_KEX_ALGORITHM: &str = "mlkem768x25519-sha256";
+/// Default private `.zt` Pure-PQ ZAP IAM endpoints tried before any public HTTPS fallback.
+const DEFAULT_IAM_ZAP_ADDRS: &[&str] = &["iam.zt:9653", "cloud.zt:9653"];
+const DEFAULT_IAM_ZAP_PORT: u16 = 9653;
+const IAM_ZAP_TIMEOUT: Duration = Duration::from_secs(10);
 const ALLOWED_SSH_CERT_KEY_PREFIXES: &[&str] = &[
     "ssh-ed25519 ",
     "sk-ssh-ed25519@openssh.com ",
@@ -260,10 +265,6 @@ pub(crate) async fn mint_ssh_cert(
         bail!("{}", store::expired_token_message(cfg, brand, &id, &tok));
     }
 
-    let origin = resolve_ssh_ca_origin(brand, opts.issuer.as_deref())?;
-    let endpoint = paths::iam_url(&origin, paths::SSH_CERTIFICATE);
-    let token_endpoint = paths::endpoint(&origin, paths::TOKEN);
-
     let key_path = match &opts.key_path {
         Some(p) => p.clone(),
         None => default_ssh_key_path()?,
@@ -278,19 +279,44 @@ pub(crate) async fn mint_ssh_cert(
     let pub_key = ensure_ssh_keypair(&key_path)?;
     let normalized_pub = validate_ssh_public_key(&pub_key)?;
 
-    let bearer = exchange_ssh_cert_bearer(&token_endpoint, &tok.access_token, &opts.audience)
-        .await
-        .unwrap_or_else(|| tok.access_token.clone());
-
-    let resp = request_ssh_certificate(
-        &endpoint,
-        &bearer,
+    // Fabric-first: dial private `.zt` Pure-PQ ZAP (ML-KEM-1024 + ML-DSA-65, empty ALPN,
+    // 0x82/0x83/0x84) BEFORE touching public HTTPS / Cloudflare (`https://hanzo.ai`).
+    let resp = if let Some(zap_resp) = try_iam_over_native_pq_zap(
+        opts.issuer.as_deref(),
+        &tok.access_token,
         &normalized_pub,
         &opts.ttl,
         &opts.audience,
         opts.source_address.as_deref(),
     )
-    .await?;
+    .await?
+    {
+        zap_resp
+    } else {
+        let origin = resolve_ssh_ca_origin(brand, opts.issuer.as_deref())?;
+        if is_zap_only_enabled() && !is_loopback_origin(&origin) {
+            bail!(
+                "HANZO_ZAP_ONLY is enabled: refusing public HTTPS fallback to {origin} \
+                 (configure Pure-PQ certs in HANZO_PQ_TLS_DIR / /etc/hanzo/pq-zap-tls and reach iam.zt:9653)"
+            );
+        }
+        let endpoint = paths::iam_url(&origin, paths::SSH_CERTIFICATE);
+        let token_endpoint = paths::endpoint(&origin, paths::TOKEN);
+
+        let bearer = exchange_ssh_cert_bearer(&token_endpoint, &tok.access_token, &opts.audience)
+            .await
+            .unwrap_or_else(|| tok.access_token.clone());
+
+        request_ssh_certificate(
+            &endpoint,
+            &bearer,
+            &normalized_pub,
+            &opts.ttl,
+            &opts.audience,
+            opts.source_address.as_deref(),
+        )
+        .await?
+    };
 
     write_certificate_atomic(&cert_path, &resp.certificate)?;
     if opts.key_path.is_none() {
@@ -363,15 +389,333 @@ pub async fn ssh_cert(cfg: &mut Config, brand: &str, opts: SshCertOptions) -> Re
 fn resolve_ssh_ca_origin(brand: &str, override_issuer: Option<&str>) -> Result<String> {
     if let Some(raw) = override_issuer {
         let trimmed = paths::trim_server_url(raw.trim());
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("zap-http://") || lower.starts_with("zap+http://") {
+            bail!("legacy zap-http:// is forbidden; use zap+native+pq://");
+        }
         if trimmed.is_empty()
-            || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://127.0.0.1") && !trimmed.starts_with("http://localhost"))
+            || (!trimmed.starts_with("https://")
+                && !trimmed.starts_with("http://127.0.0.1")
+                && !trimmed.starts_with("http://localhost"))
         {
-            bail!("--issuer must be an https:// origin (or http://127.0.0.1 / http://localhost)");
+            bail!("--issuer must be an https:// origin (or zap+native+pq:// / http://127.0.0.1 / http://localhost)");
         }
         return Ok(trimmed.to_string());
     }
     paths::server_url_for_brand(brand)
         .ok_or_else(|| anyhow!("unknown IAM brand {brand:?}; pass --issuer https://hanzo.ai"))
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1") || lower.starts_with("http://localhost")
+}
+
+fn is_zap_only_value(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn is_zap_only_enabled() -> bool {
+    is_zap_only_value(std::env::var("HANZO_ZAP_ONLY").ok().as_deref())
+}
+
+fn is_native_zap_scheme(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    [
+        "zap+native+pq://",
+        "zap+native+pq+zt://",
+        "zap+pq://",
+        "zap+pq+zt://",
+        "zap+purepq://",
+        "zap+purepq+zt://",
+        "zap+native://",
+        "zap+zt://",
+        "zap://",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+}
+
+/// Normalize a Pure-PQ ZAP IAM endpoint (`iam.zt:9653`, `zap+native+pq://iam.zt:9653`,
+/// `cloud.zt`) into `host:port`, rejecting legacy `zap-http://` and HTTP(S) schemes fail-closed.
+fn normalize_iam_zap_addr(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("empty HANZO_IAM_ZAP_ADDR entry");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("zap-http://") || lower.starts_with("zap+http://") {
+        bail!("legacy zap-http:// is forbidden ({trimmed}); use zap+native+pq://");
+    }
+    let rest = if let Some(idx) = trimmed.find("://") {
+        if !is_native_zap_scheme(trimmed) {
+            bail!(
+                "unsupported scheme in HANZO_IAM_ZAP_ADDR ({trimmed}); expected host:port or zap+native+pq://"
+            );
+        }
+        &trimmed[idx + 3..]
+    } else {
+        trimmed
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty() {
+        bail!("missing host in HANZO_IAM_ZAP_ADDR ({trimmed})");
+    }
+    if authority.starts_with('[') {
+        if authority.contains("]:") {
+            return Ok(authority.to_string());
+        }
+        return Ok(format!("{authority}:{DEFAULT_IAM_ZAP_PORT}"));
+    }
+    if authority.contains(':') {
+        Ok(authority.to_string())
+    } else {
+        Ok(format!("{authority}:{DEFAULT_IAM_ZAP_PORT}"))
+    }
+}
+
+/// Resolve ordered IAM Pure-PQ ZAP addresses from `HANZO_IAM_ZAP_ADDR` (comma-separated)
+/// or the canonical `.zt` fabric defaults (`iam.zt:9653`, fallback `cloud.zt:9653`).
+fn discover_iam_zap_addrs_from<F>(env_lookup: F) -> Result<(Vec<String>, bool)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = env_lookup("HANZO_IAM_ZAP_ADDR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let mut addrs = Vec::new();
+            for part in trimmed.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                addrs.push(normalize_iam_zap_addr(p)?);
+            }
+            if !addrs.is_empty() {
+                return Ok((addrs, true));
+            }
+        }
+    }
+    Ok((
+        DEFAULT_IAM_ZAP_ADDRS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        false,
+    ))
+}
+
+/// Build the exact Pure Native Binary ZAP `OpRequest (0x82)` frame for
+/// `POST /v1/iam/ssh/certificate` with `Authorization: Bearer <token>`.
+fn build_ssh_cert_zap_frame(
+    bearer_token: &str,
+    public_key: &str,
+    ttl: &str,
+    audience: &str,
+    source_address: Option<&str>,
+) -> Result<Vec<u8>> {
+    let payload = SshCertRequest {
+        public_key,
+        ttl,
+        audience,
+        source_address,
+    };
+    let body = serde_json::to_vec(&payload).context("encoding SSH certificate request payload")?;
+    let headers = ssh_cert_zap_headers(bearer_token);
+    Ok(zap::encode_op_request(
+        "POST",
+        paths::SSH_CERTIFICATE,
+        &headers,
+        &body,
+    ))
+}
+
+fn ssh_cert_zap_headers(bearer_token: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("Authorization", format!("Bearer {bearer_token}")),
+        ("Accept", "application/json".to_string()),
+        ("Content-Type", "application/json".to_string()),
+        (
+            "User-Agent",
+            format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")),
+        ),
+    ]
+}
+
+async fn exchange_ssh_cert_bearer_over_zap(
+    addr: &str,
+    bundle: &pq_tls::PurePqTlsBundle,
+    subject_token: &str,
+    audience: &str,
+) -> Option<String> {
+    let audience = audience.trim();
+    if audience.is_empty() || token_has_audience(subject_token, audience) {
+        return None;
+    }
+    let client_id = crate::iam::identity::party(subject_token)?;
+    let form_body = reqwest::Url::parse_with_params(
+        "http://iam.zt/",
+        &[
+            ("grant_type", GRANT_TYPE_TOKEN_EXCHANGE),
+            ("client_id", client_id.as_str()),
+            ("subject_token", subject_token),
+            ("subject_token_type", SUBJECT_TOKEN_TYPE_ACCESS),
+            ("audience", audience),
+        ],
+    )
+    .ok()?
+    .query()?
+    .as_bytes()
+    .to_vec();
+    let headers = vec![
+        ("Accept", "application/json".to_string()),
+        (
+            "Content-Type",
+            "application/x-www-form-urlencoded".to_string(),
+        ),
+        (
+            "User-Agent",
+            format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")),
+        ),
+    ];
+    let (status, body) = zap::send_pure_pq_raw(
+        addr,
+        bundle,
+        "POST",
+        paths::TOKEN,
+        &headers,
+        &form_body,
+        IAM_ZAP_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let parsed: TokenExchangeResponse = serde_json::from_slice(&body).ok()?;
+    let tok = parsed.access_token.trim();
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
+}
+
+/// Attempt to mint the IAM SSH user certificate directly over private `.zt`
+/// Strict Pure-PQ mTLS 1.3 (`ML-KEM-1024` + `ML-DSA-65`, empty ALPN) using
+/// `src/zap.rs`'s `0x82`/`0x83`/`0x84` codec BEFORE falling back to public HTTPS.
+///
+/// Returns:
+/// - `Ok(Some(resp))` when Pure-PQ ZAP succeeded.
+/// - `Ok(None)` when Pure-PQ certs are absent (external laptop) or `.zt` is
+///   unreachable AND `HANZO_ZAP_ONLY` is not enabled.
+/// - `Err(_)` on IAM application errors (401/403/503), legacy `zap-http://`,
+///   or fail-closed `HANZO_ZAP_ONLY` rejection.
+async fn try_iam_over_native_pq_zap(
+    override_issuer: Option<&str>,
+    access_token: &str,
+    public_key: &str,
+    ttl: &str,
+    audience: &str,
+    source_address: Option<&str>,
+) -> Result<Option<SshCertResponse>> {
+    let zap_only = is_zap_only_enabled();
+    let bundle = pq_tls::discover_pq_tls_bundle();
+    let (env_addrs, addr_configured) = discover_iam_zap_addrs_from(|k| std::env::var(k).ok())?;
+
+    try_iam_over_native_pq_zap_plan(
+        override_issuer,
+        bundle,
+        env_addrs,
+        addr_configured,
+        zap_only,
+        access_token,
+        public_key,
+        ttl,
+        audience,
+        source_address,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_iam_over_native_pq_zap_plan(
+    override_issuer: Option<&str>,
+    bundle: Option<pq_tls::PurePqTlsBundle>,
+    env_addrs: Vec<String>,
+    addr_configured: bool,
+    zap_only: bool,
+    access_token: &str,
+    public_key: &str,
+    ttl: &str,
+    audience: &str,
+    source_address: Option<&str>,
+) -> Result<Option<SshCertResponse>> {
+    let (addrs, force_zap) = match override_issuer {
+        Some(raw) => {
+            let lower = raw.trim().to_ascii_lowercase();
+            if lower.starts_with("zap-http://") || lower.starts_with("zap+http://") {
+                bail!("legacy zap-http:// is forbidden; use zap+native+pq://");
+            }
+            if is_native_zap_scheme(raw) {
+                (vec![normalize_iam_zap_addr(raw)?], true)
+            } else {
+                // Explicit https:// or loopback http:// issuer requested.
+                if zap_only && !is_loopback_origin(raw) {
+                    bail!("HANZO_ZAP_ONLY is enabled: refusing public HTTPS issuer {raw:?}");
+                }
+                return Ok(None);
+            }
+        }
+        None => (env_addrs, zap_only),
+    };
+
+    let should_try = force_zap || addr_configured || bundle.is_some();
+    if !should_try {
+        return Ok(None);
+    }
+
+    let Some(bundle) = bundle else {
+        if force_zap {
+            bail!(
+                "HANZO_ZAP_ONLY is enabled (or zap+native+pq:// issuer requested), \
+                 refusing public HTTPS fallback: no Pure-PQ TLS bundle found in \
+                 HANZO_PQ_TLS_DIR, ZAP_TLS_DIR, /etc/hanzo/pq-zap-tls, or ~/local-prod/pq-zap-tls"
+            );
+        }
+        return Ok(None);
+    };
+
+    let mut dial_errors = Vec::new();
+    for addr in &addrs {
+        let bearer = exchange_ssh_cert_bearer_over_zap(addr, &bundle, access_token, audience)
+            .await
+            .unwrap_or_else(|| access_token.to_string());
+        let frame = build_ssh_cert_zap_frame(&bearer, public_key, ttl, audience, source_address)?;
+
+        match zap::send_pure_pq_frame(addr, &bundle, &frame, IAM_ZAP_TIMEOUT).await {
+            Ok((status, body)) => {
+                let source = format!("zap+native+pq://{addr}{}", paths::SSH_CERTIFICATE);
+                let parsed = parse_ssh_cert_response(status, &body, &source)?;
+                return Ok(Some(parsed));
+            }
+            Err(err) => {
+                dial_errors.push(format!("{addr}: {err:#}"));
+            }
+        }
+    }
+
+    if force_zap {
+        bail!(
+            "HANZO_ZAP_ONLY is enabled: refusing public HTTPS fallback after Pure-PQ ZAP \
+             IAM dial failed ({})",
+            dial_errors.join("; ")
+        );
+    }
+    Ok(None)
 }
 
 fn user_home_dir() -> Result<PathBuf> {
@@ -425,8 +769,8 @@ fn ensure_ssh_keypair(key_path: &Path) -> Result<String> {
             let err = String::from_utf8_lossy(&out.stderr);
             bail!("ssh-keygen -y failed: {}", err.trim());
         }
-        let pub_text = String::from_utf8(out.stdout)
-            .context("ssh-keygen -y produced non-UTF-8 output")?;
+        let pub_text =
+            String::from_utf8(out.stdout).context("ssh-keygen -y produced non-UTF-8 output")?;
         let trimmed = pub_text.trim();
         fs::write(&pub_path, format!("{trimmed}\n"))
             .with_context(|| format!("writing {}", pub_path.display()))?;
@@ -434,8 +778,7 @@ fn ensure_ssh_keypair(key_path: &Path) -> Result<String> {
     }
 
     if let Some(parent) = key_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -505,9 +848,7 @@ fn token_has_audience(jwt: &str, audience: &str) -> bool {
     };
     match claims.get("aud") {
         Some(serde_json::Value::String(s)) => s == audience,
-        Some(serde_json::Value::Array(arr)) => {
-            arr.iter().any(|v| v.as_str() == Some(audience))
-        }
+        Some(serde_json::Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(audience)),
         _ => false,
     }
 }
@@ -534,7 +875,10 @@ async fn exchange_ssh_cert_bearer(
     let resp = client
         .post(token_endpoint)
         .header(ACCEPT, "application/json")
-        .header(USER_AGENT, format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")))
+        .header(
+            USER_AGENT,
+            format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")),
+        )
         .form(&[
             ("grant_type", GRANT_TYPE_TOKEN_EXCHANGE),
             ("client_id", client_id.as_str()),
@@ -586,7 +930,10 @@ async fn request_ssh_certificate(
             .header(AUTHORIZATION, format!("Bearer {bearer_token}"))
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
-            .header(USER_AGENT, format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")))
+            .header(
+                USER_AGENT,
+                format!("hanzo-cli/{}", env!("CARGO_PKG_VERSION")),
+            )
             .json(&payload)
             .send()
             .await;
@@ -608,9 +955,10 @@ async fn request_ssh_certificate(
         };
 
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.bytes().await.unwrap_or_default();
         if !status.is_success() {
-            let detail = serde_json::from_str::<serde_json::Value>(&body)
+            let body_str = String::from_utf8_lossy(&body);
+            let detail = serde_json::from_slice::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| {
                     v.get("error")
@@ -619,7 +967,7 @@ async fn request_ssh_certificate(
                         .and_then(|s| s.as_str())
                         .map(str::to_string)
                 })
-                .unwrap_or_else(|| body.trim().to_string());
+                .unwrap_or_else(|| body_str.trim().to_string());
             let detail_lc = detail.to_ascii_lowercase();
             // If IAM caps TTL below what was requested, retry once with server default/max.
             if status.as_u16() == 400
@@ -643,24 +991,46 @@ async fn request_ssh_certificate(
                 tokio::time::sleep(delay).await;
                 continue;
             }
-            bail!(
-                "SSH certificate request failed ({}): {}",
-                status.as_u16(),
-                if detail.is_empty() {
-                    status.canonical_reason().unwrap_or("unknown error")
-                } else {
-                    detail.as_str()
-                }
-            );
+            return parse_ssh_cert_response(status.as_u16(), &body, endpoint);
         }
 
-        let parsed: SshCertResponse = serde_json::from_str(&body)
-            .with_context(|| format!("decoding SSH CA response from {endpoint}"))?;
-        if !parsed.certificate.trim().contains("-cert-v01@openssh.com ") {
-            bail!("SSH CA response did not contain a valid OpenSSH certificate");
-        }
-        return Ok(parsed);
+        return parse_ssh_cert_response(status.as_u16(), &body, endpoint);
     }
+}
+
+fn parse_ssh_cert_response(status: u16, body: &[u8], source: &str) -> Result<SshCertResponse> {
+    let body_str = String::from_utf8_lossy(body);
+    if !(200..300).contains(&status) {
+        let detail = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .or_else(|| v.get("msg"))
+                    .or_else(|| v.get("detail"))
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| body_str.trim().to_string());
+        let reason = reqwest::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("unknown error");
+        bail!(
+            "SSH certificate request failed ({status}): {}",
+            if detail.is_empty() {
+                reason
+            } else {
+                detail.as_str()
+            }
+        );
+    }
+
+    let parsed: SshCertResponse = serde_json::from_slice(body)
+        .with_context(|| format!("decoding SSH CA response from {source}"))?;
+    if !parsed.certificate.trim().contains("-cert-v01@openssh.com ") {
+        bail!("SSH CA response did not contain a valid OpenSSH certificate");
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn write_certificate_atomic(cert_path: &Path, certificate: &str) -> Result<()> {
@@ -668,8 +1038,7 @@ pub(crate) fn write_certificate_atomic(cert_path: &Path, certificate: &str) -> R
     static CERT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     if let Some(parent) = cert_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let seq = CERT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = cert_path.with_extension(format!("pub.tmp.{}.{seq}", std::process::id()));
@@ -727,8 +1096,7 @@ Host ssh.hanzo.ai git.zt ssh.*.hanzo\n\
 /// without modifying or clobbering any existing user-defined hosts.
 fn upsert_ssh_config_block(config_path: &Path, key_path: &Path, cert_path: &Path) -> Result<()> {
     if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -745,7 +1113,10 @@ fn upsert_ssh_config_block(config_path: &Path, key_path: &Path, cert_path: &Path
     };
 
     let block = render_ssh_config_block(key_path, cert_path);
-    let updated = match (existing.find(SSH_CONFIG_BEGIN), existing.find(SSH_CONFIG_END)) {
+    let updated = match (
+        existing.find(SSH_CONFIG_BEGIN),
+        existing.find(SSH_CONFIG_END),
+    ) {
         (Some(start), Some(end_marker)) if end_marker >= start => {
             let after_end = end_marker + SSH_CONFIG_END.len();
             let after_end = if existing[after_end..].starts_with("\r\n") {
@@ -817,9 +1188,18 @@ mod tests {
 
     #[test]
     fn validate_ssh_public_key_accepts_ed25519_and_mldsa_rejects_ecdsa_and_private() {
-        assert!(validate_ssh_public_key("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host\n").is_ok());
-        assert!(validate_ssh_public_key("ssh-mldsa-65 AAAAB3NzaC1tbGRzYTY1AAAAITestKey user@host").is_ok());
-        assert!(validate_ssh_public_key("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=").is_err());
+        assert!(validate_ssh_public_key(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host\n"
+        )
+        .is_ok());
+        assert!(
+            validate_ssh_public_key("ssh-mldsa-65 AAAAB3NzaC1tbGRzYTY1AAAAITestKey user@host")
+                .is_ok()
+        );
+        assert!(
+            validate_ssh_public_key("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=")
+                .is_err()
+        );
         assert!(validate_ssh_public_key("-----BEGIN OPENSSH PRIVATE KEY-----\nabc").is_err());
         assert!(validate_ssh_public_key("ssh-ed25519 AAAA\nssh-ed25519 BBBB").is_err());
         assert!(validate_ssh_public_key("").is_err());
@@ -868,7 +1248,10 @@ mod tests {
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             assert!(req.starts_with("POST /v1/iam/ssh/certificate HTTP/1.1"));
-            assert!(req.contains("authorization: Bearer test-iam-jwt") || req.contains("Authorization: Bearer test-iam-jwt"));
+            assert!(
+                req.contains("authorization: Bearer test-iam-jwt")
+                    || req.contains("Authorization: Bearer test-iam-jwt")
+            );
             assert!(req.contains("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"));
             assert!(req.contains("\"audience\":\"hanzo-git\""));
             assert!(req.contains("\"ttl\":\"4h\""));
@@ -897,7 +1280,9 @@ mod tests {
 
         assert_eq!(res.principal, "uuid-alice-123");
         assert_eq!(res.serial, 42);
-        assert!(res.certificate.starts_with("ssh-ed25519-cert-v01@openssh.com "));
+        assert!(res
+            .certificate
+            .starts_with("ssh-ed25519-cert-v01@openssh.com "));
 
         let dir = temp_dir("write");
         let cert_path = dir.join("hanzo_ed25519-cert.pub");
@@ -966,9 +1351,14 @@ mod tests {
             let mut buf = vec![0u8; 8192];
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            assert!(req.starts_with("POST /v1/iam/oauth/token HTTP/1.1"), "{req}");
             assert!(
-                req.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"),
+                req.starts_with("POST /v1/iam/oauth/token HTTP/1.1"),
+                "{req}"
+            );
+            assert!(
+                req.contains(
+                    "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"
+                ),
                 "{req}"
             );
             assert!(req.contains("client_id=admin-cli"), "{req}");
@@ -989,5 +1379,129 @@ mod tests {
             .expect("expected RFC 8693 self-exchange token");
         server.await.unwrap();
         assert_eq!(exchanged, "exchanged-hanzo-git-jwt");
+    }
+
+    #[test]
+    fn discover_iam_zap_addrs_defaults_and_env_override_and_rejects_zap_http() {
+        // Default: iam.zt:9653 first, cloud.zt:9653 fallback.
+        let (defaults, configured) = discover_iam_zap_addrs_from(|_| None).unwrap();
+        assert!(!configured);
+        assert_eq!(defaults, vec!["iam.zt:9653", "cloud.zt:9653"]);
+
+        // Explicit HANZO_IAM_ZAP_ADDR supports zap+native+pq:// and bare hostnames.
+        let (custom, configured) = discover_iam_zap_addrs_from(|k| {
+            (k == "HANZO_IAM_ZAP_ADDR").then(|| "zap+native+pq://iam.zt:9653, cloud.zt".to_string())
+        })
+        .unwrap();
+        assert!(configured);
+        assert_eq!(custom, vec!["iam.zt:9653", "cloud.zt:9653"]);
+
+        // Legacy zap-http:// MUST be rejected fail-closed.
+        let err = discover_iam_zap_addrs_from(|k| {
+            (k == "HANZO_IAM_ZAP_ADDR").then(|| "zap-http://iam.zt:9653".to_string())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("zap-http"), "{err}");
+    }
+
+    #[test]
+    fn build_ssh_cert_zap_frame_encodes_0x82_with_bearer_auth_and_json_body() {
+        let frame = build_ssh_cert_zap_frame(
+            "iam-jwt-bearer-123",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+            "4h",
+            "hanzo-git",
+            Some("10.0.0.0/8"),
+        )
+        .unwrap();
+
+        let (op_id, headers, payload) = zap::decode_op_request_for_test(&frame).unwrap();
+        assert_eq!(op_id, "POST /v1/iam/ssh/certificate");
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "Authorization" && v == "Bearer iam-jwt-bearer-123"),
+            "missing Bearer auth header: {headers:?}"
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "Content-Type" && v == "application/json"),
+            "missing Content-Type header: {headers:?}"
+        );
+        let json: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            json["public_key"],
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"
+        );
+        assert_eq!(json["ttl"], "4h");
+        assert_eq!(json["audience"], "hanzo-git");
+        assert_eq!(json["source_address"], "10.0.0.0/8");
+    }
+
+    #[tokio::test]
+    async fn zap_only_rejects_public_https_fallback_fail_closed() {
+        assert!(is_zap_only_value(Some("1")));
+        assert!(is_zap_only_value(Some("true")));
+        assert!(!is_zap_only_value(Some("0")));
+        assert!(!is_zap_only_value(None));
+
+        // 1. HANZO_ZAP_ONLY=1 with no Pure-PQ certs MUST fail closed (never Ok(None)).
+        let err = try_iam_over_native_pq_zap_plan(
+            None,
+            None,
+            vec!["iam.zt:9653".to_string(), "cloud.zt:9653".to_string()],
+            false,
+            true,
+            "tok",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+            "4h",
+            "hanzo-git",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("HANZO_ZAP_ONLY")
+                && err.to_string().contains("refusing public HTTPS fallback"),
+            "{err}"
+        );
+
+        // 2. HANZO_ZAP_ONLY=1 with explicit https:// issuer MUST also fail closed.
+        let err_https = try_iam_over_native_pq_zap_plan(
+            Some("https://hanzo.ai"),
+            None,
+            vec!["iam.zt:9653".to_string()],
+            false,
+            true,
+            "tok",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+            "4h",
+            "hanzo-git",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_https.to_string().contains("HANZO_ZAP_ONLY"),
+            "{err_https}"
+        );
+
+        // 3. External laptop (no Pure-PQ certs, HANZO_ZAP_ONLY unset) allows public fallback (Ok(None)).
+        let fallback = try_iam_over_native_pq_zap_plan(
+            None,
+            None,
+            vec!["iam.zt:9653".to_string(), "cloud.zt:9653".to_string()],
+            false,
+            false,
+            "tok",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+            "4h",
+            "hanzo-git",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(fallback.is_none());
     }
 }
