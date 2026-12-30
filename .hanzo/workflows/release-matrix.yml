@@ -319,6 +319,8 @@ jobs:
           REPO: ${{ github.repository }}
           S3_ENDPOINT: ${{ vars.HANZO_SITES_S3_ENDPOINT || 'https://s3.hanzo.ai' }}
           S3_BUCKET: ${{ vars.HANZO_SITES_S3_BUCKET || '' }}
+          S3_PREFIX: ${{ vars.HANZO_SITES_S3_PREFIX || 'hanzoai/sh' }}
+          S3_REGION: ${{ vars.HANZO_SITES_S3_REGION || 'us-east-1' }}
           AWS_ACCESS_KEY_ID: ${{ secrets.HANZO_SITES_S3_ACCESS_KEY }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.HANZO_SITES_S3_SECRET_KEY }}
         run: |
@@ -327,9 +329,49 @@ jobs:
             echo "Factory S3 bucket/credentials not configured on this runner; skipping hanzo.sh/releases mirror"
             exit 0
           }
-          command -v aws >/dev/null 2>&1 || { echo "aws cli unavailable; skipping S3 mirror"; exit 0; }
           stage="$(mktemp -d)"
           trap 'rm -rf "$stage"' EXIT
+          S3_EP="${S3_ENDPOINT%/}"
+          S3_KEY_PREFIX="${S3_PREFIX#/}"
+          S3_KEY_PREFIX="${S3_KEY_PREFIX%/}/releases/${REPO}"
+          # Native curl --aws-sigv4 fallback so hanzoai/runner images without awscli2 mirror cleanly.
+          if command -v aws >/dev/null 2>&1; then
+            s3_put() {
+              local src="$1" key="$2" ct="${3:-}" cc="${4:-}"
+              local args=(--endpoint-url "$S3_EP" s3 cp "$src" "s3://${S3_BUCKET}/${key}" --only-show-errors)
+              [ -n "$ct" ] && args+=(--content-type "$ct")
+              [ -n "$cc" ] && args+=(--cache-control "$cc")
+              aws "${args[@]}"
+            }
+            s3_get() {
+              aws --endpoint-url "$S3_EP" s3 cp "s3://${S3_BUCKET}/$1" - 2>/dev/null || true
+            }
+          else
+            curl --help all 2>/dev/null | grep -q -- '--aws-sigv4' || {
+              echo "neither aws cli nor curl --aws-sigv4 available; skipping S3 mirror"
+              exit 0
+            }
+            umask 077
+            printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" > "$stage/curl-s3.cfg"
+            s3_put() {
+              local src="$1" key="$2" ct="${3:-application/octet-stream}" cc="${4:-}"
+              local sha
+              sha="$(sha256sum "$src" | awk '{print $1}')"
+              local args=(-fsS --retry 5 --retry-delay 2 --config "$stage/curl-s3.cfg"
+                --aws-sigv4 "aws:amz:${S3_REGION}:s3"
+                -H "x-amz-content-sha256: ${sha}"
+                -H "Content-Type: ${ct}"
+                -T "$src")
+              [ -n "$cc" ] && args+=(-H "Cache-Control: ${cc}")
+              curl "${args[@]}" "${S3_EP}/${S3_BUCKET}/${key}" >/dev/null
+            }
+            s3_get() {
+              curl -fsS --config "$stage/curl-s3.cfg" \
+                --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
+                -H "x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" \
+                "${S3_EP}/${S3_BUCKET}/$1" 2>/dev/null || true
+            }
+          fi
           for t in linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64; do
             for ext in ".tar.gz" ".tar.gz.sha256"; do
               f="hanzo-${t}${ext}"
@@ -339,16 +381,14 @@ jobs:
             (cd "$stage" && sha256sum -c "hanzo-${t}.tar.gz.sha256")
           done
           (cd "$stage" && LC_ALL=C sha256sum hanzo-*.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
-          prefix="s3://${S3_BUCKET}/hanzo/sh/releases/${REPO}"
           for f in "$stage"/hanzo-*.tar.gz "$stage"/hanzo-*.tar.gz.sha256 "$stage/SHA256SUMS"; do
-            aws --endpoint-url "$S3_ENDPOINT" s3 cp "$f" "$prefix/$TAG/$(basename "$f")" --only-show-errors
+            s3_put "$f" "${S3_KEY_PREFIX}/$TAG/$(basename "$f")"
           done
           if [ -f install.sh ]; then
-            aws --endpoint-url "$S3_ENDPOINT" s3 cp install.sh "$prefix/install.sh" \
-              --cache-control "no-store, no-transform" --content-type "application/x-sh" --only-show-errors
+            s3_put install.sh "${S3_KEY_PREFIX}/install.sh" "application/x-sh" "no-store, no-transform"
           fi
           # Only advance latest.txt when TAG >= existing latest.txt so maintenance tags never roll back latest.
-          cur="$(aws --endpoint-url "$S3_ENDPOINT" s3 cp "$prefix/latest.txt" - 2>/dev/null | head -1 | tr -d '\r\n ' || true)"
+          cur="$(s3_get "${S3_KEY_PREFIX}/latest.txt" | head -1 | tr -d '\r\n ' || true)"
           advance=1
           if [ -n "$cur" ]; then
             cur_v="${cur#v}"; new_v="${TAG#v}"
@@ -357,11 +397,10 @@ jobs:
           fi
           if [ "$advance" = 1 ]; then
             printf '%s\n' "$TAG" > "$stage/latest.txt"
-            aws --endpoint-url "$S3_ENDPOINT" s3 cp "$stage/latest.txt" "$prefix/latest.txt" \
-              --cache-control "no-store, no-transform" --content-type "text/plain" --only-show-errors
-            echo "mirrored $REPO $TAG -> $prefix/$TAG and advanced $prefix/latest.txt (prev=${cur:-none})"
+            s3_put "$stage/latest.txt" "${S3_KEY_PREFIX}/latest.txt" "text/plain" "no-store, no-transform"
+            echo "mirrored $REPO $TAG -> s3://${S3_BUCKET}/${S3_KEY_PREFIX}/$TAG and advanced latest.txt (prev=${cur:-none})"
           else
-            echo "mirrored $REPO $TAG -> $prefix/$TAG (kept newer $prefix/latest.txt=$cur)"
+            echo "mirrored $REPO $TAG -> s3://${S3_BUCKET}/${S3_KEY_PREFIX}/$TAG (kept newer latest.txt=$cur)"
           fi
 
   # PUBLISH TO NPM, and only after the release is out.
