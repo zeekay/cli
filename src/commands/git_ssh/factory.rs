@@ -84,9 +84,18 @@ fn record(home: &Path, port: u16, key: &str, former: &[&str]) -> Result<bool> {
     if updated == existing {
         return Ok(false);
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).context("creating ~/.ssh")?;
-    }
+    replace(&path, updated.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+    Ok(true)
+}
+
+/// Write `bytes` beside `path` and rename over it, so the file is at every moment
+/// either the old one or the new one, with the old one's permissions.
+fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // A known_hosts that is a link stays one: its target is what is replaced.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let staged = dir.join(format!(".known_hosts.{}.new", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
@@ -94,10 +103,18 @@ fn record(home: &Path, port: u16, key: &str, former: &[&str]) -> Result<bool> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(&path)
-        .and_then(|mut f| f.write_all(updated.as_bytes()))
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(true)
+    let written = opts.open(&staged).and_then(|mut file| {
+        file.write_all(bytes)?;
+        if let Ok(old) = std::fs::metadata(&path) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.sync_all()
+    });
+    let done = written.and_then(|()| std::fs::rename(&staged, &path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    done
 }
 
 #[cfg(test)]
@@ -227,5 +244,32 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("revoked"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn known_hosts_is_replaced_whole_and_keeps_every_other_byte() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".ssh/known_hosts");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mine = "# my hosts\r\n\nexample.com ssh-ed25519 AAAA  kept comment\n\t@cert-authority *.corp ssh-rsa BBBB\nlast ssh-ed25519 CCCC";
+        std::fs::write(&path, mine).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // A reader that has the file open keeps a whole file throughout.
+        let mut before = std::fs::File::open(&path).unwrap();
+        assert!(ensure_known_host(home.path(), 2224).unwrap());
+        let mut seen = String::new();
+        before.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, mine);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with(&format!("{mine}\n")), "{after:?}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 }
