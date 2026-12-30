@@ -97,8 +97,10 @@ pub(crate) fn http_status_error(err: &anyhow::Error) -> Option<&HttpStatusError>
 /// page cannot name a top-level group the parser does not accept.
 #[cfg(test)]
 pub(crate) fn mounted(cmd: &Command) -> Vec<&'static str> {
-    let taken: std::collections::HashSet<&str> =
-        cmd.get_subcommands().map(clap::Command::get_name).collect();
+    let taken: std::collections::HashSet<&str> = cmd
+        .get_subcommands()
+        .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+        .collect();
     product_names()
         .into_iter()
         .filter(|p| !taken.contains(p))
@@ -141,8 +143,11 @@ pub fn augment(mut cmd: Command) -> Command {
     let mut cloud_products: Vec<(&'static str, Node)> = Vec::new();
     for product in order {
         let node = tries.remove(product).unwrap_or_default();
-        if cmd.find_subcommand(product).is_some() {
-            cmd = cmd.mut_subcommand(product, |local| absorb_node(local, &node));
+        if let Some(target) = cmd
+            .find_subcommand(product)
+            .map(|c| c.get_name().to_string())
+        {
+            cmd = cmd.mut_subcommand(target, |local| absorb_node(local, &node));
         } else if has_cloud {
             cloud_products.push((product, node));
         } else {
@@ -152,8 +157,11 @@ pub fn augment(mut cmd: Command) -> Command {
     if has_cloud && !cloud_products.is_empty() {
         cmd = cmd.mut_subcommand("cloud", |mut cloud| {
             for (product, node) in cloud_products {
-                if cloud.find_subcommand(product).is_some() {
-                    cloud = cloud.mut_subcommand(product, |local| absorb_node(local, &node));
+                if let Some(target) = cloud
+                    .find_subcommand(product)
+                    .map(|c| c.get_name().to_string())
+                {
+                    cloud = cloud.mut_subcommand(target, |local| absorb_node(local, &node));
                 } else {
                     cloud = cloud.subcommand(build_product_from_node(product, &node));
                 }
@@ -172,12 +180,18 @@ pub fn augment_for_product(mut cmd: Command, product: &str) -> Command {
         return cmd;
     };
     let node = trie(canonical);
-    if cmd.find_subcommand(canonical).is_some() {
-        cmd = cmd.mut_subcommand(canonical, |local| absorb_node(local, &node));
+    if let Some(target) = cmd
+        .find_subcommand(canonical)
+        .map(|c| c.get_name().to_string())
+    {
+        cmd = cmd.mut_subcommand(target, |local| absorb_node(local, &node));
     } else if cmd.find_subcommand("cloud").is_some() {
         cmd = cmd.mut_subcommand("cloud", |cloud| {
-            if cloud.find_subcommand(canonical).is_some() {
-                cloud.mut_subcommand(canonical, |local| absorb_node(local, &node))
+            if let Some(target) = cloud
+                .find_subcommand(canonical)
+                .map(|c| c.get_name().to_string())
+            {
+                cloud.mut_subcommand(target, |local| absorb_node(local, &node))
             } else {
                 cloud.subcommand(build_product_from_node(canonical, &node))
             }
@@ -209,12 +223,21 @@ pub fn augment_for_argv(cmd: Command, argv: &[String], first_non_global: usize) 
         }
         return augment(cmd);
     }
-    let canonical_sub = cmd
+    let candidates: Option<Vec<String>> = cmd
         .get_subcommands()
         .find(|c| c.get_name() == word || c.get_all_aliases().any(|a| a == word))
-        .map(|c| c.get_name().to_string());
-    if let Some(canonical_sub) = canonical_sub {
-        return augment_for_product(cmd, &canonical_sub);
+        .map(|sub| {
+            std::iter::once(sub.get_name())
+                .chain(sub.get_all_aliases())
+                .map(str::to_string)
+                .collect()
+        });
+    if let Some(candidates) = candidates {
+        let mut out = cmd;
+        for cand in candidates {
+            out = augment_for_product(out, &cand);
+        }
+        return out;
     }
     // Lone unknown word: `misspelled()` walks nested generated subcommands to
     // suggest `hanzo cloud <product> <verb>` — build full tree on this typo path.
@@ -226,8 +249,24 @@ pub fn augment_for_argv(cmd: Command, argv: &[String], first_non_global: usize) 
 
 /// Recursively merge a generated trie node into a hand-written local command.
 /// Local terminal subcommands keep their names (including aliases); local groups
-/// descend so generated siblings under the same group remain reachable.
-fn absorb_node(mut local: Command, node: &Node) -> Command {
+/// descend so generated siblings under the same group remain reachable. Any
+/// `global = true` long flags declared on `local` (or its ancestors) are skipped
+/// on absorbed generated leaves so clap never sees duplicate long options.
+fn absorb_node(local: Command, node: &Node) -> Command {
+    absorb_node_with_globals(local, node, &HashSet::new())
+}
+
+fn absorb_node_with_globals(
+    mut local: Command,
+    node: &Node,
+    inherited_globals: &HashSet<String>,
+) -> Command {
+    let mut globals = inherited_globals.clone();
+    for arg in local.get_arguments().filter(|a| a.is_global_set()) {
+        if let Some(long) = arg.get_long() {
+            globals.insert(long.to_string());
+        }
+    }
     let owned: HashSet<String> = local
         .get_subcommands()
         .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
@@ -236,14 +275,14 @@ fn absorb_node(mut local: Command, node: &Node) -> Command {
     let runnable = local.get_arguments().next().is_some();
     for (&name, child) in &node.children {
         if !owned.contains(name) {
-            local = local.subcommand(to_command(name, child));
+            local = local.subcommand(to_command_skipping(name, child, &globals));
         } else if !child.children.is_empty() {
             let group_name = local
                 .get_subcommands()
                 .find(|c| c.get_name() == name || c.get_all_aliases().any(|a| a == name))
                 .map(|c| c.get_name().to_string());
             if let Some(g) = group_name {
-                local = local.mut_subcommand(g, |sub| absorb_node(sub, child));
+                local = local.mut_subcommand(g, |sub| absorb_node_with_globals(sub, child, &globals));
             }
         }
     }
@@ -327,18 +366,22 @@ fn build_product_from_node(product: &'static str, root: &Node) -> Command {
 }
 
 fn to_command(name: &'static str, node: &Node) -> Command {
+    to_command_skipping(name, node, &HashSet::new())
+}
+
+fn to_command_skipping(name: &'static str, node: &Node, skip_longs: &HashSet<String>) -> Command {
     match (node.leaf, node.children.is_empty()) {
         // Pure leaf — a runnable verb.
-        (Some(op), true) => leaf(op),
+        (Some(op), true) => leaf_named_skipping(op.verb, op, skip_longs),
         // Runnable group — its own op runs when NO subcommand is given, and its
         // args are mutually exclusive with the subcommands (so `kv list push k`
         // does not demand the collection GET's flags).
         (Some(op), false) => {
-            let mut c = leaf(op)
+            let mut c = leaf_named_skipping(op.verb, op, skip_longs)
                 .subcommand_required(false)
                 .args_conflicts_with_subcommands(true);
             for (child, sub) in &node.children {
-                c = c.subcommand(to_command(child, sub));
+                c = c.subcommand(to_command_skipping(child, sub, skip_longs));
             }
             c
         }
@@ -349,16 +392,11 @@ fn to_command(name: &'static str, node: &Node) -> Command {
                 .subcommand_required(true)
                 .arg_required_else_help(true);
             for (child, sub) in &node.children {
-                c = c.subcommand(to_command(child, sub));
+                c = c.subcommand(to_command_skipping(child, sub, skip_longs));
             }
             c
         }
     }
-}
-
-/// A leaf command under its own verb name.
-fn leaf(op: &'static Op) -> Command {
-    leaf_named(op.verb, op)
 }
 
 /// A leaf command with an explicit NAME (so a friendly alias can reuse a
@@ -367,7 +405,11 @@ fn leaf(op: &'static Op) -> Command {
 /// a raw `--data` escape. A body property named `data`/`raw` cannot collide with
 /// a control, because the clap id is namespaced and `--data` is added only when
 /// no field already claims that long.
-fn leaf_named(name: &'static str, op: &'static Op) -> Command {
+fn leaf_named_skipping(
+    name: &'static str,
+    op: &'static Op,
+    skip_longs: &HashSet<String>,
+) -> Command {
     // The prose IS the help — the same sentence the OpenAPI description, the MCP
     // tool and the SDK docstring carry, because all four are projections of one Go
     // doc comment. There is no second rendering: `genproduct` refuses to emit an op
@@ -393,10 +435,20 @@ fn leaf_named(name: &'static str, op: &'static Op) -> Command {
         if f.secret {
             continue;
         }
-        c = c.arg(field_arg(f));
+        if skip_longs.contains(field_flag(f)) {
+            continue;
+        }
+        let mut arg = field_arg(f);
+        if is_agent_coding_create(op) && f.flag == "budget-micro-usd" {
+            arg = arg.value_parser(clap::value_parser!(i64).range(1..));
+        }
+        c = c.arg(arg);
     }
     let has_body = op.fields.iter().any(|f| !f.query);
-    if op.is_write() && !op.fields.iter().any(|f| f.flag == "data") {
+    if op.is_write()
+        && !op.fields.iter().any(|f| f.flag == "data")
+        && !skip_longs.contains("data")
+    {
         // An op with no typed body takes `--data`; one with a typed body takes flags, and `--data` is
         // parsed (hidden) only so that using it is refused by name (see [`flags_not_data`]).
         c = c.arg(if has_body {
@@ -461,7 +513,10 @@ fn leaf_named(name: &'static str, op: &'static Op) -> Command {
             );
         }
     }
-    c.arg(output_arg())
+    if !skip_longs.contains("json") {
+        c = c.arg(output_arg());
+    }
+    c
 }
 
 /// The one generated op whose POST is synchronous and long enough to outlive a
@@ -729,12 +784,19 @@ pub fn resolve(hand: &Command, matches: &ArgMatches) -> Option<Resolved> {
         return Some(resolve_leaf(op, m));
     }
 
-    if !is_product(top) {
+    let product = if is_product(top) {
+        top
+    } else if let Some(alias_prod) = hand
+        .find_subcommand(top)
+        .and_then(|c| c.get_all_aliases().find(|a| is_product(a)))
+    {
+        alias_prod
+    } else {
         return None;
-    }
+    };
     // Walk to the deepest matched subcommand. A RUNNABLE GROUP invoked bare stops
     // here (no sub-subcommand), so `find_op` resolves its own collection op.
-    let mut chain: Vec<&str> = vec![top];
+    let mut chain: Vec<&str> = vec![product];
     let mut m = sub;
     while let Some((n, mm)) = m.subcommand() {
         chain.push(n);
@@ -745,7 +807,8 @@ pub fn resolve(hand: &Command, matches: &ArgMatches) -> Option<Resolved> {
     // When `absorb_node` descended into a local group and mounted generated
     // siblings beneath it, stepping off the hand-written tree falls through to
     // `find_op`.
-    if let Some(mut cursor) = hand.find_subcommand(top) {
+    let hand_top = hand.find_subcommand(top);
+    if let Some(mut cursor) = hand_top {
         if chain.len() == 1 {
             return None;
         }
@@ -763,8 +826,52 @@ pub fn resolve(hand: &Command, matches: &ArgMatches) -> Option<Resolved> {
             return None;
         }
     }
-    let op = find_op(&chain)?;
+    let op = find_op(&chain).or_else(|| find_op_via_hand_aliases(hand_top?, &chain))?;
     Some(resolve_leaf(op, m))
+}
+
+/// Resolve a chain when an absorbed generated group was merged into a local
+/// subcommand under an alias (e.g. `hanzo zoo memory` with alias `memory-banks`
+/// absorbing generated `zoo memory-banks get`).
+fn find_op_via_hand_aliases<'a>(hand_top: &'a Command, chain: &[&'a str]) -> Option<&'static Op> {
+    if chain.len() < 2 {
+        return None;
+    }
+    let mut choices: Vec<Vec<&'a str>> = vec![vec![chain[0]]];
+    let mut cursor = Some(hand_top);
+    for &seg in &chain[1..] {
+        if let Some(sub) = cursor.and_then(|c| c.find_subcommand(seg)) {
+            let mut alts = vec![seg];
+            for alias in sub.get_all_aliases() {
+                if !alts.contains(&alias) {
+                    alts.push(alias);
+                }
+            }
+            choices.push(alts);
+            cursor = Some(sub);
+        } else {
+            choices.push(vec![seg]);
+            cursor = None;
+        }
+    }
+    fn search<'a>(
+        choices: &[Vec<&'a str>],
+        idx: usize,
+        cur: &mut Vec<&'a str>,
+    ) -> Option<&'static Op> {
+        if idx == choices.len() {
+            return find_op(cur);
+        }
+        for &seg in &choices[idx] {
+            cur.push(seg);
+            if let Some(op) = search(choices, idx + 1, cur) {
+                return Some(op);
+            }
+            cur.pop();
+        }
+        None
+    }
+    search(&choices, 0, &mut Vec::with_capacity(chain.len()))
 }
 
 /// Read a leaf op's arguments off its own matches: positionals, then the body
@@ -843,17 +950,18 @@ fn typed_body(op: &Op, m: &ArgMatches) -> Value {
 fn field_value(f: &Field, m: &ArgMatches) -> Option<Value> {
     if f.repeat {
         let vs: Vec<Value> = match f.ty {
-            Ty::Str => m.get_many::<String>(f.id)?.map(|v| json!(v)).collect(),
-            Ty::Int => m.get_many::<i64>(f.id)?.map(|v| json!(v)).collect(),
-            Ty::Num => m.get_many::<f64>(f.id)?.map(|v| json!(v)).collect(),
-            Ty::Bool => m.get_many::<bool>(f.id)?.map(|v| json!(v)).collect(),
+            Ty::Str => m.try_get_many::<String>(f.id).ok()??.map(|v| json!(v)).collect(),
+            Ty::Int => m.try_get_many::<i64>(f.id).ok()??.map(|v| json!(v)).collect(),
+            Ty::Num => m.try_get_many::<f64>(f.id).ok()??.map(|v| json!(v)).collect(),
+            Ty::Bool => m.try_get_many::<bool>(f.id).ok()??.map(|v| json!(v)).collect(),
             // A repeatable JSON/Union flag represents a flat 1D schema array
             // (genproduct classifies nested arrays with repeat=false). Callers
             // naturally pass either repeated item objects (`--files '{…}' --files '{…}'`)
             // or a JSON array (`--files '[{…},{…}]'`); flatten top-level JSON arrays
             // so the latter is not double-wrapped into `[[{…}]]`.
             Ty::Json | Ty::Union => m
-                .get_many::<Value>(f.id)?
+                .try_get_many::<Value>(f.id)
+                .ok()??
                 .flat_map(|v| match v {
                     Value::Array(items) => items.clone(),
                     other => vec![other.clone()],
@@ -863,13 +971,18 @@ fn field_value(f: &Field, m: &ArgMatches) -> Option<Value> {
         return Some(Value::Array(vs));
     }
     match f.ty {
-        Ty::Str => m.get_one::<String>(f.id).map(|v| json!(v)),
-        Ty::Int => m.get_one::<i64>(f.id).map(|v| json!(v)),
-        Ty::Num => m.get_one::<f64>(f.id).map(|v| json!(v)),
+        Ty::Str => m.try_get_one::<String>(f.id).ok().flatten().map(|v| json!(v)),
+        Ty::Int => m.try_get_one::<i64>(f.id).ok().flatten().map(|v| json!(v)),
+        Ty::Num => m.try_get_one::<f64>(f.id).ok().flatten().map(|v| json!(v)),
         // Optional booleans remain absent unless given: explicit false must
         // reach the API instead of being mistaken for an unset flag.
-        Ty::Bool => m.get_one::<bool>(f.id).copied().map(Value::Bool),
-        Ty::Json | Ty::Union => m.get_one::<Value>(f.id).cloned(),
+        Ty::Bool => m
+            .try_get_one::<bool>(f.id)
+            .ok()
+            .flatten()
+            .copied()
+            .map(Value::Bool),
+        Ty::Json | Ty::Union => m.try_get_one::<Value>(f.id).ok().flatten().cloned(),
     }
 }
 
