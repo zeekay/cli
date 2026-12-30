@@ -470,7 +470,6 @@ pub fn normalize_mesh_execution_classes(raw_classes: &[String], os: &str) -> Vec
             push_unique("gpu");
         }
     }
-    drop(push_unique);
     if out.is_empty() {
         out.push(default_host_class.to_string());
     }
