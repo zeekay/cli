@@ -49,8 +49,6 @@ phantom /v1/eval
 phantom /v1/flow/events
 phantom /v1/git/runs/{run}/{verb}
 phantom /v1/iam/ssh/certificate
-phantom /v1/network/mesh/nodes/{node_id}/earnings
-phantom /v1/network/validators/{}/stake
 phantom /v1/platform/apps/{}/diff
 phantom /v1/post/channels
 phantom /v1/research
