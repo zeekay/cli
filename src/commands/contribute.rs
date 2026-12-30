@@ -507,10 +507,11 @@ pub fn check_contribute_policy(path: &Path) -> Result<LocalContributePolicy> {
             path.display()
         );
     }
-    if let Some(ref scope) = policy.share_scope {
-        if !scope.trim().eq_ignore_ascii_case("network") {
+    match policy.share_scope.as_deref().map(str::trim) {
+        Some(scope) if scope.eq_ignore_ascii_case("network") => {}
+        other => {
             bail!(
-                "contribution policy at {} has share_scope={scope:?}, but public RLVR requires share_scope=\"network\".\nRun `{ENABLE_HINT}` to opt in.",
+                "contribution policy at {} has share_scope={other:?}, but public RLVR requires share_scope=\"network\".\nRun `{ENABLE_HINT}` to opt in.",
                 path.display()
             );
         }
@@ -560,10 +561,21 @@ pub fn canonical_credit_payload(out: &RlvrCreditsResponse) -> Vec<u8> {
 /// Verifies the FIPS 204 ML-DSA-65 ledger attestation signature on `RlvrCreditsResponse`.
 pub fn verify_credit_attestation(credits: &RlvrCreditsResponse) -> LedgerAttestationStatus {
     let alg = credits.signature_alg.trim().to_string();
-    let domain = if credits.signature_domain.trim().is_empty() {
+    let raw_domain = credits.signature_domain.trim();
+    if !raw_domain.is_empty() && raw_domain != CREDIT_ATTESTATION_DOMAIN {
+        return LedgerAttestationStatus {
+            verified: false,
+            algorithm: alg,
+            domain: raw_domain.to_string(),
+            detail: format!(
+                "unexpected signature_domain {raw_domain:?} (expected {CREDIT_ATTESTATION_DOMAIN:?})"
+            ),
+        };
+    }
+    let domain = if raw_domain.is_empty() {
         CREDIT_ATTESTATION_DOMAIN.to_string()
     } else {
-        credits.signature_domain.trim().to_string()
+        raw_domain.to_string()
     };
 
     if credits.ledger_public_key_b64.trim().is_empty()
@@ -750,6 +762,9 @@ pub fn build_claim_calldata(proof: &RlvrEpochProofResponse) -> Result<PoAiClaimC
     let recipient_norm = validate_evm_address(&proof.recipient_address, "proof.recipient_address")?;
     let recipient_bytes = decode_hex_fixed::<20>(&recipient_norm, "proof.recipient_address")?;
     let amount_word = decimal_to_u256_be(&proof.amount_wei)?;
+    if amount_word.iter().all(|&b| b == 0) {
+        bail!("proof.amount_wei must be greater than zero");
+    }
 
     let mut proof_words = Vec::with_capacity(proof.proof.len());
     let mut normalized_proof = Vec::with_capacity(proof.proof.len());
@@ -810,6 +825,119 @@ pub fn build_claim_calldata(proof: &RlvrEpochProofResponse) -> Result<PoAiClaimC
 // ---------------------------------------------------------------------------
 // Auth & API Resolution
 // ---------------------------------------------------------------------------
+
+/// Validates an RLVR control-plane `api_base` URL before sending any Bearer token.
+///
+/// Production builds unconditionally require `https://` and reject `.zt` / `.local`
+/// hosts, userinfo, query/fragment, percent-encoding, and non-empty path prefixes.
+/// Unit tests additionally allow `http://127.0.0.1` and `http://[::1]` for local
+/// mock HTTP servers.
+#[cfg(not(test))]
+pub fn validate_rlvr_api_base(raw: &str) -> Result<String> {
+    validate_rlvr_api_base_strict(raw)
+}
+
+/// Test-mode wrapper around `validate_rlvr_api_base_inner` allowing loopback mock HTTP.
+#[cfg(test)]
+pub fn validate_rlvr_api_base(raw: &str) -> Result<String> {
+    validate_rlvr_api_base_inner(raw, true)
+}
+
+/// Strict production validator for RLVR control-plane `api_base` URLs (`https://` only).
+pub fn validate_rlvr_api_base_strict(raw: &str) -> Result<String> {
+    validate_rlvr_api_base_inner(raw, false)
+}
+
+fn validate_rlvr_api_base_inner(raw: &str, allow_test_loopback_http: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("RLVR API base URL cannot be empty");
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        bail!("RLVR API base URL must not contain whitespace or control characters");
+    }
+    if trimmed.contains('%') || trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('@')
+    {
+        bail!("RLVR API base URL must not contain userinfo, query, fragment, or percent-encoding");
+    }
+
+    let (scheme_raw, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| anyhow!("RLVR API base URL must include `https://` scheme (got {raw:?})"))?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if !path.is_empty() && path != "/" {
+        bail!("RLVR API base URL must not contain a path prefix (got {path:?})");
+    }
+    if authority.is_empty() {
+        bail!("RLVR API base URL missing host");
+    }
+
+    let (host_lower, port_opt) = if let Some(rest_v6) = authority.strip_prefix('[') {
+        let (addr, after) = rest_v6
+            .split_once(']')
+            .ok_or_else(|| anyhow!("malformed IPv6 host in RLVR API base URL {raw:?}"))?;
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(parse_strict_port(p)?)
+        } else {
+            bail!("malformed authority in RLVR API base URL {raw:?}");
+        };
+        (format!("[{}]", addr.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            bail!("malformed authority in RLVR API base URL {raw:?}");
+        }
+        (h.to_ascii_lowercase(), Some(parse_strict_port(p)?))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+
+    if host_lower.is_empty() {
+        bail!("RLVR API base URL missing host");
+    }
+    let bare_host = host_lower.trim_end_matches('.');
+    if bare_host == "zt" || bare_host.ends_with(".zt") || bare_host.ends_with(".local") {
+        bail!("RLVR API base host {host_lower:?} is forbidden (public HTTPS control plane only)");
+    }
+
+    match scheme.as_str() {
+        "https" => {}
+        "http" => {
+            let is_loopback = host_lower == "127.0.0.1" || host_lower == "[::1]";
+            if !(allow_test_loopback_http && is_loopback) {
+                bail!(
+                    "RLVR API base URL must use `https://` before sending bearer credentials (got {raw:?})"
+                );
+            }
+        }
+        _ => bail!("RLVR API base URL must use `https://` scheme (got {scheme_raw:?})"),
+    }
+
+    Ok(match port_opt {
+        Some(port) => format!("{scheme}://{host_lower}:{port}"),
+        None => format!("{scheme}://{host_lower}"),
+    })
+}
+
+fn truncate_utf8_snippet(snippet: &str, max_bytes: usize) -> &str {
+    if snippet.len() <= max_bytes {
+        return snippet;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !snippet.is_char_boundary(end) {
+        end -= 1;
+    }
+    &snippet[..end]
+}
 
 fn resolve_api_base(cfg: &Config) -> String {
     if let Ok(override_url) = std::env::var("HANZO_RLVR_API_BASE") {
@@ -872,23 +1000,28 @@ fn build_rlvr_http_client() -> Result<reqwest::Client> {
         .context("initializing RLVR HTTP client")
 }
 
-async fn read_bounded_response(resp: reqwest::Response, endpoint: &str) -> Result<Vec<u8>> {
+async fn read_bounded_response(mut resp: reqwest::Response, endpoint: &str) -> Result<Vec<u8>> {
     if let Some(cl) = resp.content_length() {
         if cl > MAX_RESPONSE_BYTES as u64 {
             bail!("response from {endpoint} exceeds {MAX_RESPONSE_BYTES} byte cap ({cl} bytes)");
         }
     }
-    let bytes = resp
-        .bytes()
+    let initial_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(MAX_RESPONSE_BYTES))
+        .unwrap_or(4096);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .with_context(|| format!("reading body from {endpoint}"))?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        bail!(
-            "response from {endpoint} exceeded {MAX_RESPONSE_BYTES} byte cap ({} bytes)",
-            bytes.len()
-        );
+        .with_context(|| format!("reading body from {endpoint}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            bail!("response from {endpoint} exceeded {MAX_RESPONSE_BYTES} byte cap");
+        }
+        buf.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(buf)
 }
 
 async fn get_rlvr_json<T: serde::de::DeserializeOwned>(
@@ -913,11 +1046,7 @@ async fn get_rlvr_json<T: serde::de::DeserializeOwned>(
     if !status.is_success() {
         let detail = String::from_utf8_lossy(&body);
         let snippet = detail.trim();
-        let truncated = if snippet.len() > 240 {
-            &snippet[..240]
-        } else {
-            snippet
-        };
+        let truncated = truncate_utf8_snippet(snippet, 240);
         if status.as_u16() == 401 {
             bail!(
                 "HTTP 401 Unauthorized from {url}: {truncated} — run `hanzo auth login` or set {HANZO_RLVR_TOKEN_ENV}"
@@ -932,9 +1061,21 @@ async fn get_rlvr_json<T: serde::de::DeserializeOwned>(
 // `hanzo contribute credits`
 // ---------------------------------------------------------------------------
 
-/// Fetches `/v1/rlvr/status`, `/v1/rlvr/credits`, and (when `--proof` is set)
-/// `/v1/rlvr/epochs/{N}/proof` against `api_base`, verifying the ML-DSA-65
-/// ledger attestation and constructing `PoAIMerkleDistributorV1.claim` calldata.
+/// Enforces fail-closed exit when the ML-DSA-65 ledger attestation is invalid.
+pub fn enforce_credits_attestation(report: &CreditsReport) -> Result<()> {
+    if !report.attestation.verified {
+        bail!(
+            "credit ledger ML-DSA-65 attestation failed: {}",
+            report.attestation.detail
+        );
+    }
+    Ok(())
+}
+
+/// Fetches `/v1/rlvr/status`, `/v1/rlvr/credits`, and (when `--proof` is set and
+/// ML-DSA-65 ledger attestation succeeds) `/v1/rlvr/epochs/{N}/proof` against
+/// `api_base`, verifying the ML-DSA-65 ledger attestation and constructing
+/// `PoAIMerkleDistributorV1.claim` calldata.
 pub async fn fetch_credits_report(
     api_base: &str,
     bearer_token: &str,
@@ -946,10 +1087,7 @@ pub async fn fetch_credits_report(
         None => None,
     };
 
-    let base = api_base.trim().trim_end_matches('/');
-    if base.is_empty() {
-        bail!("RLVR API base URL is empty");
-    }
+    let base = validate_rlvr_api_base(api_base)?;
     let client = build_rlvr_http_client()?;
 
     let status_url = format!("{base}/v1/rlvr/status");
@@ -968,7 +1106,8 @@ pub async fn fetch_credits_report(
 
     let attestation = verify_credit_attestation(&credits);
 
-    let (proof, claim_calldata) = if opts.proof {
+    // Refuse emitting `--proof` claim calldata when ML-DSA-65 ledger attestation fails.
+    let (proof, claim_calldata) = if opts.proof && attestation.verified {
         let target_epoch = opts
             .epoch
             .or_else(|| {
@@ -1131,12 +1270,11 @@ pub fn format_credits_table(report: &CreditsReport) -> String {
 
 /// Entrypoint for `hanzo contribute credits`.
 pub async fn credits(cfg: &mut Config, opts: CreditsOptions) -> Result<()> {
-    // Fail fast on malformed `--recipient` before resolving tokens or hitting network.
+    // Fail fast on malformed `--recipient` or insecure `api_base` before resolving tokens or hitting network.
     if let Some(ref raw) = opts.recipient {
         validate_evm_address(raw, "--recipient")?;
     }
-
-    let api_base = resolve_api_base(cfg);
+    let api_base = validate_rlvr_api_base(&resolve_api_base(cfg))?;
     let token = resolve_contributor_token(cfg).await?;
     let report = fetch_credits_report(&api_base, &token, cfg.org.as_deref(), &opts).await?;
 
@@ -1145,7 +1283,7 @@ pub async fn credits(cfg: &mut Config, opts: CreditsOptions) -> Result<()> {
     } else {
         println!("{}", format_credits_table(&report));
     }
-    Ok(())
+    enforce_credits_attestation(&report)
 }
 
 // ---------------------------------------------------------------------------
@@ -1365,11 +1503,13 @@ pub async fn mine(cfg: &mut Config, opts: MineOptions) -> Result<()> {
         validate_model_sha(raw)?;
     }
 
-    // 3. Resolve contributor bearer token from active session / env (never argv).
+    // 3. Validate control-plane api_base strictly before resolving/sending any Bearer token.
+    let api_base = validate_rlvr_api_base(&resolve_api_base(cfg))?;
+
+    // 4. Resolve contributor bearer token from active session / env (never argv).
     let token = resolve_contributor_token(cfg).await?;
 
-    // 4. Resolve model_id + model_sha (explicit flag -> HANZO_RLVR_MODEL_SHA -> /v1/rlvr/status).
-    let api_base = resolve_api_base(cfg);
+    // 5. Resolve model_id + model_sha (explicit flag -> HANZO_RLVR_MODEL_SHA -> /v1/rlvr/status).
     let (model_id, model_sha) = if let Some(ref sha) = opts.model_sha {
         let mid = opts
             .model_id
@@ -1752,6 +1892,18 @@ mod tests {
         let err = check_contribute_policy(&org_scope).unwrap_err().to_string();
         assert!(err.contains(ENABLE_HINT), "missing hint in: {err}");
 
+        // Missing share_scope must fail closed (public RLVR requires share_scope="network")
+        let missing_scope = dir.path().join("missing_scope.json");
+        std::fs::write(
+            &missing_scope,
+            r#"{"enabled":true,"consent_granted":true}"#,
+        )
+        .unwrap();
+        let err = check_contribute_policy(&missing_scope)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(ENABLE_HINT), "missing hint in: {err}");
+
         // Valid policy passes
         let valid = dir.path().join("valid.json");
         std::fs::write(
@@ -2040,5 +2192,238 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("zero address"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn contribute_rejects_non_https_and_zt_api_base_before_sending_bearer() {
+        // Production strict validator rejects even loopback HTTP.
+        assert_eq!(
+            validate_rlvr_api_base_strict("https://api.hanzo.ai/").unwrap(),
+            "https://api.hanzo.ai"
+        );
+        for bad in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://api.hanzo.ai",
+            "http://10.0.0.1:8000",
+            "https://api.hanzo.zt",
+            "https://rlvr.internal.local",
+            "https://api.hanzo.ai/v1",
+            "https://user:pass@api.hanzo.ai",
+            "ftp://api.hanzo.ai",
+        ] {
+            assert!(
+                validate_rlvr_api_base_strict(bad).is_err(),
+                "strict api_base validator must reject {bad:?}"
+            );
+        }
+
+        // Runtime validator in tests also rejects non-loopback HTTP and `.zt` before network call.
+        for bad in ["http://api.hanzo.ai", "https://api.hanzo.zt", "http://10.0.0.5"] {
+            let err = fetch_credits_report(bad, "secret-token", None, &CreditsOptions::default())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("https://") || err.contains("forbidden"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn contribute_streaming_chunk_cap_blocks_chunked_oversized_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes()).await;
+                let chunk = vec![b'a'; 64 * 1024];
+                let chunk_hdr = format!("{:x}\r\n", chunk.len());
+                // Send 10 chunks (640 KiB > 512 KiB MAX_RESPONSE_BYTES) without Content-Length.
+                for _ in 0..10 {
+                    if stream.write_all(chunk_hdr.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                    if stream.write_all(b"\r\n").await.is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = build_rlvr_http_client().expect("client");
+        let url = format!("http://127.0.0.1:{}/v1/rlvr/credits", addr.port());
+        let err = get_rlvr_json::<RlvrCreditsResponse>(&client, &url, Some("tok"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exceeded") && err.contains("byte cap"),
+            "expected streaming byte-cap error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn contribute_utf8_error_truncation_never_panics_mid_codepoint() {
+        // 238 ASCII bytes + 4-byte emoji straddling byte index 240.
+        let mut s = "x".repeat(238);
+        s.push('🚀');
+        s.push_str("tail");
+        let truncated = truncate_utf8_snippet(&s, 240);
+        assert_eq!(truncated.len(), 238);
+        assert!(truncated.is_char_boundary(truncated.len()));
+
+        // End-to-end HTTP 500 returning multi-byte UTF-8 body > 240 bytes.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = format!("{}🚀✨🔥end", "e".repeat(239));
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = build_rlvr_http_client().expect("client");
+        let url = format!("http://127.0.0.1:{}/v1/rlvr/credits", addr.port());
+        let err = get_rlvr_json::<RlvrCreditsResponse>(&client, &url, Some("tok"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP 500"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn contribute_invalid_attestation_fails_closed_and_suppresses_proof_calldata() {
+        let status = RlvrStatusResponse {
+            ok: true,
+            active_epoch_id: 2,
+            sealed_epochs: 1,
+            ..Default::default()
+        };
+        let mut credits = RlvrCreditsResponse {
+            contributor_id: "alice".to_string(),
+            org_id: "hanzo".to_string(),
+            recipient_address: VALID_WALLET_LOWER.to_string(),
+            total_credit_wei: "2500000000000000000".to_string(),
+            pending_credit_wei: "0".to_string(),
+            finalized_credit_wei: "2500000000000000000".to_string(),
+            verified_rollout_count: 2,
+            epochs: vec![EpochCreditBreakdown {
+                epoch_id: 1,
+                status: "sealed".to_string(),
+                recipient_address: VALID_WALLET_LOWER.to_string(),
+                verified_rollouts: 2,
+                credit_wei: "2500000000000000000".to_string(),
+                merkle_root: format!("0x{}", "aa".repeat(32)),
+            }],
+            signed_at: "2026-12-30T09:00:00Z".to_string(),
+            ..Default::default()
+        };
+        sign_credits_mldsa65(&mut credits);
+        // Tamper balance after signing so ML-DSA-65 verification MUST fail.
+        credits.finalized_credit_wei = "999999999999999999999".to_string();
+
+        let proof = RlvrEpochProofResponse {
+            epoch_id: 1,
+            chain_id: 36963,
+            contract_placeholder: "0xc591b82e48bfecc1c649925fcd11ae90018fd66f".to_string(),
+            recipient_address: VALID_WALLET_LOWER.to_string(),
+            amount_wei: "2500000000000000000".to_string(),
+            leaf_index: 0,
+            leaf: format!("0x{}", "bb".repeat(32)),
+            proof: vec![format!("0x{}", "11".repeat(32))],
+            root: format!("0x{}", "aa".repeat(32)),
+        };
+
+        let (base_url, captured) = spawn_mock_rlvr_server(
+            serde_json::to_string(&status).unwrap(),
+            serde_json::to_string(&credits).unwrap(),
+            serde_json::to_string(&proof).unwrap(),
+        )
+        .await;
+
+        let report = fetch_credits_report(
+            &base_url,
+            "tok",
+            None,
+            &CreditsOptions {
+                epoch: Some(1),
+                recipient: Some(VALID_WALLET.to_string()),
+                proof: true,
+                json: false,
+            },
+        )
+        .await
+        .expect("fetch report for diagnostics");
+
+        assert!(!report.attestation.verified);
+        assert!(
+            report.proof.is_none() && report.claim_calldata.is_none(),
+            "must refuse emitting --proof claim calldata when attestation is invalid"
+        );
+        // Proof endpoint must not even be queried when attestation fails.
+        let reqs = captured.lock().unwrap().clone();
+        assert!(
+            reqs.iter().all(|r| !r.path_and_query.contains("/proof")),
+            "must not fetch /proof when ledger attestation is invalid"
+        );
+        // Fail-closed exit check.
+        let err = enforce_credits_attestation(&report).unwrap_err().to_string();
+        assert!(
+            err.contains("credit ledger ML-DSA-65 attestation failed"),
+            "unexpected fail-closed error: {err}"
+        );
+    }
+
+    #[test]
+    fn contribute_p2_rejects_zero_claim_amount_and_wrong_signature_domain() {
+        let zero_proof = RlvrEpochProofResponse {
+            epoch_id: 1,
+            chain_id: 36963,
+            contract_placeholder: "0xc591b82e48bfecc1c649925fcd11ae90018fd66f".to_string(),
+            recipient_address: VALID_WALLET_LOWER.to_string(),
+            amount_wei: "0".to_string(),
+            leaf_index: 0,
+            leaf: format!("0x{}", "bb".repeat(32)),
+            proof: vec![format!("0x{}", "11".repeat(32))],
+            root: format!("0x{}", "aa".repeat(32)),
+        };
+        assert!(
+            build_claim_calldata(&zero_proof).is_err(),
+            "amount_wei == 0 must be rejected"
+        );
+
+        let mut credits = RlvrCreditsResponse {
+            contributor_id: "alice".to_string(),
+            org_id: "hanzo".to_string(),
+            recipient_address: VALID_WALLET_LOWER.to_string(),
+            total_credit_wei: "1000000000000000000".to_string(),
+            pending_credit_wei: "1000000000000000000".to_string(),
+            finalized_credit_wei: "0".to_string(),
+            verified_rollout_count: 1,
+            signed_at: "2026-12-30T09:00:00Z".to_string(),
+            ..Default::default()
+        };
+        sign_credits_mldsa65(&mut credits);
+        credits.signature_domain = "hanzo:rlvr:wrong-domain:v9".to_string();
+        let att = verify_credit_attestation(&credits);
+        assert!(!att.verified);
+        assert!(att.detail.contains("unexpected signature_domain"));
     }
 }
