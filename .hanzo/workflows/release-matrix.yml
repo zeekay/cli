@@ -79,6 +79,31 @@ env:
   CI_RUST_SHA256: '3efcd26cc5ad1d219c5348039ecf89df200790835d8854605b1fd198fd823d00'
   CI_KMS_PIN: '36c6937a47d66d04116d64354f800dd6560a38d5'
   CI_KMS_SHA256: 'ff4578c149a95be420ccfd6975853ac29a385302c40bb84a129ef1b556d8e545'
+  # The forge and the API drop for a minute at a time, and a leg lost to one such
+  # answer costs hours of queue. `retry LABEL COMMAND...` tries 12 times, 10 s
+  # apart, only while the error looks like an outage. The forge also answers 401
+  # when IAM is away, so `flaky` retries that; a real refusal is still a refusal
+  # on the twelfth try. Defined once, and only evaluated before any dependency
+  # code has run in the job.
+  RETRY: |
+    transport='returned error: (429|5[0-9]{2})|HTTP 5[0-9]{2}|Could not resolve|Failed to connect|Couldn.t connect|Connection (refused|reset|timed out|died)|timed out|early EOF|RPC failed|hung up|Empty reply|unexpected disconnect|SSL_ERROR|SSL connection|TLS connect error|spurious network|failed to download|did not answer'
+    flaky="$transport|returned error: 401|Authentication failed|could not read Username|IAM unavailable"
+    retry() {
+      local label=$1 n rc err; shift
+      err="$(mktemp)"
+      for ((n = 1; n <= 12; n++)); do
+        if "$@" 2>"$err"; then
+          cat "$err" >&2; rm -f "$err"
+          echo "$label: try $n of 12 succeeded" >&2; return 0
+        else
+          rc=$?
+        fi
+        cat "$err" >&2
+        if [ "$n" = 12 ] || ! grep -qE "$flaky" "$err"; then rm -f "$err"; return "$rc"; fi
+        echo "$label: try $n of 12 failed, again in 10 s" >&2
+        sleep 10
+      done
+    }
   MACOS_SDK_URL: 'https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz'
   MACOS_SDK_SHA256: 'cd4f08a75577145b8f05245a2975f7c81401d75e9535dcffbb879ee1deefcbf4'
 
@@ -139,7 +164,7 @@ jobs:
           unset XDG_CONFIG_HOME
           [ -n "${TOKEN:-}" ] || { echo "::error::a release needs the org secret GH_PAT"; exit 1; }
           sha="$(git rev-parse 'HEAD^{commit}')"
-          code="$(curl -q -sS --retry 3 -o /dev/null -w '%{http_code}' \
+          code="$(curl -q -sS --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 -o /dev/null -w '%{http_code}' \
             -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$REPO/commits/$sha")"
           case "$code" in
@@ -165,8 +190,8 @@ jobs:
           for t in cc gcc make git curl jq tar xz; do command -v "$t" >/dev/null || missing="$missing $t"; done
           [ -n "$missing" ] || { echo "the toolchain is here: cc gcc make git curl jq tar xz"; exit 0; }
           apt=apt-get; [ "$(id -u)" = 0 ] || apt="sudo apt-get"
-          $apt update
-          $apt install -y --no-install-recommends build-essential git curl jq tar xz-utils
+          $apt -o Acquire::Retries=12 update
+          $apt -o Acquire::Retries=12 install -y --no-install-recommends build-essential git curl jq tar xz-utils
 
       # The publishing steps only run on a tag, with PATH cut to the image's
       # directories. Ask for every tool they use on that same PATH here, where a
@@ -184,7 +209,7 @@ jobs:
       - name: Zig (the cross-linker)
         run: |
           set -euo pipefail
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          curl -fsSL --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
           echo "${ZIG_SHA256}  zig.tar.xz" | sha256sum -c -
           mkdir -p "$HOME/zig"
           tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
@@ -199,7 +224,7 @@ jobs:
           set -euo pipefail
           BIN="$HOME/.cargo/bin"; mkdir -p "$BIN"
           n=cargo-zigbuild-x86_64-unknown-linux-musl
-          curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${ZIGBUILD_VERSION}/$n.tar.xz" -o zigbuild.tar.xz
+          curl -fsSL --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${ZIGBUILD_VERSION}/$n.tar.xz" -o zigbuild.tar.xz
           echo "${ZIGBUILD_SHA256}  zigbuild.tar.xz" | sha256sum -c -
           tar -xf zigbuild.tar.xz -C "$BIN" --strip-components=1 "$n/cargo-zigbuild"
           "$BIN/cargo-zigbuild" --version
@@ -211,7 +236,7 @@ jobs:
         if: matrix.target.apple
         run: |
           set -euo pipefail
-          curl -fsSL "${MACOS_SDK_URL}" -o macsdk.tar.xz
+          curl -fsSL --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 "${MACOS_SDK_URL}" -o macsdk.tar.xz
           echo "${MACOS_SDK_SHA256}  macsdk.tar.xz" | sha256sum -c -
           tar -xf macsdk.tar.xz -C "$HOME"
           echo "SDKROOT=$HOME/MacOSX11.3.sdk" >> "$GITHUB_ENV"
@@ -280,7 +305,8 @@ jobs:
           set -euo pipefail
           forge="$(mktemp -d)"
           git init -q "$forge"
-          GIT_TERMINAL_PROMPT=0 git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          eval "$RETRY"
+          GIT_TERMINAL_PROMPT=0 retry "hanzoai/ci" git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
           git -C "$forge" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
           echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
           # exec and -u: whatever the runner exports by itself stops here too.
@@ -359,28 +385,46 @@ jobs:
           # v8.5.158 went out with no linux-amd64 and v8.5.160 with darwin only.
           # `release` below publishes the draft once every leg has uploaded.
           # /releases/tags/<tag> does not answer for a draft, so read the list.
-          release_id() {
-            curl -q -s "${auth[@]}" "$api/releases?per_page=100" \
-              | jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty'
+          # Retrying is safe: the release is found before it is created, an asset
+          # is deleted before it is uploaded, and the PATCHes repeat harmlessly.
+          # No -f: so curl retries transport and transient answers (5xx, 408,
+          # 429) and hands any other 4xx straight to the check of the code.
+          retries=(--retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20)
+          # call WANTED_CODE FILE CURL_ARGS...
+          call() {
+            local want=$1 out=$2 code; shift 2
+            code="$(curl -q -sS "${retries[@]}" -o "$out" -w '%{http_code}' "${auth[@]}" "$@")"
+            [[ $code =~ ^($want)$ ]] || { echo "::error::GitHub answered $code to ${*: -1}: $(head -c 300 "$out")" >&2; return 1; }
           }
-          id="$(release_id)"
-          if [ -z "$id" ]; then
-            code="$(curl -q -s -o "$HOME/made.json" -w '%{http_code}' -X POST "${auth[@]}" \
+          release_id() {
+            call 200 "$HOME/list.json" "$api/releases?per_page=100"
+            jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty' "$HOME/list.json"
+          }
+          # The POST is sent once per try and the list read again before the
+          # next, so a lost answer does not leave a second draft.
+          id=
+          for ((n = 1; n <= 12; n++)); do
+            id="$(release_id)"
+            [ -z "$id" ] || break
+            code="$(curl -q -sS --connect-timeout 20 -o "$HOME/made.json" -w '%{http_code}' -X POST "${auth[@]}" \
               -d "$(jq -nc --arg t "$TAG" --arg c "$sha" '{tag_name:$t,target_commitish:$c,name:$t,draft:true,generate_release_notes:true}')" \
-              "$api/releases")"
-            id="$(jq -r '.id // empty' "$HOME/made.json")"
-            if [ -z "$id" ]; then
-              jq -r '"github answered: \(.message) \(.errors // [] | tojson)"' "$HOME/made.json"
-              id="$(release_id)"
-              [ -n "$id" ] || [ "$code" != 422 ] || { echo "::error::$absent"; exit 1; }
-            fi
-          fi
-          # A concurrent job may have created it between our GET and POST; re-read.
-          [ -n "$id" ] || id="$(release_id)"
+              "$api/releases")" || code=000
+            case "$code" in
+              201) id="$(jq -r '.id // empty' "$HOME/made.json")"; break ;;
+              000|429|5??) echo "create release: try $n of 12 answered $code"; sleep 10 ;;
+              422)
+                jq -r '"github answered: \(.message) \(.errors // [] | tojson)"' "$HOME/made.json"
+                id="$(release_id)"
+                [ -n "$id" ] || { echo "::error::$absent"; exit 1; }
+                break ;;
+              *) echo "::error::GitHub answered $code creating $TAG: $(head -c 300 "$HOME/made.json")"; exit 1 ;;
+            esac
+          done
           [ -n "$id" ] || { echo "::error::could not create or find release $TAG at $sha"; exit 1; }
           # A draft left by an earlier attempt may name another commit.
-          if [ "$(curl -q -fsS "${auth[@]}" "$api/releases/$id" | jq -r .draft)" = true ]; then
-            code="$(curl -q -sS -o "$HOME/patch.json" -w '%{http_code}' -X PATCH "${auth[@]}" \
+          call 200 "$HOME/one.json" "$api/releases/$id"
+          if [ "$(jq -r .draft "$HOME/one.json")" = true ]; then
+            code="$(curl -q -sS "${retries[@]}" -o "$HOME/patch.json" -w '%{http_code}' -X PATCH "${auth[@]}" \
               -d "$(jq -nc --arg t "$TAG" --arg c "$sha" '{tag_name:$t,target_commitish:$c,draft:true}')" \
               "$api/releases/$id")"
             [ "$code" != 422 ] || { echo "::error::$absent"; exit 1; }
@@ -389,14 +433,22 @@ jobs:
 
           for f in "hanzo-${{ matrix.target.id }}.tar.gz" "hanzo-${{ matrix.target.id }}.tar.gz.sha256"; do
             test -f "$f"
-            # Same name twice would 422; drop the old asset first so re-runs work.
-            old="$(curl -q -s "${auth[@]}" "$api/releases/$id/assets" | jq -r --arg n "$f" '.[] | select(.name==$n) | .id')"
-            [ -n "$old" ] && curl -q -s -X DELETE "${auth[@]}" "$api/releases/assets/$old" >/dev/null
-            code="$(curl -q -s -o "$HOME/up.json" -w '%{http_code}' -X POST "${auth[@]}" \
-              -H "Content-Type: application/octet-stream" \
-              --data-binary @"$f" "$uploads/releases/$id/assets?name=$f")"
-            [ "$code" = "201" ] || { echo "upload $f failed ($code)"; cat "$HOME/up.json"; exit 1; }
-            echo "uploaded $f"
+            for ((n = 1; n <= 12; n++)); do
+              # Same name twice would 422; drop the old asset first so re-runs
+              # and retries work.
+              call 200 "$HOME/assets.json" "$api/releases/$id/assets"
+              old="$(jq -r --arg n "$f" '.[] | select(.name==$n) | .id' "$HOME/assets.json")"
+              [ -z "$old" ] || call '204|404' "$HOME/del.json" -X DELETE "$api/releases/assets/$old"
+              code="$(curl -q -sS --connect-timeout 20 -o "$HOME/up.json" -w '%{http_code}' -X POST "${auth[@]}" \
+                -H "Content-Type: application/octet-stream" \
+                --data-binary @"$f" "$uploads/releases/$id/assets?name=$f")" || code=000
+              case "$code" in
+                201) echo "uploaded $f (try $n of 12)"; break ;;
+                000|429|5??) [ "$n" -lt 12 ] || { echo "::error::upload $f failed ($code) 12 times"; exit 1; }
+                  echo "upload $f: try $n of 12 answered $code"; sleep 10 ;;
+                *) echo "::error::upload $f failed ($code)"; cat "$HOME/up.json"; exit 1 ;;
+              esac
+            done
           done
 
   # PUBLISH THE RELEASE, once every target is on it. The legs upload into a
@@ -424,11 +476,16 @@ jobs:
           [ -n "${TOKEN:-}" ] || { echo "::error::publishing the draft needs the org secret GH_PAT"; exit 1; }
           api="https://api.github.com/repos/$REPO"
           auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
-          id="$(curl -q -s "${auth[@]}" "$api/releases?per_page=100" \
-            | jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty')"
+          # Retrying is safe: one read, and a PATCH that repeats harmlessly. No
+          # -f, so a 4xx other than 408/429 is not retried.
+          retries=(--retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20)
+          code="$(curl -q -sS "${retries[@]}" -o "$HOME/list.json" -w '%{http_code}' "${auth[@]}" "$api/releases?per_page=100")"
+          [ "$code" = 200 ] || { echo "::error::GitHub answered $code listing releases"; exit 1; }
+          id="$(jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty' "$HOME/list.json")"
           [ -n "$id" ] || { echo "::error::no release for $TAG; the build legs create it"; exit 1; }
-          curl -q -fsS -X PATCH "${auth[@]}" -d '{"draft":false}' "$api/releases/$id" \
-            | jq -r '"published \(.tag_name): \(.html_url)"'
+          code="$(curl -q -sS "${retries[@]}" -o "$HOME/pub.json" -w '%{http_code}' -X PATCH "${auth[@]}" -d '{"draft":false}' "$api/releases/$id")"
+          [ "$code" = 200 ] || { echo "::error::publishing $TAG answered $code: $(head -c 300 "$HOME/pub.json")"; exit 1; }
+          jq -r '"published \(.tag_name): \(.html_url)"' "$HOME/pub.json"
 
       - uses: actions/checkout@v4
         with:
@@ -464,6 +521,7 @@ jobs:
           S3_KEY_PREFIX="${S3_KEY_PREFIX%/}/releases/${REPO}"
           # Native curl --aws-sigv4 fallback so hanzoai/runner images without awscli2 mirror cleanly.
           if command -v aws >/dev/null 2>&1; then
+            export AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=12
             s3_put() {
               local src="$1" key="$2" ct="${3:-}" cc="${4:-}"
               local args=(--endpoint-url "$S3_EP" s3 cp "$src" "s3://${S3_BUCKET}/${key}" --only-show-errors)
@@ -485,16 +543,19 @@ jobs:
               local src="$1" key="$2" ct="${3:-application/octet-stream}" cc="${4:-}"
               local sha
               sha="$(sha256sum "$src" | awk '{print $1}')"
-              local args=(-fsS --retry 5 --retry-delay 2 --config "$stage/curl-s3.cfg"
+              local args=(-sS --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 --config "$stage/curl-s3.cfg"
                 --aws-sigv4 "aws:amz:${S3_REGION}:s3"
                 -H "x-amz-content-sha256: ${sha}"
                 -H "Content-Type: ${ct}"
                 -T "$src")
               [ -n "$cc" ] && args+=(-H "Cache-Control: ${cc}")
-              curl -q "${args[@]}" "${S3_EP}/${S3_BUCKET}/${key}" >/dev/null
+              # No -f: a refusal (4xx) is not retried, and fails on its code.
+              local code
+              code="$(curl -q "${args[@]}" -o "$stage/s3.out" -w '%{http_code}' "${S3_EP}/${S3_BUCKET}/${key}")"
+              [[ $code == 2* ]] || { echo "::error::S3 answered $code to PUT ${key}: $(head -c 300 "$stage/s3.out")"; return 1; }
             }
             s3_get() {
-              curl -q -fsS --config "$stage/curl-s3.cfg" \
+              curl -q -fsS --retry 12 --retry-delay 10 --retry-connrefused --connect-timeout 20 --config "$stage/curl-s3.cfg" \
                 --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
                 -H "x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" \
                 "${S3_EP}/${S3_BUCKET}/$1" 2>/dev/null || true
@@ -503,7 +564,7 @@ jobs:
           for t in linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64; do
             for ext in ".tar.gz" ".tar.gz.sha256"; do
               f="hanzo-${t}${ext}"
-              curl -q -fsSL --retry 20 --retry-delay 10 --retry-all-errors \
+              curl -q -fsSL --retry 20 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 \
                 "https://github.com/$REPO/releases/download/$TAG/$f" -o "$stage/$f"
             done
             (cd "$stage" && sha256sum -c "hanzo-${t}.tar.gz.sha256")
@@ -587,10 +648,11 @@ jobs:
           [ -n "${KMS_CLIENT_ID:-}" ] && [ -n "${KMS_CLIENT_SECRET:-}" ] || { echo "::error::npm needs the secrets KMS_CLIENT_ID and KMS_CLIENT_SECRET"; exit 1; }
           forge="$(mktemp -d)"
           git init -q "$forge"
-          GIT_TERMINAL_PROMPT=0 git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_KMS_PIN"
+          eval "$RETRY"
+          GIT_TERMINAL_PROMPT=0 retry "hanzoai/ci" git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_KMS_PIN"
           git -C "$forge" cat-file blob "$CI_KMS_PIN:bin/kms" > "$RUNNER_TEMP/kms"
           echo "$CI_KMS_SHA256  $RUNNER_TEMP/kms" | sha256sum -c -
-          NODE_AUTH_TOKEN=$(bash "$RUNNER_TEMP/kms" NPM_TOKEN prod)
+          NODE_AUTH_TOKEN=$(retry "NPM_TOKEN" bash "$RUNNER_TEMP/kms" NPM_TOKEN prod)
           [ -n "$NODE_AUTH_TOKEN" ] || { echo "::error::KMS returned an empty NPM_TOKEN"; exit 1; }
           echo "::add-mask::$NODE_AUTH_TOKEN"
           export NODE_AUTH_TOKEN
@@ -602,7 +664,24 @@ jobs:
           # INSTALLING machine, not on this runner where it would bake one
           # platform's binary into the tarball.
           # --no-provenance: a token publish on Forge 422s without it (same as publish-npm.yml).
-          npm publish --access public --ignore-scripts --no-provenance --registry https://registry.npmjs.org
+          # Retrying is safe: a version publishes once. After a lost answer the
+          # registry is asked whether it has it; a refusal (4xx) fails at once.
+          name="$(node -p 'require("./package.json").name')"
+          v="${GITHUB_REF_NAME#v}"
+          for ((n = 1; n <= 12; n++)); do
+            if npm publish --access public --ignore-scripts --no-provenance --registry https://registry.npmjs.org 2>"$HOME/npm.err"; then
+              cat "$HOME/npm.err" >&2; echo "npm publish: try $n of 12 succeeded"; break
+            else
+              rc=$?
+            fi
+            cat "$HOME/npm.err" >&2
+            grep -qE 'E5[0-9]{2}|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ERR_SOCKET_TIMEOUT|socket hang up' "$HOME/npm.err" || exit "$rc"
+            if [ "$(npm view "$name@$v" version --registry https://registry.npmjs.org)" = "$v" ]; then
+              echo "npm publish: the registry has $name@$v (try $n)"; break
+            fi
+            [ "$n" -lt 12 ] || exit "$rc"
+            sleep 10
+          done
 
   # BUMP THE HOMEBREW TAP, because nothing ever did.
   #
@@ -654,7 +733,11 @@ jobs:
           v="${TAG#v}"
           tap_url="https://github.com/hanzoai/homebrew-tap"
           auth="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          git -c http.extraheader="$auth" clone --depth 1 "$tap_url" tap
+          # Retrying is safe: a failed clone leaves nothing, and pushing the same
+          # commit again changes nothing. Outages only, never a refusal.
+          eval "$RETRY"
+          flaky="$transport"
+          retry "tap clone" git -c http.extraheader="$auth" clone --depth 1 "$tap_url" tap
           git -C tap config --local http.extraheader "$auth"
           f=tap/Formula/hanzo.rb
           test -f "$f"
@@ -665,7 +748,7 @@ jobs:
           # starts the moment it does. Retrying through that window is the fix;
           # failing on the first 504 left the formula a release behind.
           for t in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
-            sha="$(curl -q -fsSL --retry 40 --retry-delay 15 --retry-all-errors \
+            sha="$(curl -q -fsSL --retry 40 --retry-delay 15 --retry-all-errors --retry-connrefused --connect-timeout 20 \
               "https://github.com/$REPO/releases/download/$TAG/hanzo-$t.tar.gz.sha256" | cut -d' ' -f1)"
             [ ${#sha} -eq 64 ] || { echo "::error::no sha256 sidecar for hanzo-$t at $TAG"; exit 1; }
             # Anchored on the asset name, so each checksum lands under its own url.
@@ -682,5 +765,5 @@ jobs:
           cd tap
           if git diff --quiet; then echo "formula is already at $v"; exit 0; fi
           git -c user.name="Zach Kelling" -c user.email=z@zeekay.io commit --trailer "Co-authored-by: Hanzo Dev <dev@hanzo.ai>" -qam "hanzo $v"
-          git push -q "$tap_url" HEAD:main
+          retry "tap push" git push -q "$tap_url" HEAD:main
           echo "tap now at $v"

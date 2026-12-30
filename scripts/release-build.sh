@@ -13,6 +13,7 @@ set -euo pipefail
 die() { echo "::error::release-build: $*" >&2; exit 1; }
 [ $# -eq 2 ] || die 'expected RUST_TARGET test|build'
 target=$1 mode=$2
+eval "${RETRY:?the workflow defines RETRY}"
 case "$mode" in test|build) ;; *) die "unknown mode: $mode" ;; esac
 token_file=${JOB_TOKEN_FILE:-}
 grep -q . "${token_file:-/dev/null}" || die 'JOB_TOKEN_FILE must name a file holding github.token'
@@ -39,6 +40,9 @@ export CARGO_NET_GIT_FETCH_WITH_CLI=true
 (
   header="Authorization: Basic $({ printf 'x-access-token:'; tr -d '\n' <"$token_file"; } | base64 -w0)"
   echo "::add-mask::${header#Authorization: Basic }"
+  # Cargo's own retries cover crate downloads over a slow forge; its git fetches
+  # go through the git CLI, which only `retry` repeats.
+  export CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=120
   export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2
   export GIT_CONFIG_KEY_0=http.https://git.hanzo.ai/hanzoai/.extraheader GIT_CONFIG_VALUE_0="$header"
   export GIT_CONFIG_KEY_1=http.https://factory.hanzo.ai/hanzoai/.extraheader GIT_CONFIG_VALUE_1="$header"
@@ -47,10 +51,10 @@ export CARGO_NET_GIT_FETCH_WITH_CLI=true
   # page of nested causes that never says what to grant.
   urls=$(sed -n 's/^source = "git+\([^?#"]*\).*/\1/p' Cargo.lock | sort -u)
   for url in $urls; do
-    git ls-remote "$url" HEAD >/dev/null ||
+    retry "$url" git ls-remote "$url" HEAD >/dev/null ||
       die "this job's token cannot read $url (a locked dependency). Let hanzoai/cli's Actions token read it: org hanzoai, Settings, Actions, General"
   done
-  cargo fetch --locked
+  retry "cargo fetch" cargo fetch --locked
 )
 rm -f -- "$token_file"
 unset JOB_TOKEN_FILE
@@ -72,7 +76,7 @@ if [ "$target" != "$host" ]; then
   [ -w "$sysroot/lib/rustlib" ] || die "cannot add $target to a read-only toolchain at $sysroot"
   name=rust-std-$version-$target
   file=${RUNNER_TEMP:-/tmp}/$name.tar.xz
-  curl -fsSL --proto '=https' --retry 3 "https://static.rust-lang.org/dist/2026-11-27/$name.tar.xz" -o "$file"
+  curl -fsSL --proto '=https' --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 "https://static.rust-lang.org/dist/2026-11-27/$name.tar.xz" -o "$file"
   printf '%s  %s\n' "$sum" "$file" | sha256sum -c -
   tar -xJf "$file" -C "$sysroot" --strip-components=2 "$name/rust-std-$target"
   rm -f "$file"
