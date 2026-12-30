@@ -7,6 +7,8 @@ use std::process::Command;
 use std::time::Instant;
 
 use super::{run_command, sha256_file, BuildArgs, NativeRunReceipt, TargetKind, TestArgs};
+use crate::commands::project::read_children_peak_rss_kib;
+use crate::commands::serve;
 
 /// Legacy JS/Node test and browser frameworks rejected under `--strict-native`.
 const BANNED_LEGACY_JS_DEPS: &[&str] = &[
@@ -57,6 +59,7 @@ pub(super) fn build_rust(root: &Path, args: &BuildArgs, git_sha: Option<String>)
         target: TargetKind::Rust.as_str().to_string(),
         ok,
         duration_ms: started.elapsed().as_millis() as u64,
+        peak_rss_kib: read_children_peak_rss_kib(),
         git_sha,
         exit_code: code,
         artifact_sha256,
@@ -75,12 +78,14 @@ pub(super) fn test_rust(root: &Path, args: &TestArgs, git_sha: Option<String>) -
         if let Some(f) = &args.filter {
             cmd.arg(f);
         }
+        cmd.args(&args.args);
         "cargo-nextest"
     } else {
         cmd.args(["test", "--no-fail-fast"]);
         if let Some(f) = &args.filter {
             cmd.arg(f);
         }
+        cmd.args(&args.args);
         "cargo-test"
     };
     apply_sccache(&mut cmd);
@@ -91,6 +96,7 @@ pub(super) fn test_rust(root: &Path, args: &TestArgs, git_sha: Option<String>) -
         target: TargetKind::Rust.as_str().to_string(),
         ok: code == 0,
         duration_ms: started.elapsed().as_millis() as u64,
+        peak_rss_kib: read_children_peak_rss_kib(),
         git_sha,
         exit_code: code,
         artifact_sha256: None,
@@ -207,6 +213,7 @@ pub(super) fn build_go(root: &Path, args: &BuildArgs, git_sha: Option<String>) -
         target: TargetKind::Go.as_str().to_string(),
         ok: exit_code == 0,
         duration_ms: started.elapsed().as_millis() as u64,
+        peak_rss_kib: read_children_peak_rss_kib(),
         git_sha,
         exit_code,
         artifact_sha256: None,
@@ -229,6 +236,7 @@ pub(super) fn test_go(root: &Path, args: &TestArgs, git_sha: Option<String>) -> 
     if let Some(f) = &args.filter {
         cmd.args(["-run", f]);
     }
+    cmd.args(&args.args);
     cmd.arg("./...");
     let (code, tail) = run_command(&mut cmd, args.json)?;
     Ok(NativeRunReceipt {
@@ -237,6 +245,7 @@ pub(super) fn test_go(root: &Path, args: &TestArgs, git_sha: Option<String>) -> 
         target: TargetKind::Go.as_str().to_string(),
         ok: code == 0,
         duration_ms: started.elapsed().as_millis() as u64,
+        peak_rss_kib: read_children_peak_rss_kib(),
         git_sha,
         exit_code: code,
         artifact_sha256: None,
@@ -276,6 +285,7 @@ pub(super) fn build_cpp(root: &Path, args: &BuildArgs, git_sha: Option<String>) 
             target: TargetKind::Cpp.as_str().to_string(),
             ok: false,
             duration_ms: started.elapsed().as_millis() as u64,
+            peak_rss_kib: read_children_peak_rss_kib(),
             git_sha,
             exit_code: cfg_code,
             artifact_sha256: None,
@@ -296,6 +306,7 @@ pub(super) fn build_cpp(root: &Path, args: &BuildArgs, git_sha: Option<String>) 
         target: TargetKind::Cpp.as_str().to_string(),
         ok: code == 0,
         duration_ms: started.elapsed().as_millis() as u64,
+        peak_rss_kib: read_children_peak_rss_kib(),
         git_sha,
         exit_code: code,
         artifact_sha256: None,
@@ -312,6 +323,7 @@ pub(super) fn test_cpp(root: &Path, args: &TestArgs, git_sha: Option<String>) ->
     if let Some(f) = &args.filter {
         cmd.args(["-R", f]);
     }
+    cmd.args(&args.args);
     let (code, tail) = run_command(&mut cmd, args.json)?;
     Ok(NativeRunReceipt {
         kind: "test".to_string(),
@@ -319,6 +331,7 @@ pub(super) fn test_cpp(root: &Path, args: &TestArgs, git_sha: Option<String>) ->
         target: TargetKind::Cpp.as_str().to_string(),
         ok: code == 0,
         duration_ms: started.elapsed().as_millis() as u64,
+        peak_rss_kib: read_children_peak_rss_kib(),
         git_sha,
         exit_code: code,
         artifact_sha256: None,
@@ -327,7 +340,7 @@ pub(super) fn test_cpp(root: &Path, args: &TestArgs, git_sha: Option<String>) ->
     })
 }
 
-// ── TypeScript / Bun / esbuild Toolchain ─────────────────────────────────────
+// ── TypeScript / Pure Bun Toolchain ──────────────────────────────────────────
 
 /// Scan `package.json` for banned legacy JS/Node test & browser frameworks.
 pub fn check_strict_native_deps(package_json: &Path) -> Result<Vec<String>> {
@@ -369,55 +382,73 @@ pub fn check_strict_native_deps(package_json: &Path) -> Result<Vec<String>> {
 pub(super) fn build_ts(root: &Path, args: &BuildArgs, git_sha: Option<String>) -> Result<NativeRunReceipt> {
     let started = Instant::now();
     let pkg_path = root.join("package.json");
-    let custom_framework_build = std::fs::read_to_string(&pkg_path)
+    let has_build_script = std::fs::read_to_string(&pkg_path)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| {
             v.get("scripts")
                 .and_then(|s| s.get("build"))
                 .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
+                .map(|s| !s.trim().is_empty())
         })
-        .is_some_and(|script| {
-            let lower = script.to_ascii_lowercase();
-            lower.contains("vite") || lower.contains("next") || lower.contains("astro")
-        });
+        .unwrap_or(false);
 
-    let direct_entry = ["src/index.ts", "src/main.ts", "index.ts"]
-        .iter()
-        .map(|p| root.join(p))
-        .find(|p| p.is_file());
-
-    let (toolchain, mut cmd) = if let Some(entry) =
-        (!custom_framework_build && which::which("bun").is_ok())
-            .then_some(direct_entry.as_ref())
-            .flatten()
+    if !has_build_script
+        && matches!(
+            serve::detect_project(root),
+            Ok(serve::ProjectKind::WebSpa { .. } | serve::ProjectKind::Static)
+        )
     {
-        let mut c = Command::new("bun");
+        let out_dir = root.join("dist");
+        let report = serve::build_project(root, &out_dir, true)?;
+        return Ok(NativeRunReceipt {
+            kind: "build".to_string(),
+            toolchain: report.bundler.to_string(),
+            target: TargetKind::TypeScript.as_str().to_string(),
+            ok: true,
+            duration_ms: started.elapsed().as_millis() as u64,
+            peak_rss_kib: read_children_peak_rss_kib(),
+            git_sha,
+            exit_code: 0,
+            artifact_sha256: None,
+            summary: Some(format!("built {}", report.out_dir.display())),
+            results: Vec::new(),
+        });
+    }
+
+    let bun = serve::find_bun()
+        .context("`bun` not found on PATH or ~/.bun/bin (native Bun is required for TS/JS builds)")?;
+
+    let direct_entry = [
+        "src/index.tsx",
+        "src/index.ts",
+        "src/main.tsx",
+        "src/main.ts",
+        "index.tsx",
+        "index.ts",
+    ]
+    .iter()
+    .map(|p| root.join(p))
+    .find(|p| p.is_file());
+
+    let (toolchain, mut cmd) = if has_build_script {
+        let mut c = Command::new(&bun);
+        c.current_dir(root).args(["run", "build"]);
+        ("bun", c)
+    } else if let Some(entry) = direct_entry {
+        let mut c = Command::new(&bun);
         c.current_dir(root)
             .arg("build")
             .arg(entry)
             .args(["--outdir", "dist"]);
+        if args.release {
+            c.arg("--minify");
+        }
         ("bun-build", c)
-    } else if let Some(entry) = (!custom_framework_build && which::which("esbuild").is_ok())
-        .then_some(direct_entry.as_ref())
-        .flatten()
-    {
-        let mut c = Command::new("esbuild");
-        c.current_dir(root)
-            .arg(entry)
-            .args(["--bundle", "--outdir=dist"]);
-        ("esbuild", c)
-    } else if which::which("pnpm").is_ok() {
-        let mut c = Command::new("pnpm");
-        c.current_dir(root).args(["run", "build"]);
-        ("pnpm", c)
-    } else if which::which("bun").is_ok() {
-        let mut c = Command::new("bun");
+    } else {
+        let mut c = Command::new(&bun);
         c.current_dir(root).args(["run", "build"]);
         ("bun", c)
-    } else {
-        bail!("neither `bun`, `esbuild`, nor `pnpm` was found on PATH for TypeScript build");
     };
 
     let (code, tail) = run_command(&mut cmd, args.json)?;
@@ -427,6 +458,7 @@ pub(super) fn build_ts(root: &Path, args: &BuildArgs, git_sha: Option<String>) -
         target: TargetKind::TypeScript.as_str().to_string(),
         ok: code == 0,
         duration_ms: started.elapsed().as_millis() as u64,
+        peak_rss_kib: read_children_peak_rss_kib(),
         git_sha,
         exit_code: code,
         artifact_sha256: None,
@@ -446,6 +478,7 @@ pub(super) fn test_ts(root: &Path, args: &TestArgs, git_sha: Option<String>) -> 
                 target: TargetKind::TypeScript.as_str().to_string(),
                 ok: false,
                 duration_ms: started.elapsed().as_millis() as u64,
+                peak_rss_kib: None,
                 git_sha,
                 exit_code: 1,
                 artifact_sha256: None,
@@ -458,13 +491,14 @@ pub(super) fn test_ts(root: &Path, args: &TestArgs, git_sha: Option<String>) -> 
         }
     }
 
-    let bun = which::which("bun")
-        .context("`bun` not found on PATH (native Zig `bun test` is required for TypeScript tests)")?;
+    let bun = serve::find_bun()
+        .context("`bun` not found on PATH or ~/.bun/bin (native Zig `bun test` is required for TypeScript tests)")?;
     let mut cmd = Command::new(bun);
     cmd.current_dir(root).arg("test");
     if let Some(f) = &args.filter {
         cmd.arg(f);
     }
+    cmd.args(&args.args);
     let (code, tail) = run_command(&mut cmd, args.json)?;
     Ok(NativeRunReceipt {
         kind: "test".to_string(),
@@ -472,6 +506,63 @@ pub(super) fn test_ts(root: &Path, args: &TestArgs, git_sha: Option<String>) -> 
         target: TargetKind::TypeScript.as_str().to_string(),
         ok: code == 0,
         duration_ms: started.elapsed().as_millis() as u64,
+        peak_rss_kib: read_children_peak_rss_kib(),
+        git_sha,
+        exit_code: code,
+        artifact_sha256: None,
+        summary: (!tail.is_empty()).then_some(tail),
+        results: Vec::new(),
+    })
+}
+
+// ── Python (uv) Toolchain ────────────────────────────────────────────────────
+
+pub(super) fn build_python(
+    root: &Path,
+    args: &BuildArgs,
+    git_sha: Option<String>,
+) -> Result<NativeRunReceipt> {
+    let started = Instant::now();
+    let uv = which::which("uv").context("`uv` not found on PATH for Python build")?;
+    let mut cmd = Command::new(uv);
+    cmd.current_dir(root).arg("build");
+    let (code, tail) = run_command(&mut cmd, args.json)?;
+    Ok(NativeRunReceipt {
+        kind: "build".to_string(),
+        toolchain: "uv-build".to_string(),
+        target: TargetKind::Python.as_str().to_string(),
+        ok: code == 0,
+        duration_ms: started.elapsed().as_millis() as u64,
+        peak_rss_kib: read_children_peak_rss_kib(),
+        git_sha,
+        exit_code: code,
+        artifact_sha256: None,
+        summary: (!tail.is_empty()).then_some(tail),
+        results: Vec::new(),
+    })
+}
+
+pub(super) fn test_python(
+    root: &Path,
+    args: &TestArgs,
+    git_sha: Option<String>,
+) -> Result<NativeRunReceipt> {
+    let started = Instant::now();
+    let uv = which::which("uv").context("`uv` not found on PATH for Python tests")?;
+    let mut cmd = Command::new(uv);
+    cmd.current_dir(root).args(["run", "pytest"]);
+    if let Some(f) = &args.filter {
+        cmd.args(["-k", f]);
+    }
+    cmd.args(&args.args);
+    let (code, tail) = run_command(&mut cmd, args.json)?;
+    Ok(NativeRunReceipt {
+        kind: "test".to_string(),
+        toolchain: "uv-pytest".to_string(),
+        target: TargetKind::Python.as_str().to_string(),
+        ok: code == 0,
+        duration_ms: started.elapsed().as_millis() as u64,
+        peak_rss_kib: read_children_peak_rss_kib(),
         git_sha,
         exit_code: code,
         artifact_sha256: None,

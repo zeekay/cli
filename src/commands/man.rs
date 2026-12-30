@@ -1,7 +1,7 @@
 //! The root man page — what `hanzo --help` prints.
 //!
-//! Renders strictly the 33 canonical top-level commands read directly off the
-//! Clap parser: 17 canonical nouns, 10 universal lifecycle verbs, and 5 onboarding
+//! Renders strictly the 34 canonical top-level commands read directly off the
+//! Clap parser: 17 canonical nouns, 11 universal lifecycle verbs, and 5 onboarding
 //! & connection verbs (`login`, `init`, `link`, `contribute`, `doctor`) plus `upgrade`. Generated
 //! cloud products live cleanly beneath `hanzo cloud <product>`.
 
@@ -13,7 +13,7 @@ pub const CANONICAL_NOUNS: &[&str] = &[
 ];
 
 pub const LIFECYCLE_VERBS: &[&str] = &[
-    "build", "test", "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
+    "build", "test", "serve", "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
 ];
 
 pub const ONBOARDING_VERBS: &[&str] = &["login", "init", "link", "contribute", "upgrade", "doctor"];
@@ -51,7 +51,7 @@ fn about_of(cmd: &clap::Command, name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Render the consolidated root man page for the 33 canonical top-level commands.
+/// Render the consolidated root man page for the 34 canonical top-level commands.
 pub fn page(cmd: &clap::Command) -> String {
     let mut cmd = cmd.clone();
     cmd.build();
@@ -83,7 +83,7 @@ pub fn page(cmd: &clap::Command) -> String {
     o.push_str(
         "    The hanzo CLI consolidates development, research, model weights, datasets,\n\
          \x20   HMEM memory banks, agents, compute fleets, and cloud products into one\n\
-         \x20   orthogonal pure-Rust grammar: 17 canonical nouns, 10 lifecycle verbs, and\n\
+         \x20   orthogonal pure-Rust grammar: 17 canonical nouns, 11 lifecycle verbs, and\n\
          \x20   5 onboarding/connection verbs.\n\n\
          \x20   `hanzo` on its own starts an AI coding session (`hanzo dev` is the same).\n\
          \x20   Sign in with `hanzo login` (or `hanzo auth login`); stream live events with\n\
@@ -118,7 +118,7 @@ pub fn page(cmd: &clap::Command) -> String {
         entry(&mut o, name, &about_of(cmd, name));
     }
 
-    o.push_str(&format!("{}\n", b("LIFECYCLE VERBS (10)")));
+    o.push_str(&format!("{}\n", b("LIFECYCLE VERBS (11)")));
     for &name in LIFECYCLE_VERBS {
         entry(&mut o, name, &about_of(cmd, name));
     }
@@ -167,7 +167,7 @@ mod tests {
             .chain(ONBOARDING_VERBS.iter())
             .copied()
             .collect();
-        assert_eq!(expected.len(), 33);
+        assert_eq!(expected.len(), 34);
 
         let expected_set: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
         let actual_set: std::collections::BTreeSet<&str> = merged
@@ -175,7 +175,7 @@ mod tests {
             .map(clap::Command::get_name)
             .collect();
         assert_eq!(actual_set, expected_set);
-        assert_eq!(merged.get_subcommands().count(), 33);
+        assert_eq!(merged.get_subcommands().count(), 34);
 
         for name in &expected {
             let sub = hand.find_subcommand(name).expect("command exists");

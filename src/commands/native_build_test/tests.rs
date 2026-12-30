@@ -18,6 +18,7 @@ fn detects_single_and_polyglot_targets_without_container() {
     std::fs::write(dir.path().join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.20)\n")
         .unwrap();
     std::fs::write(dir.path().join("package.json"), "{}\n").unwrap();
+    std::fs::write(dir.path().join("pyproject.toml"), "[project]\nname=\"x\"\n").unwrap();
     let zips = dir.path().join("ZIPs");
     std::fs::create_dir_all(&zips).unwrap();
     std::fs::write(
@@ -33,6 +34,7 @@ fn detects_single_and_polyglot_targets_without_container() {
             TargetKind::Go,
             TargetKind::Cpp,
             TargetKind::TypeScript,
+            TargetKind::Python,
             TargetKind::SpecCorpus,
         ]
     );
@@ -143,6 +145,7 @@ fn receipt_serializes_required_json_fields() {
         target: TargetKind::Rust.as_str().to_string(),
         ok: true,
         duration_ms: 420,
+        peak_rss_kib: Some(32768),
         git_sha: Some("88dc2dead62b".to_string()),
         exit_code: 0,
         artifact_sha256: Some("abc123".to_string()),
@@ -155,6 +158,7 @@ fn receipt_serializes_required_json_fields() {
     assert_eq!(v["target"], "rust");
     assert_eq!(v["ok"], true);
     assert_eq!(v["duration_ms"], 420);
+    assert_eq!(v["peak_rss_kib"], 32768);
     assert_eq!(v["git_sha"], "88dc2dead62b");
     assert_eq!(v["exit_code"], 0);
     assert_eq!(v["artifact_sha256"], "abc123");

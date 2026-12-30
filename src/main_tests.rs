@@ -13,7 +13,7 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_17_nouns_10_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
+fn strict_top_level_grammar_is_exactly_17_nouns_11_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
@@ -36,9 +36,10 @@ fn strict_top_level_grammar_is_exactly_17_nouns_10_lifecycle_verbs_5_onboarding_
         "cloud",
         "auth",
         "config",
-        // 10 universal lifecycle verbs (including native `build` and `test`)
+        // 11 universal lifecycle verbs (including native `build`, `test`, `serve`)
         "build",
         "test",
+        "serve",
         "run",
         "ps",
         "logs",
@@ -56,7 +57,7 @@ fn strict_top_level_grammar_is_exactly_17_nouns_10_lifecycle_verbs_5_onboarding_
         "upgrade",
         "doctor",
     ];
-    assert_eq!(expected.len(), 33);
+    assert_eq!(expected.len(), 34);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -69,13 +70,13 @@ fn strict_top_level_grammar_is_exactly_17_nouns_10_lifecycle_verbs_5_onboarding_
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 33"
+        "hand-written top-level commands must match exact 34"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 33 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 34 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 33);
+    assert_eq!(merged.get_subcommands().count(), 34);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -297,7 +298,7 @@ fn agent_desktop_and_canonical_nouns_parse() {
     assert_eq!(code.model.as_deref(), Some("enso"));
     assert_eq!(code.positional.as_deref(), Some("browse docs"));
 
-    // Universal lifecycle verbs parse cleanly (including native `build` and `test`).
+    // Universal lifecycle verbs parse cleanly (including local & `--cloud` `build`, `test`, `serve`).
     assert!(Cli::try_parse_from(["hanzo", "build", "--release", "--json"]).is_ok());
     assert!(
         Cli::try_parse_from(["hanzo", "build", "--arch", "amd64,arm64", "--target", "go"]).is_ok()
@@ -305,10 +306,33 @@ fn agent_desktop_and_canonical_nouns_parse() {
     assert!(
         Cli::try_parse_from(["hanzo", "build", "--image", "-t", "ghcr.io/hanzoai/app:v1"]).is_ok()
     );
+    assert!(Cli::try_parse_from([
+        "hanzo", "build", "./app", "--cloud", "--lang", "bun", "--kind", "web", "-t", "v1.0.0"
+    ])
+    .is_ok());
     assert!(Cli::try_parse_from(["hanzo", "test", "--strict-native", "--json"]).is_ok());
     assert!(
         Cli::try_parse_from(["hanzo", "test", ".", "--filter", "zooLineage", "--no-cache"]).is_ok()
     );
+    assert!(Cli::try_parse_from([
+        "hanzo", "test", "--cloud", "--filter", "auth", "--", "--bail"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "serve"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "serve", "./app", "--port", "4000"]).is_ok());
+    assert!(Cli::try_parse_from([
+        "hanzo",
+        "serve",
+        "--cloud",
+        "--domain",
+        "app.hanzo.ai",
+        "--entrypoint",
+        "bun run start"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "cloud", "build", "-t", "app:dev"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "cloud", "serve", "--port", "3300"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "ci", "build", "-t", "ghcr.io/hanzoai/app:1"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "run", "zen7", "hello"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "ps", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "logs", "run-1", "--namespace", "runs"]).is_ok());

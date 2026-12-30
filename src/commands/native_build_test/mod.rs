@@ -3,11 +3,11 @@
 //! Replaces slow Python/JS/Jest/shell wrapper scripts with one native Rust
 //! orchestrator supporting Rust (`cargo` / `cargo-nextest` + `sccache`), Go
 //! (`go1.27.1` + `-race`), C++ (`cmake -G Ninja` + `ctest`), TypeScript
-//! (`bun build` / `esbuild` / `bun test` + `--strict-native`), pure-Rust
-//! `HIPs/` & `ZIPs/` spec corpus validation, and backwards-compatible
-//! container/web/cloud BuildKit delegation.
+//! (pure `bun build` / `bun test` + `--strict-native`), Python (`uv build` /
+//! `uv run pytest`), pure-Rust `HIPs/` & `ZIPs/` spec corpus validation,
+//! BuildKit container delegation, and `--cloud` (`POST /v1/build`, `POST /v1/test`).
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,6 +34,7 @@ pub enum TargetKind {
     Go,
     Cpp,
     TypeScript,
+    Python,
     SpecCorpus,
     Container,
 }
@@ -45,6 +46,7 @@ impl TargetKind {
             Self::Go => "go",
             Self::Cpp => "cpp",
             Self::TypeScript => "ts",
+            Self::Python => "python",
             Self::SpecCorpus => "specs",
             Self::Container => "container",
         }
@@ -56,10 +58,11 @@ impl TargetKind {
             "go" | "golang" => Ok(Self::Go),
             "cpp" | "c++" | "cmake" => Ok(Self::Cpp),
             "ts" | "typescript" | "js" | "bun" => Ok(Self::TypeScript),
+            "python" | "py" | "uv" => Ok(Self::Python),
             "specs" | "spec" | "hips" | "zips" => Ok(Self::SpecCorpus),
             "container" | "docker" | "image" => Ok(Self::Container),
             other => bail!(
-                "unknown target `{other}` (expected one of: rust, go, cpp, ts, specs, container)"
+                "unknown target `{other}` (expected one of: rust, go, cpp, ts, python, specs, container)"
             ),
         }
     }
@@ -72,6 +75,8 @@ pub struct NativeRunReceipt {
     pub target: String,
     pub ok: bool,
     pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub peak_rss_kib: Option<u64>,
     pub git_sha: Option<String>,
     pub exit_code: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +88,7 @@ pub struct NativeRunReceipt {
 }
 
 #[derive(clap::Args, Debug, Clone)]
+#[command(subcommand_precedence_over_arg = true)]
 pub struct BuildArgs {
     /// Project directory or build context [default: .]
     #[arg(default_value = ".")]
@@ -100,7 +106,7 @@ pub struct BuildArgs {
     #[arg(long, value_delimiter = ',')]
     pub arch: Vec<String>,
 
-    /// Explicit target (`rust|go|cpp|ts|container`) or Dockerfile stage when building an image
+    /// Explicit target (`rust|go|cpp|ts|python|container`) or Dockerfile stage when building an image
     #[arg(long, value_name = "TARGET")]
     pub target: Option<String>,
 
@@ -112,11 +118,27 @@ pub struct BuildArgs {
     #[arg(long)]
     pub image: bool,
 
-    /// Build on Hanzo Factory cloud CI runners
+    /// Build in Hanzo Cloud (`POST /v1/build`)
     #[arg(long)]
     pub cloud: bool,
 
-    /// Build a static web/Vite project (`hanzo.yml`) and emit a SHA-256 `/v1/build` receipt
+    /// Repository override (`owner/name` or URL) for `--cloud`
+    #[arg(long, value_name = "REPO")]
+    pub repo: Option<String>,
+
+    /// Git ref/branch/SHA override for `--cloud`
+    #[arg(long = "ref", value_name = "REF")]
+    pub git_ref: Option<String>,
+
+    /// Project language override (`bun`, `go`, `rust`, `python`, `container`)
+    #[arg(long, value_name = "LANG")]
+    pub lang: Option<String>,
+
+    /// Build artifact kind for `--cloud` (e.g. `binary`, `image`, `web`)
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
+
+    /// Build a static web project (`dist/`) via native Bun bundler
     #[arg(long, visible_alias = "static")]
     pub web: bool,
 
@@ -214,9 +236,29 @@ pub struct TestArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Explicit target (`rust|go|cpp|ts|specs`)
+    /// Explicit target (`rust|go|cpp|ts|python|specs`)
     #[arg(long, value_name = "TARGET")]
     pub target: Option<String>,
+
+    /// Run tests in Hanzo Cloud (`POST /v1/test`)
+    #[arg(long)]
+    pub cloud: bool,
+
+    /// Repository override (`owner/name` or URL) for `--cloud`
+    #[arg(long, value_name = "REPO")]
+    pub repo: Option<String>,
+
+    /// Git ref/branch/SHA override for `--cloud`
+    #[arg(long = "ref", value_name = "REF")]
+    pub git_ref: Option<String>,
+
+    /// Project language override (`bun`, `go`, `rust`, `python`)
+    #[arg(long, value_name = "LANG")]
+    pub lang: Option<String>,
+
+    /// Additional filter or runner arguments passed through after `--`
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
 }
 
 /// Detect all native project targets in `root`.
@@ -233,8 +275,14 @@ pub fn detect_targets(root: &Path) -> Vec<TargetKind> {
     if root.join("CMakeLists.txt").is_file() {
         out.push(TargetKind::Cpp);
     }
-    if root.join("package.json").is_file() {
+    if root.join("bun.lock").is_file()
+        || root.join("bun.lockb").is_file()
+        || root.join("package.json").is_file()
+    {
         out.push(TargetKind::TypeScript);
+    }
+    if root.join("pyproject.toml").is_file() {
+        out.push(TargetKind::Python);
     }
     if specs::find_spec_corpus(root).is_some() {
         out.push(TargetKind::SpecCorpus);
@@ -245,17 +293,31 @@ pub fn detect_targets(root: &Path) -> Vec<TargetKind> {
 /// Entry point for `hanzo build`.
 pub async fn run_build(config: &mut Config, args: BuildArgs) -> Result<()> {
     if args.cloud {
-        let tag = args
-            .tags
-            .first()
-            .ok_or_else(|| anyhow!("--cloud build requires `-t/--tag registry/repository:tag`"))?;
-        return commands::factory::build(
+        if (args.image || args.file.is_some() || !args.platform.is_empty())
+            && !args.tags.is_empty()
+        {
+            return commands::factory::build(
+                config,
+                &args.path,
+                args.file.as_deref(),
+                &args.tags[0],
+                &args.platform,
+                args.json,
+            )
+            .await;
+        }
+        let lang = args.lang.as_deref().or(args.target.as_deref());
+        return commands::project::run_cloud_build(
             config,
-            &args.path,
-            args.file.as_deref(),
-            tag,
-            &args.platform,
-            args.json,
+            commands::project::CloudBuildRequest {
+                dir: &args.path,
+                repo: args.repo.as_deref(),
+                git_ref: args.git_ref.as_deref(),
+                lang,
+                kind: args.kind.as_deref(),
+                tag: args.tags.first().map(String::as_str),
+                json: args.json,
+            },
         )
         .await;
     }
@@ -289,7 +351,8 @@ pub async fn run_build(config: &mut Config, args: BuildArgs) -> Result<()> {
     }
 
     let root = resolve_root(&args.path)?;
-    let targets = select_targets(&root, args.target.as_deref(), args.all, false)?;
+    let explicit = args.lang.as_deref().or(args.target.as_deref());
+    let targets = select_targets(&root, explicit, args.all, false)?;
     let git_sha = current_git_sha(&root);
     let started = Instant::now();
 
@@ -312,9 +375,27 @@ pub async fn run_build(config: &mut Config, args: BuildArgs) -> Result<()> {
 }
 
 /// Entry point for `hanzo test`.
-pub async fn run_test(args: TestArgs) -> Result<()> {
+pub async fn run_test(config: &mut Config, args: TestArgs) -> Result<()> {
+    if args.cloud {
+        let lang = args.lang.as_deref().or(args.target.as_deref());
+        return commands::project::run_cloud_test(
+            config,
+            commands::project::CloudTestRequest {
+                dir: &args.path,
+                repo: args.repo.as_deref(),
+                git_ref: args.git_ref.as_deref(),
+                lang,
+                filter: args.filter.as_deref(),
+                args: &args.args,
+                json: args.json,
+            },
+        )
+        .await;
+    }
+
     let root = resolve_root(&args.path)?;
-    let targets = select_targets(&root, args.target.as_deref(), args.all, true)?;
+    let explicit = args.lang.as_deref().or(args.target.as_deref());
+    let targets = select_targets(&root, explicit, args.all, true)?;
     let git_sha = current_git_sha(&root);
     let started = Instant::now();
 
@@ -363,7 +444,7 @@ fn select_targets(
     }
     if detected.is_empty() {
         bail!(
-            "no native project detected in {} (expected Cargo.toml, go.mod, CMakeLists.txt, package.json{})",
+            "no native project detected in {} (expected Cargo.toml, go.mod, CMakeLists.txt, bun.lock/package.json, pyproject.toml{})",
             root.display(),
             if allow_specs { ", or HIPs/ZIPs corpus" } else { "" }
         );
@@ -386,6 +467,7 @@ fn execute_build_target(
         TargetKind::Go => toolchains::build_go(root, args, git_sha),
         TargetKind::Cpp => toolchains::build_cpp(root, args, git_sha),
         TargetKind::TypeScript => toolchains::build_ts(root, args, git_sha),
+        TargetKind::Python => toolchains::build_python(root, args, git_sha),
         TargetKind::SpecCorpus => {
             let report = validate_spec_corpus(root)?;
             Ok(specs::receipt_from_spec_report("build", report, git_sha))
@@ -407,6 +489,7 @@ fn execute_test_target(
         TargetKind::Go => toolchains::test_go(root, args, git_sha),
         TargetKind::Cpp => toolchains::test_cpp(root, args, git_sha),
         TargetKind::TypeScript => toolchains::test_ts(root, args, git_sha),
+        TargetKind::Python => toolchains::test_python(root, args, git_sha),
         TargetKind::SpecCorpus => {
             let report = validate_spec_corpus(root)?;
             Ok(specs::receipt_from_spec_report("test", report, git_sha))
@@ -492,12 +575,14 @@ fn aggregate_receipts(
         .unwrap_or(0);
     let toolchains: Vec<&str> = receipts.iter().map(|r| r.toolchain.as_str()).collect();
     let passed = receipts.iter().filter(|r| r.ok).count();
+    let peak_rss_kib = receipts.iter().filter_map(|r| r.peak_rss_kib).max();
     NativeRunReceipt {
         kind: kind.to_string(),
         toolchain: toolchains.join("+"),
         target: "polyglot".to_string(),
         ok,
         duration_ms: elapsed.as_millis() as u64,
+        peak_rss_kib,
         git_sha,
         exit_code,
         artifact_sha256: None,
@@ -518,11 +603,12 @@ fn emit_receipt(receipt: &NativeRunReceipt, json: bool) -> Result<()> {
     };
     println!();
     println!(
-        "{:<10} {:<20} {:<8} {:<10} {}",
+        "{:<10} {:<20} {:<8} {:<10} {:<12} {}",
         "TARGET".bold(),
         "TOOLCHAIN".bold(),
         "STATUS".bold(),
         "DURATION".bold(),
+        "PEAK RSS".bold(),
         "DETAILS".bold()
     );
     for r in rows {
@@ -531,13 +617,19 @@ fn emit_receipt(receipt: &NativeRunReceipt, json: bool) -> Result<()> {
         } else {
             format!("FAIL({})", r.exit_code).red().bold().to_string()
         };
+        let rss = r
+            .peak_rss_kib
+            .filter(|k| *k > 0)
+            .map(|k| format!("{:.1} MiB", k as f64 / 1024.0))
+            .unwrap_or_else(|| "-".to_string());
         let details = r.summary.as_deref().unwrap_or("-");
         println!(
-            "{:<10} {:<20} {:<8} {:<10} {}",
+            "{:<10} {:<20} {:<8} {:<10} {:<12} {}",
             r.target,
             r.toolchain,
             status,
             format!("{}ms", r.duration_ms),
+            rss,
             details
         );
     }

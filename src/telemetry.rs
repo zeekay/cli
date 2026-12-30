@@ -127,6 +127,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Config { .. } => "config",
         Commands::Build(..) => "build",
         Commands::Test(..) => "test",
+        Commands::Serve(..) => "serve",
         Commands::Run { .. } => "run",
         Commands::Ps { .. } => "ps",
         Commands::Logs { .. } => "logs",

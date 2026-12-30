@@ -400,7 +400,7 @@ impl OperationSpec {
 fn is_top_level_absorbed_product(product: &str) -> bool {
     matches!(
         product,
-        "dev" | "git" | "ci" | "cd" | "agent" | "compute" | "auth" | "cloud"
+        "dev" | "git" | "ci" | "cd" | "agent" | "compute" | "auth" | "cloud" | "build"
     )
 }
 
@@ -562,7 +562,61 @@ fn builtin_operations() -> Vec<OperationSpec> {
     });
 
     vec![
-        // ── 8 Universal Lifecycle Verbs ──────────────────────────────────────
+        // ── 11 Universal Lifecycle Verbs ─────────────────────────────────────
+        builtin(
+            &["build"],
+            "Build a project locally (Bun, Rust, Go, C++, Python, or BuildKit microVM) or in Hanzo Cloud",
+            obj_schema(
+                json!({
+                    "dir": { "type": "string", "description": "Project directory (defaults to .)" },
+                    "cloud": { "type": "boolean" },
+                    "lang": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["build:write"],
+            true,
+            true,
+        ),
+        builtin(
+            &["test"],
+            "Run project tests locally (Bun, Rust, Go, C++, Python) or in Hanzo Cloud",
+            obj_schema(
+                json!({
+                    "dir": { "type": "string", "description": "Project directory (defaults to .)" },
+                    "cloud": { "type": "boolean" },
+                    "lang": { "type": "string" },
+                    "filter": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["test:write"],
+            true,
+            true,
+        ),
+        builtin(
+            &["serve"],
+            "Serve a project locally (Bun-native dev/preview server, Go, Rust, Python) or in Hanzo Cloud",
+            obj_schema(
+                json!({
+                    "dir": { "type": "string", "description": "Project directory (defaults to .)" },
+                    "cloud": { "type": "boolean" },
+                    "port": { "type": "integer" },
+                    "domain": { "type": "string" },
+                    "entrypoint": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["serve:write"],
+            true,
+            true,
+        ),
         builtin(
             &["run"],
             "Execute a model, project, app, script, or container locally or on the fleet",

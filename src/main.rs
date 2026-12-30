@@ -63,7 +63,7 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 17 canonical nouns + 10 universal lifecycle verbs + 5 onboarding/connection verbs (32 total).
+/// 17 canonical nouns + 11 universal lifecycle verbs + 6 onboarding/connection/upgrade verbs (34 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
@@ -154,12 +154,15 @@ enum Commands {
         command: ConfigCommands,
     },
 
-    // ── 10 Universal Lifecycle Verbs ─────────────────────────────────────────
-    /// Native polyglot build (Rust, Go, C++, TypeScript, or BuildKit container via `--image`)
+    // ── 11 Universal Lifecycle Verbs ─────────────────────────────────────────
+    /// Native polyglot build (Bun, Rust, Go, C++, Python, BuildKit container, or `--cloud`)
     Build(commands::native_build_test::BuildArgs),
 
-    /// Native polyglot test & spec corpus validator (`cargo-nextest`, `go1.27.1 -race`, `ctest`, `bun test`, HIPs/ZIPs)
+    /// Native polyglot test & spec corpus validator (`bun test`, `cargo-nextest`, `go1.27.1 -race`, `ctest`, `uv run pytest`, HIPs/ZIPs, or `--cloud`)
     Test(commands::native_build_test::TestArgs),
+
+    /// Serve a project locally (Bun-native dev/preview server, Go, Rust, Python) or in Hanzo Cloud (`--cloud`)
+    Serve(commands::serve::Args),
 
     /// Execute an application, model, agent, or workload
     Run {

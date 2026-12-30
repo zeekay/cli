@@ -332,6 +332,7 @@ pub(super) fn receipt_from_spec_report(
         target: TargetKind::SpecCorpus.as_str().to_string(),
         ok,
         duration_ms: report.duration_ms,
+        peak_rss_kib: None,
         git_sha,
         exit_code: if ok { 0 } else { 1 },
         artifact_sha256: None,
