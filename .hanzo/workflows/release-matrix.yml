@@ -332,6 +332,14 @@ jobs:
           cat "$asset.sha256"
           echo "packaged $asset"
 
+      # THE LIMIT OF THE PUBLISHING STEPS, known and not fixed. On a tag run the
+      # shell of the upload step below is found on a PATH that starts with
+      # ~/.cargo/bin, and $GITHUB_ENV can carry BASH_ENV or LD_PRELOAD. So
+      # dependency code that ran earlier in this job can take GH_PAT; the
+      # hardening inside the step stops accidents only. The fix is to build and
+      # publish in separate jobs, which needs files passed between jobs, and no
+      # run on record shows upload-artifact working on this forge.
+      #
       # Publish STRAIGHT from the build job, over the REST API.
       #
       # No artifact round-trip: the org's artifact storage quota is exhausted and
@@ -491,10 +499,16 @@ jobs:
         with:
           sparse-checkout: install.sh
 
-      # The release is already public here, so a mirror that cannot run warns
-      # instead of failing: failing would also hold back npm and the tap.
+      # The release is already public here and the mirror is a convenience copy,
+      # so nothing in this step may fail the job and hold back npm and the tap:
+      # `continue-on-error`, and a warning that names what was not mirrored.
+      #
+      # `latest.txt` and `install.sh` sit outside the per-tag directory, so they
+      # are written only when this tag is not older than the mirror's, decided
+      # once before any upload.
       - name: Mirror release to Factory-native hanzo.sh/releases (S3)
         if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
         env:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
@@ -510,12 +524,24 @@ jobs:
           export PATH=/bin:/usr/bin
           HOME="$(mktemp -d)"; export HOME
           unset XDG_CONFIG_HOME
+          # What is still to be mirrored; whatever is left on a failure is named.
+          pending=
+          for t in linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64; do
+            pending="$pending hanzo-$t.tar.gz hanzo-$t.tar.gz.sha256"
+          done
+          pending="$pending SHA256SUMS install.sh latest.txt"
+          stage=
+          finish() {
+            local rc=$?
+            [ -z "$stage" ] || rm -rf "$stage"
+            [ "$rc" = 0 ] || echo "::warning::hanzo.sh/releases mirror FAILED for $TAG. NOT mirrored:$pending. The GitHub release is public and unaffected; mirror these by hand."
+          }
+          trap finish EXIT
           [ -n "${S3_BUCKET:-}" ] && [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || {
             echo "::warning::not mirrored to hanzo.sh/releases: set vars.HANZO_SITES_S3_BUCKET and secrets HANZO_SITES_S3_ACCESS_KEY, HANZO_SITES_S3_SECRET_KEY"
             exit 0
           }
           stage="$(mktemp -d)"
-          trap 'rm -rf "$stage"' EXIT
           S3_EP="${S3_ENDPOINT%/}"
           S3_KEY_PREFIX="${S3_PREFIX#/}"
           S3_KEY_PREFIX="${S3_KEY_PREFIX%/}/releases/${REPO}"
@@ -588,32 +614,36 @@ jobs:
             (cd "$stage" && sha256sum -c "hanzo-${t}.tar.gz.sha256")
           done
           (cd "$stage" && LC_ALL=C sha256sum hanzo-*.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+          # Never backwards: decided here, once, for every shared object. An
+          # unread latest.txt leaves them as they are.
+          advance=0 cur=
+          if latest="$(s3_get "${S3_KEY_PREFIX}/latest.txt")"; then
+            cur="$(head -1 <<<"$latest" | tr -d '\r\n ')"
+            advance=1
+            if [ -n "$cur" ]; then
+              cur_v="${cur#v}"; new_v="${TAG#v}"
+              cmp="$(awk -v a="$new_v" -v b="$cur_v" 'BEGIN{split(a,pa,".");split(b,pb,".");for(i=1;i<=3;i++){va=pa[i]+0;vb=pb[i]+0;if(va>vb){print 1;exit}if(va<vb){print -1;exit}}print 0}')"
+              [ "$cmp" -ge 0 ] || advance=0
+            fi
+            [ "$advance" = 1 ] || echo "the mirror holds $cur, newer than $TAG: install.sh and latest.txt stay"
+          else
+            echo "::warning::latest.txt on the mirror could not be read: install.sh and latest.txt are NOT updated for $TAG; set them by hand"
+          fi
+
           for f in "$stage"/hanzo-*.tar.gz "$stage"/hanzo-*.tar.gz.sha256 "$stage/SHA256SUMS"; do
             s3_put "$f" "${S3_KEY_PREFIX}/$TAG/$(basename "$f")"
+            pending=${pending/ $(basename "$f")/}
           done
-          if [ -f install.sh ]; then
-            s3_put install.sh "${S3_KEY_PREFIX}/install.sh" "application/x-sh" "no-store, no-transform"
-          fi
-          # Only advance latest.txt when TAG >= existing latest.txt so maintenance tags never roll back latest.
-          # Advancing over a latest.txt nobody could read might roll it back, so
-          # it stays. A warning, not a failure: the release is already public.
-          if ! latest="$(s3_get "${S3_KEY_PREFIX}/latest.txt")"; then
-            echo "::warning::mirrored $REPO $TAG, but latest.txt could not be read, so it was NOT advanced; set it by hand"
-            exit 0
-          fi
-          cur="$(head -1 <<<"$latest" | tr -d '\r\n ')"
-          advance=1
-          if [ -n "$cur" ]; then
-            cur_v="${cur#v}"; new_v="${TAG#v}"
-            cmp="$(awk -v a="$new_v" -v b="$cur_v" 'BEGIN{split(a,pa,".");split(b,pb,".");for(i=1;i<=3;i++){va=pa[i]+0;vb=pb[i]+0;if(va>vb){print 1;exit}if(va<vb){print -1;exit}}print 0}')"
-            [ "$cmp" -ge 0 ] || advance=0
-          fi
           if [ "$advance" = 1 ]; then
+            if [ -f install.sh ]; then
+              s3_put install.sh "${S3_KEY_PREFIX}/install.sh" "application/x-sh" "no-store, no-transform"
+            fi
+            pending=${pending/ install.sh/}
             printf '%s\n' "$TAG" > "$stage/latest.txt"
             s3_put "$stage/latest.txt" "${S3_KEY_PREFIX}/latest.txt" "text/plain" "no-store, no-transform"
             echo "mirrored $REPO $TAG -> s3://${S3_BUCKET}/${S3_KEY_PREFIX}/$TAG and advanced latest.txt (prev=${cur:-none})"
           else
-            echo "mirrored $REPO $TAG -> s3://${S3_BUCKET}/${S3_KEY_PREFIX}/$TAG (kept newer latest.txt=$cur)"
+            echo "mirrored $REPO $TAG -> s3://${S3_BUCKET}/${S3_KEY_PREFIX}/$TAG (shared objects unchanged)"
           fi
 
   # PUBLISH TO NPM, and only after the release is out.
