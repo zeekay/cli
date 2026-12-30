@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-cli"
-version = "8.6.7"
+version = "8.6.8"
 edition = "2021"
 authors = ["Hanzo AI"]
 description = "Unified CLI for Hanzo AI development tools"

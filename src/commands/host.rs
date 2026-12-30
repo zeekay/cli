@@ -496,6 +496,19 @@ pub(crate) async fn healthy(addr: &str) -> bool {
     matches!(probe_daemon(addr).await, DaemonProbe::Running { .. })
 }
 
+/// On managed Linux hosts systemd owns startup, including during a restart.
+/// A private or temporary HOME cannot see the service user's socket.
+#[cfg(target_os = "linux")]
+fn check_startup(systemd: &Path, unit: &Path) -> Result<()> {
+    if systemd.is_dir() && unit.is_file() {
+        bail!(
+            "{} manages hanzod on this host. Its local socket is unavailable to this session.",
+            crate::commands::daemon::SYSTEMD_SERVICE_NAME
+        );
+    }
+    Ok(())
+}
+
 /// Reuse a running daemon, or start one under a cross-process single-flight
 /// lock and wait for it to answer. Never double-starts when a daemon is already
 /// serving, starting concurrently, or incompatible.
@@ -510,6 +523,12 @@ pub(crate) async fn ensure(addr: &str) -> Result<()> {
         }
         DaemonProbe::NotRunning { .. } | DaemonProbe::StaleSocket { .. } => {}
     }
+
+    #[cfg(target_os = "linux")]
+    check_startup(
+        Path::new("/run/systemd/system"),
+        Path::new(crate::commands::daemon::SYSTEMD_UNIT_PATH),
+    )?;
 
     // Serialize daemon startup across concurrent CLI invocations so two callers
     // never race to spawn duplicate `hanzod` processes.
@@ -1133,6 +1152,21 @@ pub async fn register_upstream(_addr: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_system_unit_owns_startup_even_with_an_empty_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("hanzo.service");
+        let runtime = dir.path().join("system");
+        std::fs::create_dir(&runtime).unwrap();
+        check_startup(&runtime, &unit).unwrap();
+        std::fs::write(&unit, "[Service]\nUser=hanzo\n").unwrap();
+        let error = check_startup(&runtime, &unit).unwrap_err();
+        assert!(error.to_string().contains("hanzo.service"));
+        std::fs::remove_dir(&runtime).unwrap();
+        check_startup(&runtime, &unit).unwrap();
+    }
 
     #[test]
     fn loopback_is_recognised_by_every_spelling() {

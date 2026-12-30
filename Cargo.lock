@@ -1647,7 +1647,7 @@ dependencies = [
 
 [[package]]
 name = "hanzo-cli"
-version = "8.6.7"
+version = "8.6.8"
 dependencies = [
  "aes-gcm",
  "anyhow",

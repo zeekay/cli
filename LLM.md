@@ -10,6 +10,8 @@ flagship = `hanzoai/python-sdk`, Node `@hanzo/ai`). This repo is the canonical i
 the CLI; discovery/marketing repos link here, never copy it. `LLM.md` is the canonical
 AI instruction file; `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` are tracked symlinks to `LLM.md`.
 
+When Linux runs systemd and the system `hanzo.service` unit is installed, it owns daemon startup. An unavailable private socket never triggers a second user daemon on that host.
+
 **Install / run**:
 - `curl -fsSL https://hanzo.sh | sh` — the ONE published install line, on every surface.
   hanzo.sh drives THIS repo's `install.sh` once per tool (`hanzo`, `hanzo-mcp`, `dev`, `gen`, `zt`);
