@@ -14,18 +14,30 @@ die() { echo "::error::release-build: $*" >&2; exit 1; }
 [ $# -eq 2 ] || die 'expected RUST_TARGET test|build'
 target=$1 mode=$2
 case "$mode" in test|build) ;; *) die "unknown mode: $mode" ;; esac
-[ -n "${JOB_TOKEN:-}" ] || die 'JOB_TOKEN is empty; the workflow passes github.token in it'
+token_file=${JOB_TOKEN_FILE:-}
+grep -q . "${token_file:-/dev/null}" || die 'JOB_TOKEN_FILE must name a file holding github.token'
+trap 'rm -f -- "$token_file"' EXIT
+
+# Evidence for the log, not a boundary (the runner shares this user): say so if
+# a process above this one was started with the token in its environment.
+p=$$
+while [ "$p" -gt 1 ] && [ -r "/proc/$p/status" ]; do
+  # Not a pipe: under pipefail, grep leaving early would read as "not found".
+  if [ -r "/proc/$p/environ" ] && grep -qFf "$token_file" <(tr '\0' '\n' <"/proc/$p/environ"); then
+    echo "::warning::release-build: process $p above the build carries the job token in its environment"
+  fi
+  p=$(awk '/^PPid:/ {print $2}' "/proc/$p/status")
+done
 
 # Named now, so a test that moves HOME still finds what was fetched here.
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 
-# The credential lives in this subshell's environment only: never in a URL, a
-# file or $GITHUB_ENV, and no build script or test below inherits it.
-token=$JOB_TOKEN
-unset JOB_TOKEN
+# The credential lives in this subshell's environment only, and `cargo fetch`
+# runs no dependency code: never in a URL or $GITHUB_ENV, and the file is gone
+# before any build script or test starts.
 (
-  header="Authorization: Basic $(printf 'x-access-token:%s' "$token" | base64 -w0)"
+  header="Authorization: Basic $({ printf 'x-access-token:'; tr -d '\n' <"$token_file"; } | base64 -w0)"
   echo "::add-mask::${header#Authorization: Basic }"
   export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2
   export GIT_CONFIG_KEY_0=http.https://git.hanzo.ai/hanzoai/.extraheader GIT_CONFIG_VALUE_0="$header"
@@ -40,7 +52,8 @@ unset JOB_TOKEN
   done
   cargo fetch --locked
 )
-unset token
+rm -f -- "$token_file"
+unset JOB_TOKEN_FILE
 
 host=$(rustc -vV | awk '$1=="host:" {print $2}')
 if [ "$target" != "$host" ]; then
@@ -65,5 +78,8 @@ if [ "$target" != "$host" ]; then
   rm -f "$file"
 fi
 
-if [ "$mode" = test ]; then make test; fi
+# The runner image exports HANZO_DATA_DIR=/data. With it set the CLI believes a
+# daemon was chosen on purpose and drops its hermetic test isolation
+# (src/commands/host.rs, hermetic_isolated), so the gate would read the runner's.
+if [ "$mode" = test ]; then env -u HANZO_DATA_DIR make test; fi
 cargo zigbuild --release --bin hanzo --locked --target "$target"
