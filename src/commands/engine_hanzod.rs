@@ -8,6 +8,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use hanzo_client::Method;
 use serde_json::{json, Value};
+#[cfg(any(unix, test))]
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -64,6 +65,7 @@ impl Swap {
 /// 1. `~/.hanzo/node/hanzod.zap.sock` (or `$HANZO_DATA_DIR/hanzod.zap.sock`)
 /// 2. `~/.hanzo/hanzod.zap.sock` (root binding used on macOS / `ra` daemons)
 /// 3. Legacy XDG data directories (`~/.local/share/hanzo/hanzod.zap.sock`)
+#[cfg(any(unix, test))]
 pub(crate) fn resolve_hanzod_socket_in(
     node_dir: &Path,
     hanzo_home: &Path,
@@ -99,6 +101,7 @@ pub(crate) fn resolve_hanzod_socket_in(
         .find(|p| std::fs::symlink_metadata(p).is_ok())
 }
 
+#[cfg(any(unix, test))]
 fn active_hanzod_socket() -> Option<PathBuf> {
     let node_dir = crate::paths::node_dir_path();
     let home = crate::paths::hanzo_home();

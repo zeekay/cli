@@ -21,6 +21,7 @@ use hanzo_client::Method;
 use rand::RngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -133,6 +134,25 @@ pub(crate) fn http_addr() -> String {
         .unwrap_or_else(|| HANZOD_HTTP_ADDR.to_string())
 }
 
+/// Effective loopback Binary ZAP WebSocket address (`host:port`) for `hanzod`
+/// on non-Unix platforms (reads `zap_ws_addr` or `http_addr` from
+/// `hanzod.json`, defaulting to `HANZOD_HTTP_ADDR`).
+#[cfg(not(unix))]
+pub(crate) fn zap_ws_addr() -> String {
+    let path = crate::paths::resolve_existing_node_file("hanzod.json");
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            v.get("zap_ws_addr")
+                .or_else(|| v.get("http_addr"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| HANZOD_HTTP_ADDR.to_string())
+}
+
 /// True when running under `HANZO_HERMETIC_TEST=1` without an explicit
 /// `HANZO_DATA_DIR` override (so unit/integration tests without a mock daemon
 /// stay isolated from the host machine's real `hanzod`).
@@ -157,6 +177,7 @@ pub(crate) enum DaemonProbe {
     },
     /// A leftover socket file exists on disk whose listener refused connections
     /// and whose recorded PID (if any) is not alive.
+    #[cfg_attr(not(unix), allow(dead_code))]
     StaleSocket {
         socket: PathBuf,
         pid_file: Option<PathBuf>,
@@ -175,6 +196,7 @@ fn read_pid_from_file(path: &Path) -> Option<i32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+#[cfg(unix)]
 fn error_has_io_kind(err: &anyhow::Error, kinds: &[ErrorKind]) -> bool {
     err.chain().any(|cause| {
         cause

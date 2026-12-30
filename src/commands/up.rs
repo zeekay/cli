@@ -673,6 +673,7 @@ fn log_tail(path: &Path, max_lines: usize) -> Option<String> {
     Some(lines[start..].join(" | "))
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn wait_ready_state(dir: &Path) -> Result<()> {
     wait_ready_state_for(dir, None)
 }

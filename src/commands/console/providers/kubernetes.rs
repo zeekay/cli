@@ -700,6 +700,7 @@ async fn hanzod_rows(_kind: ResourceKind, _namespace: Option<&str>) -> Result<Ve
     bail!("hanzod serves its cluster over a unix socket")
 }
 
+#[cfg(any(unix, test))]
 fn k8s_kind_name(kind: ResourceKind) -> &'static str {
     match kind {
         ResourceKind::Pods => "Pod",
@@ -727,6 +728,7 @@ fn k8s_kind_name(kind: ResourceKind) -> &'static str {
 /// Extract rows for `kind` from a `{"workloads": {"items": [...]}}` hanzod answer.
 /// For `Nodes`, synthesizes node summaries from pod `spec.nodeName` when explicit
 /// `Node` objects are not included in `/v1/cluster/workloads`.
+#[cfg(any(unix, test))]
 fn hanzod_rows_from_body(
     body: &Value,
     kind: ResourceKind,

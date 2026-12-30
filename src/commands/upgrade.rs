@@ -634,7 +634,7 @@ fn parse_semver_version(raw: &str) -> Option<(String, Semver)> {
     let trimmed = raw
         .trim()
         .trim_start_matches('(')
-        .trim_end_matches(|c: char| matches!(c, ',' | ';' | ':' | ')'));
+        .trim_end_matches([',', ';', ':', ')']);
     let normalized = trimmed
         .strip_prefix("rust-v")
         .or_else(|| trimmed.strip_prefix('v'))
@@ -1479,6 +1479,13 @@ async fn download_verify_and_install(
     Ok(target)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+struct FetchOptions<'a> {
+    force: bool,
+    allow_downgrade: bool,
+    token: Option<&'a str>,
+}
+
 /// Resolve `tool`'s latest release (Factory-native channel first, GitHub fallback),
 /// enforce fail-closed anti-downgrade & up-to-date guards, verify SHA-256, unpack, and install.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1489,10 +1496,13 @@ async fn fetch_release(
     tool: &Native,
     platform: &str,
     dir: &Path,
-    force: bool,
-    allow_downgrade: bool,
-    token: Option<&str>,
+    opts: FetchOptions<'_>,
 ) -> Result<FetchOutcome> {
+    let FetchOptions {
+        force,
+        allow_downgrade,
+        token,
+    } = opts;
     if !is_safe_repo(&tool.repo) {
         bail!("invalid repository '{}'", tool.repo);
     }
@@ -1744,9 +1754,11 @@ pub async fn run(names: Vec<String>, options: Options) -> Result<()> {
                     tool,
                     "windows-amd64",
                     &dir,
-                    force,
-                    allow_downgrade,
-                    token.as_deref(),
+                    FetchOptions {
+                        force,
+                        allow_downgrade,
+                        token: token.as_deref(),
+                    },
                 )
                 .await
                 {
@@ -2726,9 +2738,11 @@ ROWS
             &tool,
             "windows-amd64",
             dir.path(),
-            false,
-            false,
-            None,
+            FetchOptions {
+                force: false,
+                allow_downgrade: false,
+                token: None,
+            },
         )
         .await
         .unwrap();
@@ -2751,9 +2765,11 @@ ROWS
             &tool,
             "windows-amd64",
             dir.path(),
-            false,
-            true,
-            None,
+            FetchOptions {
+                force: false,
+                allow_downgrade: true,
+                token: None,
+            },
         )
         .await
         .unwrap();
@@ -2774,9 +2790,11 @@ ROWS
             &tool,
             "windows-amd64",
             dir.path(),
-            false,
-            false,
-            None,
+            FetchOptions {
+                force: false,
+                allow_downgrade: false,
+                token: None,
+            },
         )
         .await
         .unwrap();
@@ -2797,9 +2815,11 @@ ROWS
             &tool,
             "windows-amd64",
             dir.path(),
-            true,
-            false,
-            None,
+            FetchOptions {
+                force: true,
+                allow_downgrade: false,
+                token: None,
+            },
         )
         .await
         .unwrap();
@@ -2820,9 +2840,11 @@ ROWS
             &tool,
             "windows-amd64",
             dir.path(),
-            false,
-            false,
-            None,
+            FetchOptions {
+                force: false,
+                allow_downgrade: false,
+                token: None,
+            },
         )
         .await
         .unwrap();

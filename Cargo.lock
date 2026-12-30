@@ -5723,7 +5723,7 @@ dependencies = [
 [[package]]
 name = "zap"
 version = "1.1.0"
-source = "git+https://factory.hanzo.ai/hanzoai/zap.git?rev=46a536e80ac02e2519341b4138689e354c17eede#46a536e80ac02e2519341b4138689e354c17eede"
+source = "git+https://factory.hanzo.ai/hanzoai/zap.git?rev=f9b3f80f89cf805cbdffad6a4477e6cabf0da6b6#f9b3f80f89cf805cbdffad6a4477e6cabf0da6b6"
 dependencies = [
  "async-trait",
  "ml-kem",
@@ -5739,7 +5739,7 @@ dependencies = [
 [[package]]
 name = "zapc"
 version = "1.0.0"
-source = "git+https://factory.hanzo.ai/hanzoai/zap.git?rev=46a536e80ac02e2519341b4138689e354c17eede#46a536e80ac02e2519341b4138689e354c17eede"
+source = "git+https://factory.hanzo.ai/hanzoai/zap.git?rev=f9b3f80f89cf805cbdffad6a4477e6cabf0da6b6#f9b3f80f89cf805cbdffad6a4477e6cabf0da6b6"
 dependencies = [
  "anyhow",
  "thiserror 2.0.18",

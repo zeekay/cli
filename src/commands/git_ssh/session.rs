@@ -21,13 +21,17 @@ const SAY_AFTER: Duration = Duration::from_secs(1);
 
 /// Options for a file that is its owner's alone.
 fn private() -> OpenOptions {
-    let mut opts = OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
         opts.mode(0o600);
+        opts
     }
-    opts
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+    }
 }
 
 fn stamp_of(port: u16) -> String {

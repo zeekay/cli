@@ -11,8 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use hanzo_client::{Method, Reply};
 use serde_json::Value;
 #[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpStream;

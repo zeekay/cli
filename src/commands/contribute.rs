@@ -739,7 +739,7 @@ fn decode_hex_fixed<const N: usize>(raw: &str, label: &str) -> Result<[u8; N]> {
         bail!("{label} must be {N} bytes ({} hex chars, got {raw:?})", N * 2);
     }
     let mut out = [0u8; N];
-    for (idx, chunk) in hex_part.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in hex_part.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk).expect("ascii hex");
         out[idx] = u8::from_str_radix(s, 16)?;
     }

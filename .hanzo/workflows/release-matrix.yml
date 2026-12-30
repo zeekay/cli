@@ -202,7 +202,7 @@ jobs:
           set -euo pipefail
           export PATH=/bin:/usr/bin
           missing=""
-          for t in bash node npm git perl sed awk base64 sha256sum jq curl mktemp cut grep head tr basename rm cat sleep; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          for t in bash node npm git perl sed awk base64 sha256sum jq curl mktemp cut grep head tr basename cp rm cat sleep; do command -v "$t" >/dev/null || missing="$missing $t"; done
           [ -z "$missing" ] || { echo "::error::the runner lacks:$missing"; exit 1; }
           echo "node $(node --version), npm $(npm --version)"
 
@@ -331,6 +331,22 @@ jobs:
           ls -l "$asset"
           cat "$asset.sha256"
           echo "packaged $asset"
+
+      # Hand the built archive and checksum straight to the `release` job so the
+      # Factory-native hanzo.sh/releases S3 mirror reads this run's own outputs
+      # with zero GitHub download dependency. `continue-on-error` keeps an
+      # unavailable artifact store from failing the build leg.
+      - name: Upload built target artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: hanzo-${{ matrix.target.id }}
+          path: |
+            hanzo-${{ matrix.target.id }}.tar.gz
+            hanzo-${{ matrix.target.id }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
 
       # THE LIMIT OF THE PUBLISHING STEPS, known and not fixed. On a tag run the
       # shell of the upload step below is found on a PATH that starts with
@@ -537,9 +553,22 @@ jobs:
         with:
           sparse-checkout: install.sh
 
+      - name: Download built target artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hanzo-*
+          path: dist
+          merge-multiple: true
+
       # The release is already public here and the mirror is a convenience copy,
       # so nothing in this step may fail the job and hold back npm and the tap:
       # `continue-on-error`, and a warning that names what was not mirrored.
+      #
+      # Reads directly from this workflow's built artifacts (`dist/`), falling
+      # back to the Factory release URL (`github.server_url`) with zero GitHub
+      # download dependency.
       #
       # `latest.txt` and `install.sh` sit outside the per-tag directory, so they
       # are written only when this tag is not older than the mirror's, decided
@@ -550,6 +579,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          FACTORY_SERVER_URL: ${{ github.server_url }}
           S3_ENDPOINT: ${{ vars.HANZO_SITES_S3_ENDPOINT || 'https://s3.hanzo.ai' }}
           S3_BUCKET: ${{ vars.HANZO_SITES_S3_BUCKET || '' }}
           S3_PREFIX: ${{ vars.HANZO_SITES_S3_PREFIX || 'hanzoai/sh' }}
@@ -572,7 +602,7 @@ jobs:
           finish() {
             local rc=$?
             [ -z "$stage" ] || rm -rf "$stage"
-            [ "$rc" = 0 ] || echo "::warning::hanzo.sh/releases mirror FAILED for $TAG. NOT mirrored:$pending. The GitHub release is public and unaffected; mirror these by hand."
+            [ "$rc" = 0 ] || echo "::warning::hanzo.sh/releases mirror FAILED for $TAG. NOT mirrored:$pending. The release is public and unaffected; mirror these by hand."
           }
           trap finish EXIT
           [ -n "${S3_BUCKET:-}" ] && [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || {
@@ -646,8 +676,12 @@ jobs:
           for t in linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64; do
             for ext in ".tar.gz" ".tar.gz.sha256"; do
               f="hanzo-${t}${ext}"
-              curl -q -fsSL --retry 20 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 \
-                "https://github.com/$REPO/releases/download/$TAG/$f" -o "$stage/$f"
+              if [ -s "dist/$f" ]; then
+                cp "dist/$f" "$stage/$f"
+              else
+                curl -q -fsSL --retry 20 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 \
+                  "${FACTORY_SERVER_URL%/}/$REPO/releases/download/$TAG/$f" -o "$stage/$f"
+              fi
             done
             (cd "$stage" && sha256sum -c "hanzo-${t}.tar.gz.sha256")
           done

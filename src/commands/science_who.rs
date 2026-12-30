@@ -15,7 +15,10 @@ use colored::*;
 use hanzo_client::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(any(unix, test))]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
+#[cfg(any(unix, test))]
 use std::path::Path;
 use std::time::Duration;
 
@@ -25,6 +28,7 @@ use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
 
 const DEFAULT_ENGINE_PORT: u16 = 36900;
+#[cfg(any(unix, test))]
 const MAX_LOCAL_AGENTS: usize = 64;
 
 #[derive(Args, Debug, Clone, Default)]
@@ -207,6 +211,7 @@ pub fn detect_local_hostname() -> String {
     "local".to_string()
 }
 
+#[cfg(any(unix, test))]
 fn canonicalize_model(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     if is_sentinel(s) {
@@ -233,6 +238,7 @@ fn canonicalize_model(raw: &str) -> Option<String> {
     Some(lowered)
 }
 
+#[cfg(any(unix, test))]
 fn parse_etime_secs(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -274,11 +280,13 @@ fn format_rfc3339_age(raw: &str, now: DateTime<Utc>) -> Option<String> {
     Some(format!("{} ago", format_age_secs(diff)))
 }
 
+#[cfg(any(unix, test))]
 fn path_basename(raw: &str) -> &str {
     let s = raw.trim().trim_matches('"').trim_matches('\'');
     s.rsplit(['/', '\\']).next().unwrap_or(s)
 }
 
+#[cfg(any(unix, test))]
 fn extract_safe_model_flag(tokens: &[&str]) -> Option<String> {
     let mut i = 1usize;
     while i < tokens.len() {
@@ -301,6 +309,7 @@ fn extract_safe_model_flag(tokens: &[&str]) -> Option<String> {
     None
 }
 
+#[cfg(any(unix, test))]
 fn classify_local_process(comm: &str, args: &str) -> Option<(&'static str, Option<String>)> {
     let tokens: Vec<&str> = args.split_whitespace().collect();
     let comm_base = path_basename(comm).to_ascii_lowercase();
@@ -349,6 +358,7 @@ fn classify_local_process(comm: &str, args: &str) -> Option<(&'static str, Optio
     Some((harness, extract_safe_model_flag(&tokens)))
 }
 
+#[cfg(any(unix, test))]
 fn cwd_basename_or_repo(path: &Path) -> Option<String> {
     let mut candidate = path;
     let mut cur = Some(path);
@@ -382,6 +392,7 @@ fn cwd_basename_or_repo(path: &Path) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+#[cfg(any(unix, test))]
 fn fallback_model_from_local_config(harness: &str, home_dir: Option<&Path>) -> Option<String> {
     let home = home_dir?;
     match harness {
@@ -439,6 +450,7 @@ fn fallback_model_from_local_config(harness: &str, home_dir: Option<&Path>) -> O
     }
 }
 
+#[cfg(any(unix, test))]
 pub fn parse_local_ps_agents(
     stdout: &str,
     host: &str,
