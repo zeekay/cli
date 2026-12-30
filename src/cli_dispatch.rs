@@ -35,6 +35,8 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Console(args) => commands::console::run(args).await?,
         Commands::Factory { command } => commands::factory::run(command, &mut config).await?,
         Commands::Git => print_subcommand_help("git")?,
+        Commands::Pr(args) => commands::git::run_pr(args.command, &mut config).await?,
+        Commands::Issue(args) => commands::git::run_issue(args.command, &mut config).await?,
         Commands::Ci { command } => dispatch_ci(command, &mut config).await?,
         Commands::Cd { command } => dispatch_cd(command, &mut config).await?,
         Commands::Science(args) => commands::science::run(&mut config, args).await?,

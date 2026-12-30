@@ -49,6 +49,10 @@ fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
             "/v1/git/repos",
         ),
         (["hanzo", "git", "keys", "list"].as_slice(), "/v1/git/keys"),
+        (
+            ["hanzo", "git", "repos", "pulls", "list", "cli"].as_slice(),
+            "/v1/git/repos/{name}/pulls",
+        ),
         (["hanzo", "ci", "runs"].as_slice(), "/v1/ci/runs"),
         (
             ["hanzo", "cd", "applications", "list"].as_slice(),
@@ -70,6 +74,40 @@ fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
             panic!("{argv:?} must resolve to generated op");
         };
         assert_eq!(op.path, expected_path, "{argv:?}");
+    }
+
+    // Ergonomic top-level `pr` and `issue` commands resolve locally without shadowing `git`.
+    for argv in [
+        ["hanzo", "pr", "list", "--state", "open"].as_slice(),
+        ["hanzo", "pr", "get", "4", "--repo", "cli"].as_slice(),
+        ["hanzo", "pr", "open", "--title", "Test"].as_slice(),
+        ["hanzo", "pr", "update", "4", "--state", "closed"].as_slice(),
+        ["hanzo", "pr", "close", "4"].as_slice(),
+        ["hanzo", "pr", "reopen", "4"].as_slice(),
+        ["hanzo", "pr", "merge", "4"].as_slice(),
+        ["hanzo", "pr", "diff", "4"].as_slice(),
+        ["hanzo", "pr", "comment", "4", "--body", "ok"].as_slice(),
+        ["hanzo", "pr", "comments", "4"].as_slice(),
+        ["hanzo", "pr", "review", "4", "--state", "approved"].as_slice(),
+        ["hanzo", "pr", "reviews", "4"].as_slice(),
+        ["hanzo", "pr", "ref", "delete", "feat/old"].as_slice(),
+        ["hanzo", "issue", "list", "--label", "bug"].as_slice(),
+        ["hanzo", "issue", "get", "1"].as_slice(),
+        ["hanzo", "issue", "open", "--title", "Bug"].as_slice(),
+        ["hanzo", "issue", "update", "1", "--state", "closed"].as_slice(),
+        ["hanzo", "issue", "close", "1"].as_slice(),
+        ["hanzo", "issue", "reopen", "1"].as_slice(),
+        ["hanzo", "issue", "comment", "1", "--body", "hi"].as_slice(),
+        ["hanzo", "issue", "comments", "1"].as_slice(),
+    ] {
+        let m = merged
+            .clone()
+            .try_get_matches_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        assert!(
+            commands::product::resolve(&hand, &m).is_none(),
+            "{argv:?} must resolve locally"
+        );
     }
 
     // `hanzo deploy` is a visible alias of `hanzo cd` and parses the unified `/v1/cd` verbs.

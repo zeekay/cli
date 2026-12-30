@@ -63,11 +63,11 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 17 canonical nouns + 11 universal lifecycle verbs + 6 onboarding/connection/upgrade verbs (34 total).
+/// 19 canonical nouns + 11 universal lifecycle verbs + 6 onboarding/connection/upgrade verbs (36 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 17 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 19 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
@@ -82,6 +82,12 @@ enum Commands {
 
     /// Repositories, commits, branches, pull requests, keys, and PQ `.zt` Git operations
     Git,
+
+    /// Pull requests, diffs, comments, reviews, and remote ref deletion on Hanzo Factory (`/v1/git`)
+    Pr(Box<commands::git::PrArgs>),
+
+    /// Repository issues, labels, state transitions, and comments on Hanzo Factory (`/v1/git`)
+    Issue(Box<commands::git::IssueArgs>),
 
     /// Pipelines, builds, runners, pools, workflows, and CI test gates
     Ci {

@@ -13,16 +13,18 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_17_nouns_11_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
+fn strict_top_level_grammar_is_exactly_19_nouns_11_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
-        // 17 canonical nouns
+        // 19 canonical nouns
         "dev",
         "console",
         "factory",
         "git",
+        "pr",
+        "issue",
         "ci",
         "cd",
         "science",
@@ -57,7 +59,7 @@ fn strict_top_level_grammar_is_exactly_17_nouns_11_lifecycle_verbs_5_onboarding_
         "upgrade",
         "doctor",
     ];
-    assert_eq!(expected.len(), 34);
+    assert_eq!(expected.len(), 36);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -70,13 +72,13 @@ fn strict_top_level_grammar_is_exactly_17_nouns_11_lifecycle_verbs_5_onboarding_
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 34"
+        "hand-written top-level commands must match exact 36"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 34 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 36 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 34);
+    assert_eq!(merged.get_subcommands().count(), 36);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -1038,4 +1040,61 @@ fn upgrade_is_a_top_level_command() {
         .into();
     let e = misspelled(&Cli::command(), &argv).unwrap();
     assert!(e.contains("did you mean `hanzo upgrade`?"), "{e}");
+}
+
+#[test]
+fn pr_and_issue_commands_parse_cleanly() {
+    for argv in [
+        ["hanzo", "pr", "list", "--state", "open", "--json"].as_slice(),
+        ["hanzo", "pr", "get", "4", "--repo", "cli"].as_slice(),
+        [
+            "hanzo", "pr", "open", "--title", "Add PR CLI", "--head", "feat/pr", "--base", "main",
+        ]
+        .as_slice(),
+        [
+            "hanzo", "pr", "update", "4", "--title", "Updated", "--state", "closed",
+        ]
+        .as_slice(),
+        ["hanzo", "pr", "close", "4"].as_slice(),
+        ["hanzo", "pr", "reopen", "4"].as_slice(),
+        ["hanzo", "pr", "merge", "4"].as_slice(),
+        ["hanzo", "pr", "diff", "4"].as_slice(),
+        ["hanzo", "pr", "comment", "4", "--body", "LGTM"].as_slice(),
+        ["hanzo", "pr", "comments", "4"].as_slice(),
+        [
+            "hanzo", "pr", "review", "4", "--state", "approved", "--body", "Ship it",
+        ]
+        .as_slice(),
+        ["hanzo", "pr", "reviews", "4"].as_slice(),
+        [
+            "hanzo",
+            "pr",
+            "ref",
+            "delete",
+            "refs/heads/feat/old",
+            "--repo",
+            "cli",
+        ]
+        .as_slice(),
+        ["hanzo", "issue", "list", "--state", "open", "--label", "bug"].as_slice(),
+        ["hanzo", "issue", "get", "1"].as_slice(),
+        [
+            "hanzo", "issue", "open", "--title", "Bug", "--body", "Repro", "--label", "bug",
+            "--label", "cli",
+        ]
+        .as_slice(),
+        [
+            "hanzo", "issue", "update", "1", "--state", "closed", "--label", "resolved",
+        ]
+        .as_slice(),
+        ["hanzo", "issue", "close", "1"].as_slice(),
+        ["hanzo", "issue", "reopen", "1"].as_slice(),
+        ["hanzo", "issue", "comment", "1", "--body", "Fixed"].as_slice(),
+        ["hanzo", "issue", "comments", "1"].as_slice(),
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        let cmd = cli.command.expect("subcommand");
+        let expected_label = argv[1];
+        assert_eq!(telemetry::label(&cmd), expected_label);
+    }
 }

@@ -112,6 +112,8 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Console(..) => "console",
         Commands::Factory { .. } => "factory",
         Commands::Git => "git",
+        Commands::Pr(..) => "pr",
+        Commands::Issue(..) => "issue",
         Commands::Ci { .. } => "ci",
         Commands::Cd { .. } => "cd",
         Commands::Science(..) => "science",

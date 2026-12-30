@@ -947,6 +947,340 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
             true,
         ),
+        // ── `hanzo pr` & `hanzo issue` (`/v1/git` control plane) ─────────────
+        builtin(
+            &["pr", "list"],
+            "List pull requests for a repository",
+            obj_schema(
+                json!({
+                    "repo": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "closed", "merged", "all"] },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "get"],
+            "Show one pull request by number",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "open"],
+            "Open a pull request from a head branch into a base branch",
+            obj_schema(
+                json!({
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "head": { "type": "string" },
+                    "base": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["title"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "update"],
+            "Update a pull request's title, body, base branch, or state",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "base": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "closed"] },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "close"],
+            "Close an open pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "reopen"],
+            "Reopen a closed pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "merge"],
+            "Merge an open pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "diff"],
+            "Show the unified diff of a pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "comment"],
+            "Post a comment on a pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "body": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number", "body"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "comments"],
+            "List comments on a pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "review"],
+            "Submit a review decision on a pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "state": { "type": "string", "enum": ["approved", "changes_requested", "commented"] },
+                    "body": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number", "state"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "reviews"],
+            "List reviews submitted on a pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "ref", "delete"],
+            "Delete a remote branch or tag ref from a repository",
+            obj_schema(
+                json!({
+                    "ref": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["ref"],
+            ),
+            &["git:delete"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "list"],
+            "List issues for a repository",
+            obj_schema(
+                json!({
+                    "repo": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "closed", "all"] },
+                    "label": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "get"],
+            "Show one issue by number",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "open"],
+            "Open a new repository issue",
+            obj_schema(
+                json!({
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "labels": { "type": "array", "items": { "type": "string" } },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["title"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "update"],
+            "Update an issue's title, body, state, or labels",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "closed"] },
+                    "labels": { "type": "array", "items": { "type": "string" } },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "close"],
+            "Close an open issue",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "reopen"],
+            "Reopen a closed issue",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "comment"],
+            "Post a comment on an issue",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "body": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number", "body"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "comments"],
+            "List comments on an issue",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
         builtin(
             &["ci", "status"],
             "Show CI pipeline and runner pool status",
