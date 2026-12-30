@@ -78,7 +78,7 @@ pub(crate) async fn dispatch_auth(command: AuthCommands, config: &mut config::Co
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_contribute(
-    config: &crate::config::Config,
+    config: &mut crate::config::Config,
     parent_zen8_beta: bool,
     parent_stake: Option<f64>,
     show_status: bool,
@@ -130,6 +130,44 @@ pub(crate) async fn dispatch_contribute(
         }
         Some(ContributeCommands::Disable { json }) => {
             commands::genesis::contribute_disable(config, json || parent_json).await
+        }
+        Some(ContributeCommands::Credits {
+            epoch,
+            recipient,
+            proof,
+            json,
+        }) => {
+            commands::contribute::credits(
+                config,
+                commands::contribute::CreditsOptions {
+                    epoch,
+                    recipient,
+                    proof,
+                    json: json || parent_json,
+                },
+            )
+            .await
+        }
+        Some(ContributeCommands::Mine {
+            model_id,
+            model_sha,
+            engine_url,
+            wallet,
+            domain,
+            once,
+        }) => {
+            commands::contribute::mine(
+                config,
+                commands::contribute::MineOptions {
+                    model_id,
+                    model_sha,
+                    engine_url,
+                    wallet,
+                    domain,
+                    once,
+                },
+            )
+            .await
         }
         None if show_status || !parent_zen8_beta => {
             commands::genesis::contribute_status_with_options(

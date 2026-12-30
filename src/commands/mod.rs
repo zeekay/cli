@@ -16,6 +16,7 @@ pub mod channels;
 pub mod cloud_os;
 pub mod config;
 pub mod console;
+pub mod contribute;
 pub mod data;
 pub mod doctor;
 pub mod engine;

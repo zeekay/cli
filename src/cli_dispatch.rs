@@ -256,7 +256,14 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             command,
         } => {
             crate::cli_dispatch_extra::dispatch_contribute(
-                &config, zen8_beta, stake, status, consent, sync, json, command,
+                &mut config,
+                zen8_beta,
+                stake,
+                status,
+                consent,
+                sync,
+                json,
+                command,
             )
             .await?;
         }

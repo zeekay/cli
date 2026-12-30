@@ -713,6 +713,42 @@ pub(crate) enum ContributeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect verified RLVR rollouts, PoAI credits, ML-DSA-65 ledger attestation, and Merkle claim proofs
+    Credits {
+        /// Epoch ID to inspect or fetch a sealed Merkle claim proof for
+        #[arg(long, value_name = "EPOCH")]
+        epoch: Option<u64>,
+        /// Optional non-zero 20-byte 0x EVM recipient address for Merkle proof lookup
+        #[arg(long, value_name = "0xADDR")]
+        recipient: Option<String>,
+        /// Fetch and display `PoAIMerkleDistributorV1.claim(...)` Merkle proof calldata parameters
+        #[arg(long)]
+        proof: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the sandboxed public RLVR community miner (`hanzod public-rlvr`)
+    Mine {
+        /// Preferred pinned Zen model ID (e.g. `zenlm/zen8`)
+        #[arg(long, value_name = "ID")]
+        model_id: Option<String>,
+        /// Pinned 64-hex SHA-256 of the locally loaded Zen checkpoint (auto-resolved from `/v1/rlvr/status` if omitted)
+        #[arg(long, value_name = "SHA256")]
+        model_sha: Option<String>,
+        /// Local loopback hanzo-engine URL (strictly `127.0.0.1` or `[::1]`)
+        #[arg(long, value_name = "URL")]
+        engine_url: Option<String>,
+        /// Payout EVM address (non-zero 20-byte `0x` hex)
+        #[arg(long, value_name = "0xADDR")]
+        wallet: Option<String>,
+        /// Optional verifiable task domain filter (`math`, `code`, `tool`, or `reasoning`)
+        #[arg(long, value_name = "DOMAIN")]
+        domain: Option<String>,
+        /// Execute a single lease/inference/submit cycle and exit
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 #[derive(Subcommand)]

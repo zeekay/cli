@@ -310,7 +310,7 @@ enum Commands {
         opts: commands::link::LinkOpts,
     },
 
-    /// Share idle compute on the Zen 8 Open Network (`status`, `enable`, `disable`)
+    /// Share idle compute on the Zen 8 Open Network (`status`, `enable`, `disable`, `credits`, `mine`)
     Contribute {
         /// Opt in to the Zen 8 Open Network (48h / >99% availability / Next-Day D+1 cohort)
         #[arg(long)]
