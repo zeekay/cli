@@ -1,0 +1,170 @@
+absent DELETE /v1/marketing/calendar/{id}
+absent GET /v1/ai/prometheus
+absent GET /v1/ai/records/query
+absent GET /v1/ai/records/query-second
+absent GET /v1/domain/availability
+absent GET /v1/domain/domains
+absent GET /v1/domain/health
+absent GET /v1/domain/search
+absent GET /v1/email/sendgrid/status
+absent GET /v1/machines
+absent GET /v1/machines/accounts
+absent GET /v1/machines/usage
+absent GET /v1/marketing/calendar
+absent GET /v1/marketing/calendar/{id}
+absent GET /v1/pref
+absent GET /v1/share
+absent GET /v1/sources
+absent GET /v1/sources/accounts
+absent GET /v1/sources/usage
+absent GET /v1/web3/chains
+absent POST /v1/ai/records/commit
+absent POST /v1/ai/records/commit-second
+absent POST /v1/cyber/engagements/seed-demo
+absent POST /v1/marketing/calendar
+absent POST /v1/o11y/settings/ttl
+absent POST /v1/social/ingest/postiz/{ingestToken}
+absent PUT /v1/marketing/calendar/{id}
+orphan edge
+orphan flows
+orphan gpus
+orphan inbox
+orphan learning
+orphan mail
+orphan markets
+phantom /v1/ai/catalog
+phantom /v1/ai/identity
+phantom /v1/ai/load
+phantom /v1/ai/status
+phantom /v1/ai/swap
+phantom /v1/ai/unload
+phantom /v1/cd
+phantom /v1/cd/applications/{}/adopt
+phantom /v1/cd/applications/{}/releases
+phantom /v1/cd/applications/{}/sync
+phantom /v1/cd/deploy
+phantom /v1/devices/accounts
+phantom /v1/engine/catalog
+phantom /v1/eval
+phantom /v1/flow/events
+phantom /v1/git/runs/{run}/{verb}
+phantom /v1/iam/ssh/certificate
+phantom /v1/platform/apps/{}/diff
+phantom /v1/post/channels
+phantom /v1/research
+phantom /v1/research/correlate
+phantom /v1/research/dispatch
+phantom /v1/research/dispatch/{}/cancel
+phantom /v1/research/runs/{}
+phantom /v1/research/scientists/live
+phantom /v1/research/studies/{study_id}/artifacts
+phantom /v1/sync/webhook
+phantom /v1/workflow/namespaces/runs/activities
+phantom /v1/workflow/namespaces/runs/schedules
+unfalsifiable DELETE /v1/flow/workflows/{workflow}
+unfalsifiable DELETE /v1/kms/secrets/{wildcard1}
+unfalsifiable DELETE /v1/machines/accounts/{id}
+unfalsifiable DELETE /v1/machines/{id}
+unfalsifiable DELETE /v1/machines/{id}/dispatch/{lease}
+unfalsifiable DELETE /v1/s3/buckets/{bucket}/objects/{wildcard1}
+unfalsifiable DELETE /v1/sources/accounts/{id}
+unfalsifiable DELETE /v1/sources/{id}
+unfalsifiable DELETE /v1/sources/{id}/dispatch/{lease}
+unfalsifiable DELETE /v1/space/{space}/drives/{drive}/files/{wildcard1}
+unfalsifiable GET /v1/agent/activity
+unfalsifiable GET /v1/agent/briefs
+unfalsifiable GET /v1/agent/builds
+unfalsifiable GET /v1/agent/groups
+unfalsifiable GET /v1/agent/metrics
+unfalsifiable GET /v1/agent/proposals
+unfalsifiable GET /v1/agent/runs
+unfalsifiable GET /v1/agent/sessions
+unfalsifiable GET /v1/agent/sessions/stream
+unfalsifiable GET /v1/agent/targets
+unfalsifiable GET /v1/base/bases
+unfalsifiable GET /v1/base/graphql
+unfalsifiable GET /v1/base/health
+unfalsifiable GET /v1/billing/alerts/authorize
+unfalsifiable GET /v1/campaign/summary
+unfalsifiable GET /v1/capabilities/capture
+unfalsifiable GET /v1/capabilities/corrections
+unfalsifiable GET /v1/channel/groups
+unfalsifiable GET /v1/channel/providers
+unfalsifiable GET /v1/commerce/store/access
+unfalsifiable GET /v1/commerce/store/current
+unfalsifiable GET /v1/compute/machines/agents
+unfalsifiable GET /v1/connection/providers
+unfalsifiable GET /v1/devices/usage
+unfalsifiable GET /v1/email/stats
+unfalsifiable GET /v1/experiment/health
+unfalsifiable GET /v1/flow/runs
+unfalsifiable GET /v1/flow/status
+unfalsifiable GET /v1/flow/workflows
+unfalsifiable GET /v1/flow/workflows/{workflow}
+unfalsifiable GET /v1/framework/doctypes
+unfalsifiable GET /v1/framework/modules
+unfalsifiable GET /v1/framework/summary
+unfalsifiable GET /v1/function/deployments
+unfalsifiable GET /v1/function/metrics
+unfalsifiable GET /v1/function/secrets
+unfalsifiable GET /v1/function/triggers
+unfalsifiable GET /v1/kms/secrets/{wildcard1}
+unfalsifiable GET /v1/knowledge/connectors/catalog
+unfalsifiable GET /v1/library/unowned
+unfalsifiable GET /v1/link/route
+unfalsifiable GET /v1/link/usage
+unfalsifiable GET /v1/machines/{id}
+unfalsifiable GET /v1/network/identities
+unfalsifiable GET /v1/network/publish
+unfalsifiable GET /v1/network/routers
+unfalsifiable GET /v1/network/services
+unfalsifiable GET /v1/o11y/alerts/heartbeat
+unfalsifiable GET /v1/o11y/alerts/last
+unfalsifiable GET /v1/o11y/gateway/ingestion_keys/search
+unfalsifiable GET /v1/o11y/metric_reduction_rules/stats
+unfalsifiable GET /v1/o11y/metric_reduction_rules/timeseries
+unfalsifiable GET /v1/o11y/service_accounts/me
+unfalsifiable GET /v1/o11y/trace-funnels/list
+unfalsifiable GET /v1/o11y/traces/fields
+unfalsifiable GET /v1/project/edge
+unfalsifiable GET /v1/project/sites
+unfalsifiable GET /v1/project/tags
+unfalsifiable GET /v1/prompt/catalog
+unfalsifiable GET /v1/prompt/metrics
+unfalsifiable GET /v1/research/evidence/dependents
+unfalsifiable GET /v1/s3/buckets/{bucket}/objects/{wildcard1}
+unfalsifiable GET /v1/sandbox/quota
+unfalsifiable GET /v1/sbom/health
+unfalsifiable GET /v1/sbom/{wildcard1}
+unfalsifiable GET /v1/seo/rates
+unfalsifiable GET /v1/sources/{id}
+unfalsifiable GET /v1/space/{space}/drives/{drive}/files/{wildcard1}
+unfalsifiable GET /v1/team/transactor/statistics
+unfalsifiable GET /v1/tel/numbers/available
+unfalsifiable GET /v1/tool/skills/authored
+unfalsifiable GET /v1/validator/challenge
+unfalsifiable GET /v1/wallet/accounts
+unfalsifiable GET /v1/web3/chains/{chain}
+unfalsifiable GET /v1/web3/tokens/{chain}/{address}
+unfalsifiable PATCH /v1/flow/workflows/{workflow}
+unfalsifiable PATCH /v1/pref
+unfalsifiable POST /v1/domain/register
+unfalsifiable POST /v1/domain/renew
+unfalsifiable POST /v1/domain/transfer
+unfalsifiable POST /v1/flow/runs
+unfalsifiable POST /v1/flow/workflows
+unfalsifiable POST /v1/machines
+unfalsifiable POST /v1/machines/accounts
+unfalsifiable POST /v1/machines/{id}/dispatch
+unfalsifiable POST /v1/machines/{id}/heartbeat
+unfalsifiable POST /v1/machines/{id}/usage
+unfalsifiable POST /v1/share/enable
+unfalsifiable POST /v1/share/rotate
+unfalsifiable POST /v1/sources
+unfalsifiable POST /v1/sources/accounts
+unfalsifiable POST /v1/sources/{id}/dispatch
+unfalsifiable POST /v1/sources/{id}/heartbeat
+unfalsifiable POST /v1/sources/{id}/usage
+unfalsifiable POST /v1/standing/upkeep
+unfalsifiable POST /v1/web3/rpc/{chain}
+unfalsifiable PUT /v1/space/{space}/drives/{drive}/files/{wildcard1}

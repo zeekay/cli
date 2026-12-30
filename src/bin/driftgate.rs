@@ -812,7 +812,7 @@ fn named(method: &str, path: &str) -> String {
 
 const USAGE: &str =
     "usage: driftgate [--refresh [--check]] [--registry <url|path>] [--host <url>] \
-                     [--spec <path>] [--live <path>] [--hanzo <path>]";
+                     [--spec <path>] [--live <path>] [--hanzo <path>] [--findings <path>]";
 
 struct Args {
     refresh: bool,
@@ -822,6 +822,8 @@ struct Args {
     spec: PathBuf,
     live: PathBuf,
     hanzo: PathBuf,
+    /// Where the ruling also writes every finding, one sorted line each.
+    findings: Option<PathBuf>,
 }
 
 fn args() -> Args {
@@ -843,6 +845,7 @@ fn args() -> Args {
         spec: manifest.join("spec/cloud.json"),
         live: manifest.join("spec/live.json"),
         hanzo: sibling,
+        findings: None,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -873,6 +876,7 @@ fn args() -> Args {
             "--spec" => |a, v| a.spec = PathBuf::from(v),
             "--live" => |a, v| a.live = PathBuf::from(v),
             "--hanzo" => |a, v| a.hanzo = PathBuf::from(v),
+            "--findings" => |a, v| a.findings = Some(PathBuf::from(v)),
             other => panic!("{USAGE}\nunknown: {other}"),
         };
         set(
@@ -1305,6 +1309,7 @@ fn gate(a: &Args, spec: &Value, spec_sha: &str, spec_ref: &str) {
             println!("\n!! {c}");
         }
         println!("\ndriftgate: the chain is broken. Nothing else was checked.");
+        write_findings(a, vec![("chain", vec!["broken".to_string()])]);
         std::process::exit(1);
     }
 
@@ -1563,11 +1568,61 @@ fn gate(a: &Args, spec: &Value, spec_sha: &str, spec_ref: &str) {
         }
     }
 
+    // Every member of every set the ruling counts, ceilings or not: two runs
+    // that found the same things write the same bytes.
+    let coordinates = |v: Settled| -> Vec<String> {
+        rows.iter()
+            .filter(|r| r.verdict == v)
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect()
+    };
+    write_findings(
+        a,
+        vec![
+            (
+                "unproven",
+                unproven.iter().map(|(m, p)| format!("{m} {p}")).collect(),
+            ),
+            (
+                "phantom",
+                local
+                    .keys()
+                    .filter(|p| owned.contains(segs(p)[1]) && !declares(spec, p))
+                    .cloned()
+                    .collect(),
+            ),
+            ("blind", coordinates(Settled::Blind)),
+            ("orphan", orphans.clone()),
+            ("stale", stale.iter().map(|(p, _)| p.to_string()).collect()),
+            ("absent", coordinates(Settled::Absent)),
+            ("unfalsifiable", coordinates(Settled::Unfalsifiable)),
+            (
+                "excused",
+                excused.iter().map(|c| c.product.to_string()).collect(),
+            ),
+        ],
+    );
+
     if fail {
         println!("\ndriftgate: the CLI surface and the live server disagree.");
         std::process::exit(1);
     }
     println!("\ndriftgate: no drift.");
+}
+
+/// `<kind> <member>` per finding, sorted, to the file `--findings` names.
+fn write_findings(a: &Args, sets: Vec<(&str, Vec<String>)>) {
+    let Some(path) = &a.findings else {
+        return;
+    };
+    let mut lines: Vec<String> = sets
+        .into_iter()
+        .flat_map(|(kind, items)| items.into_iter().map(move |i| format!("{kind} {i}\n")))
+        .collect();
+    lines.sort();
+    lines.dedup();
+    std::fs::write(path, lines.concat())
+        .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
 }
 
 /// The gate's rules, pinned. All three are pure — that is why they were separated

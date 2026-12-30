@@ -13,20 +13,50 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_17_nouns_10_lifecycle_verbs_5_onboarding_verbs() {
+fn strict_top_level_grammar_is_exactly_17_nouns_10_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
         // 17 canonical nouns
-        "dev", "console", "factory", "git", "ci", "cd", "science", "zoo", "model", "data",
-        "memory", "agent", "compute", "gpu", "cloud", "auth", "config",
+        "dev",
+        "console",
+        "factory",
+        "git",
+        "ci",
+        "cd",
+        "science",
+        "zoo",
+        "model",
+        "data",
+        "memory",
+        "agent",
+        "compute",
+        "gpu",
+        "cloud",
+        "auth",
+        "config",
         // 10 universal lifecycle verbs (including native `build` and `test`)
-        "build", "test", "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
+        "build",
+        "test",
+        "run",
+        "ps",
+        "logs",
+        "watch",
+        "stop",
+        "resume",
+        "retry",
+        "inspect",
         // 5 onboarding & connection verbs
-        "login", "init", "link", "contribute", "doctor",
+        "login",
+        "init",
+        "link",
+        "contribute",
+        // keeping the tools current
+        "upgrade",
+        "doctor",
     ];
-    assert_eq!(expected.len(), 32);
+    assert_eq!(expected.len(), 33);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -39,13 +69,13 @@ fn strict_top_level_grammar_is_exactly_17_nouns_10_lifecycle_verbs_5_onboarding_
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 32"
+        "hand-written top-level commands must match exact 33"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 32 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 33 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 32);
+    assert_eq!(merged.get_subcommands().count(), 33);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -80,19 +110,21 @@ fn strict_top_level_grammar_is_exactly_17_nouns_10_lifecycle_verbs_5_onboarding_
             "top-level command `{}` must not be hidden",
             sub.get_name()
         );
-        // `gpus` is the one plural a top-level noun answers to.
+        // `gpus` is the one plural a top-level noun answers to, and `deploy` is
+        // what people call `cd`.
         if sub.get_name() == "gpu" {
             continue;
         }
+        let allowed = usize::from(sub.get_name() == "cd");
         assert_eq!(
             sub.get_all_aliases().count(),
-            0,
+            allowed,
             "top-level command `{}` must have zero aliases",
             sub.get_name()
         );
         assert_eq!(
             sub.get_visible_aliases().count(),
-            0,
+            allowed,
             "top-level command `{}` must have zero visible aliases",
             sub.get_name()
         );
@@ -267,10 +299,16 @@ fn agent_desktop_and_canonical_nouns_parse() {
 
     // Universal lifecycle verbs parse cleanly (including native `build` and `test`).
     assert!(Cli::try_parse_from(["hanzo", "build", "--release", "--json"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "build", "--arch", "amd64,arm64", "--target", "go"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "build", "--image", "-t", "ghcr.io/hanzoai/app:v1"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hanzo", "build", "--arch", "amd64,arm64", "--target", "go"]).is_ok()
+    );
+    assert!(
+        Cli::try_parse_from(["hanzo", "build", "--image", "-t", "ghcr.io/hanzoai/app:v1"]).is_ok()
+    );
     assert!(Cli::try_parse_from(["hanzo", "test", "--strict-native", "--json"]).is_ok());
-    assert!(Cli::try_parse_from(["hanzo", "test", ".", "--filter", "zooLineage", "--no-cache"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hanzo", "test", ".", "--filter", "zooLineage", "--no-cache"]).is_ok()
+    );
     assert!(Cli::try_parse_from(["hanzo", "run", "zen7", "hello"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "ps", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "logs", "run-1", "--namespace", "runs"]).is_ok());
@@ -508,7 +546,10 @@ fn a_lone_word_that_is_one_nested_command_names_its_path() {
     // `create` matches multiple nested commands: never fall through silently to `hanzo dev`.
     let e = misspelled(&merged, &line(&["create"]))
         .expect("multiple nested matches must suggest commands rather than launch coding agent");
-    assert!(e.contains("no command `create`: did you mean `hanzo "), "{e}");
+    assert!(
+        e.contains("no command `create`: did you mean `hanzo "),
+        "{e}"
+    );
     assert!(e.contains("`hanzo dev \"create\"`"), "{e}");
     assert!(misspelled(&merged, &line(&["dev", "balance"])).is_none());
     assert!(misspelled(&merged, &line(&["nowhere-in-the-tree"])).is_none());
@@ -922,4 +963,27 @@ async fn weights_cli_shows_pending_status_and_blocks_promote_when_compiler_unava
     .await
     .expect_err("Pending revision MUST fail closed on promote");
     assert!(format!("{promote_err:#}").contains("pending/uncompiled"));
+}
+
+#[test]
+fn upgrade_is_a_top_level_command() {
+    for tools in [&[][..], &["hanzo"], &["mcp", "zt", "claude"]] {
+        let line = ["hanzo", "upgrade"]
+            .into_iter()
+            .chain(tools.iter().copied());
+        match Cli::try_parse_from(line).unwrap().command {
+            Some(Commands::Upgrade { tools: got }) => assert_eq!(got, tools),
+            _ => panic!("not the upgrade command: {tools:?}"),
+        }
+    }
+    let command = Cli::try_parse_from(["hanzo", "upgrade"])
+        .unwrap()
+        .command
+        .unwrap();
+    assert_eq!(telemetry::label(&command), "upgrade");
+    let argv: Vec<String> = ["hanzo", "cloud", "upgrade", "mcp"]
+        .map(String::from)
+        .into();
+    let e = misspelled(&Cli::command(), &argv).unwrap();
+    assert!(e.contains("did you mean `hanzo upgrade`?"), "{e}");
 }

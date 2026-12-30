@@ -208,6 +208,9 @@ impl Home {
         let mut cmd = std::process::Command::new(HANZO);
         cmd.env("HOME", self.path())
             .env("HANZO_HOME", self.hanzo_home())
+            // `make test` sets it, and a hermetic run never tells IAM about a
+            // sign-out. The issuer here is this file's own stand-in.
+            .env_remove("HANZO_HERMETIC_TEST")
             .env_remove("HANZO_DATA_DIR")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")

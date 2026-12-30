@@ -392,6 +392,8 @@ pub async fn run_turn(
     Ok(())
 }
 
+/// The id `discover`, `join` and `prove` give this machine: its ML-DSA-65 key's,
+/// else the Ed25519 key's on a machine that only has that one. Creates no key.
 fn read_existing_node_id() -> Option<String> {
     let mldsa_path = crate::paths::auth_dir().join("source-key.mldsa65");
     if mldsa_path.is_file() {

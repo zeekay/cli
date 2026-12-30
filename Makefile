@@ -76,9 +76,16 @@ verify: ## Refuse a tree the committed evidence contradicts. Hermetic. The drift
 # root package alone, so hanzo-event's tests never ran once. --no-fail-fast
 # because stopping at the first failing package is how they stayed unrun: the
 # drift gate is upstream of them and fails on real drift by design.
+# What the test binaries are told, e.g. `-- --exact --skip NAME`; only
+# scripts/release-test.sh sets it, on the command line. `=`, not `?=`: a
+# TEST_ARGS in the environment must not narrow the suite.
+TEST_ARGS =
+
 test: ## Everything, including the derivation gates in tests/ — `verify` among them.
 	@sh scripts/test-installer-strict.sh
 	@sh scripts/test-generate-check.sh
+	@sh scripts/test-release-waivers.sh
+	@bash scripts/test-release-publish.sh
 	@node --test npm/*.test.js
 	@cargo build --quiet --features maintainer --bin driftgate --bin genproduct --locked
 	# The cache has a home of its own, named before HOME moves — the same move
@@ -91,7 +98,7 @@ test: ## Everything, including the derivation gates in tests/ — `verify` among
 	# A test run is nobody's install: telemetry stays off, so the binaries the
 	# tests exec never mint ~/.local/share/hanzo/telemetry-id into the gate's HOME
 	# (forge run #301: every test passed and the HOME check refused the run).
-	@HANZO_HERMETIC_TEST=1 HANZO_TELEMETRY=0 XDG_CACHE_HOME="$(CURDIR)/target/test-cache" cargo test --workspace --locked --no-fail-fast
+	@HANZO_HERMETIC_TEST=1 HANZO_TELEMETRY=0 XDG_CACHE_HOME="$(CURDIR)/target/test-cache" cargo test --workspace --locked --no-fail-fast $(TEST_ARGS)
 
 build: ## The shipped binary.
 	@cargo build --release --bin hanzo --locked

@@ -528,7 +528,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    use crate::runtime::STATE_ENV as ENV_LOCK;
 
     #[tokio::test]
     async fn zap_ws_stream_persists_cursor_and_sends_acks() {
@@ -601,9 +601,10 @@ mod tests {
                 assert_eq!(m, METHOD_ACK);
                 let seq = u64::from_le_bytes(pay[1..9].try_into().unwrap());
                 acked_bg.lock().unwrap().push(seq);
-                ws.send(Message::Binary(encode_zap_response(200, p, &[1, 1]).into()))
-                    .await
-                    .unwrap();
+                // The client may hang up as soon as it has sent the last ack.
+                let _ = ws
+                    .send(Message::Binary(encode_zap_response(200, p, &[1, 1]).into()))
+                    .await;
             }
             let _ = ws.next().await;
         });

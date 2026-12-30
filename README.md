@@ -32,6 +32,8 @@ Use `curl -fsSL https://hanzo.sh | sh -s -- --strict` to require provenance veri
 before installation (requires a current, authenticated GitHub CLI and release
 attestations). Checksums are required in either mode.
 
+`hanzo upgrade [tool…]` brings every Hanzo tool and installed agent to its current release. It never replaces a newer `hanzo` with an older release unless `HANZO_VERSION` names that release or `HANZO_ALLOW_DOWNGRADE=1` is set. Windows always takes the latest release (`HANZO_VERSION` does not select one there), and only `HANZO_ALLOW_DOWNGRADE=1` overrides the guard.
+
 Run `hanzo doctor` to check executable paths, versions, authentication, GPU
 runtimes, local kubeconfig validity (`~/.kube/hanzo.yaml`), default port
 conflicts (`8080`, `9090`, `1234`, `8000`), and stale runtime sockets.

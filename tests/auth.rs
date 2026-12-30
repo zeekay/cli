@@ -596,7 +596,7 @@ fn hermetic_auth_lifecycle_opens_zero_network_connections() {
     );
     let login_err = String::from_utf8_lossy(&login.stderr);
     assert!(
-        !login_err.contains("could not auto-link machine"),
+        !login_err.contains("was not added to your devices"),
         "auto-link must not run in hermetic test mode: {login_err}"
     );
 

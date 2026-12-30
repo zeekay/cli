@@ -88,9 +88,21 @@ pub async fn ensure_linked(cfg: &mut Config) {
             );
         }
         Some(Err(e)) => {
-            crate::warn(&format!("could not auto-link machine: {e:#}"));
+            crate::warn(&unlinked(&format!("{e:#}")));
         }
     }
+}
+
+/// What a failed auto-link means, in words: the sign-in stands.
+fn unlinked(why: &str) -> String {
+    let cause = if why.contains("no pinned digest") {
+        "the hanzod on this machine has no pinned checksum for the program it would run, so it refused"
+    } else {
+        "registering it failed"
+    };
+    format!(
+        "you are signed in. This machine was not added to your devices: {cause} ({why}). `hanzo link git` and git push do not need it."
+    )
 }
 
 /// This machine's `/v1/devices` id from a link, as `ensure_linked` makes it but

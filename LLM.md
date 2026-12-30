@@ -553,18 +553,36 @@ carries a `requestId`, which a cloud session start and every operation that decl
 
 **`hanzo link` is the one way to link a computer** (`commands/link.rs`, `link/`).
 **Git to the Factory** (`link git`, `git-ssh`, `auth ssh-cert`):
-`hanzo auth login` then `hanzo link git` (leave it running) is all a push needs:
-`git push git@git.hanzo.zt:<org>/<repo>.git`. `link git` sets git's global
-`core.sshCommand` to `hanzo git-ssh` (it refuses to replace a command that is not
-`git-ssh`; `doctor --fix` sets the same one) and carries `127.0.0.1:2224` to the
-Factory.
+`hanzo auth login` then `hanzo link git` (leave it running) is all a clone or push
+needs: `git@git.zt:<org>/<repo>.git`, or the same under `factory.zt`. `link git`
+sets git's global `core.sshCommand` to `hanzo git-ssh` (it refuses to replace a
+command that is not `git-ssh`; `doctor --fix` sets the same one), writes the
+`Host git.zt factory.zt ...` stanza, records the forge's host key if the tunnel has
+none, joins the fabric on a first run and carries `127.0.0.1:2224` to the Factory.
+Its supervisor starts zt again when the port stops giving an SSH banner.
+
+Every `git-ssh` run holds `~/.hanzo/run/git-tunnel-<port>.lock` shared for its
+life; ending that tunnel, by a run or by the supervisor, takes it alone for the
+moment of deciding and ending, at most once per 105 s. Known limits:
+
+- A run hung on a dead circuit has no read timeout and keeps its share, so nobody
+  may restart that tunnel until it is ended by hand.
+- The ssh config reader honours `Host` patterns, not `Include` or `Match`.
+- CLI 8.6.6 and plain `ssh` through the same port hold no share, so a restart can
+  still cut them (after two missed 15 s banners).
+- `install.sh` skips its downgrade guard when the installed version is a
+  prerelease or cannot be read, unlike what the README says.
 
 `git-ssh` is a pure-Rust SSH client for Factory hosts, because gitd offers only
 `mlkem768x25519-sha256` and the system OpenSSH may not have it. Its one identity
 is what `auth ssh-cert` writes (`~/.ssh/hanzo_ed25519`, `-cert.pub` beside it),
 minted again when within 5 minutes of expiry; a failed mint fails the push with
-IAM's error. The host key must be in `~/.ssh/known_hosts`. Other hosts go to the
-system `ssh` unchanged; a push to GitHub is refused.
+IAM's error. It mends two failures once each and runs again
+(`git_ssh/recover.rs`): no banner from the tunnel `link git` supervises (that zt
+process is ended and started again; a `HANZO_GIT_ZT_ADDR` tunnel is never
+touched), and "Hanzo IAM does not vouch for this certificate" (a new one is
+minted). Other hosts go to the system `ssh` unchanged; a push to GitHub is
+refused.
 
 `auth git-credential` answers HTTPS git for `factory.hanzo.ai` and
 `git.hanzo.ai` with the IAM access token.

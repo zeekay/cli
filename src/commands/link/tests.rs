@@ -419,7 +419,7 @@ fn git_zt_client_defaults_to_non_colliding_loopback_port_and_updates_managed_ssh
 
     let added = fabric::update_git_zt_ssh_config("Host dgx\n  HostName 10.0.0.19\n", 2224)
         .expect("adds managed stanza");
-    assert!(added.contains("# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port 2224\n"));
+    assert!(added.contains("# Managed by `hanzo link git`\nHost git.zt factory.zt git.hanzo.zt factory.hanzo.zt git-ssh.hanzo.zt ssh.hanzo.zt\n  HostName 127.0.0.1\n  Port 2224\n"));
     assert!(fabric::update_git_zt_ssh_config(&added, 2224).is_none());
 
     let legacy = "Host dgx\n  HostName 10.0.0.19\n\n# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port 2222\n  User git\n";
@@ -431,4 +431,29 @@ fn git_zt_client_defaults_to_non_colliding_loopback_port_and_updates_managed_ssh
 
     let unmanaged = "Host git.zt\n  HostName 127.0.0.1\n  Port 2299\n";
     assert!(fabric::update_git_zt_ssh_config(unmanaged, 2224).is_none());
+}
+
+#[test]
+fn an_older_managed_stanza_gains_every_factory_name() {
+    let old = "# Managed by `hanzo link git`\nHost git.zt\n  HostName 127.0.0.1\n  Port 2224\n";
+    let new = fabric::update_git_zt_ssh_config(old, 2224).unwrap();
+    assert!(new.contains("Host git.zt factory.zt git.hanzo.zt"), "{new}");
+    assert_eq!(fabric::update_git_zt_ssh_config(&new, 2224), None);
+    let own = "Host git.zt git.hanzo.zt\n  Port 2299\n";
+    assert_eq!(fabric::update_git_zt_ssh_config(own, 2224), None);
+}
+
+/// What `link git` writes on a machine with nothing is what the first clone needs.
+#[test]
+fn a_first_run_on_an_empty_home_ends_with_a_passing_host_check() {
+    let home = tempfile::tempdir().unwrap();
+    let ssh = home.path().join(".ssh");
+    crate::commands::git_ssh::ensure_known_host(home.path(), 2224).unwrap();
+    let config = fabric::update_git_zt_ssh_config("", 2224).unwrap();
+    std::fs::write(ssh.join("config"), config).unwrap();
+    // The forge's live Ed25519 key.
+    let live = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAw9mZmfVwfUmnKg5T1Rzz8huXxbGE08wGo6+Sq3qYRk";
+    for name in ["git.zt", "factory.zt"] {
+        crate::commands::git_ssh::host_check(home.path(), name, live).unwrap();
+    }
 }

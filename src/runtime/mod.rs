@@ -9,6 +9,10 @@ pub mod jobs;
 pub mod project;
 pub mod target;
 
+/// Tests that set `HANZO_STATE_DIR` take turns: it is the whole process's.
+#[cfg(test)]
+pub(crate) static STATE_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub use project::{discover_cwd_project, scaffold_hanzo_toml, ReproducibilityPin};
 pub use target::{
     emit_plan, emit_receipt, extract_exec_flags, fetch_fleet_workers, has_exec_flags,

@@ -259,6 +259,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             )
             .await?;
         }
+        Commands::Upgrade { tools } => commands::upgrade::run(tools).await?,
         Commands::Doctor {
             verify,
             offline,
@@ -697,7 +698,6 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
         CloudCommands::Release { command } => commands::release::run(config, command).await,
         CloudCommands::Console(args) => commands::console::run(args).await,
         CloudCommands::Status { infer, local } => commands::status::run(config, infer, local).await,
-        CloudCommands::Upgrade { tools } => commands::upgrade::run(tools).await,
         CloudCommands::Rollback {
             dry_run,
             json,
