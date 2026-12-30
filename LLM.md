@@ -561,6 +561,18 @@ command that is not `git-ssh`; `doctor --fix` sets the same one), writes the
 none, joins the fabric on a first run and carries `127.0.0.1:2224` to the Factory.
 Its supervisor starts zt again when the port stops giving an SSH banner.
 
+Every `git-ssh` run holds `~/.hanzo/run/git-tunnel-<port>.lock` shared for its
+life; ending that tunnel, by a run or by the supervisor, takes it alone for the
+moment of deciding and ending, at most once per 105 s. Known limits:
+
+- A run hung on a dead circuit has no read timeout and keeps its share, so nobody
+  may restart that tunnel until it is ended by hand.
+- The ssh config reader honours `Host` patterns, not `Include` or `Match`.
+- CLI 8.6.6 and plain `ssh` through the same port hold no share, so a restart can
+  still cut them (after two missed 15 s banners).
+- `install.sh` skips its downgrade guard when the installed version is a
+  prerelease or cannot be read, unlike what the README says.
+
 `git-ssh` is a pure-Rust SSH client for Factory hosts, because gitd offers only
 `mlkem768x25519-sha256` and the system OpenSSH may not have it. Its one identity
 is what `auth ssh-cert` writes (`~/.ssh/hanzo_ed25519`, `-cert.pub` beside it),
