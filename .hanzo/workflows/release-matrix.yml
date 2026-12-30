@@ -529,16 +529,26 @@ jobs:
               [ -n "$cc" ] && args+=(--cache-control "$cc")
               aws "${args[@]}"
             }
+            # 0: printed, or absent. 1: could not tell.
             s3_get() {
-              aws --endpoint-url "$S3_EP" s3 cp "s3://${S3_BUCKET}/$1" - 2>/dev/null || true
+              if aws --endpoint-url "$S3_EP" s3 cp "s3://${S3_BUCKET}/$1" "$stage/s3.get" --only-show-errors 2>"$stage/s3.err"; then
+                cat "$stage/s3.get"
+              else
+                grep -qE '\(404\)|NoSuchKey' "$stage/s3.err" || { cat "$stage/s3.err" >&2; return 1; }
+              fi
             }
           else
-            curl -q --help all 2>/dev/null | grep -q -- '--aws-sigv4' || {
+            # Not a pipe into grep -q: under pipefail its early exit reads as "absent".
+            [[ "$(curl -q --help all)" == *--aws-sigv4* ]] || {
               echo "::warning::not mirrored to hanzo.sh/releases: neither aws cli nor curl --aws-sigv4 is available"
               exit 0
             }
             umask 077
-            printf 'user = "%s:%s"\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" > "$stage/curl-s3.cfg"
+            # curl reads this file as options: a newline would start a new one.
+            user="$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY"
+            [[ $user != *[$'\r\n']* ]] || { echo "::warning::not mirrored to hanzo.sh/releases: an S3 credential holds a line break"; exit 0; }
+            user=${user//\\/\\\\}
+            printf 'user = "%s"\n' "${user//\"/\\\"}" > "$stage/curl-s3.cfg"
             s3_put() {
               local src="$1" key="$2" ct="${3:-application/octet-stream}" cc="${4:-}"
               local sha
@@ -554,11 +564,19 @@ jobs:
               code="$(curl -q "${args[@]}" -o "$stage/s3.out" -w '%{http_code}' "${S3_EP}/${S3_BUCKET}/${key}")"
               [[ $code == 2* ]] || { echo "::error::S3 answered $code to PUT ${key}: $(head -c 300 "$stage/s3.out")"; return 1; }
             }
+            # 0: printed, or absent. 1: could not tell. No -f, so only outages
+            # are retried and the code says which case this is.
             s3_get() {
-              curl -q -fsS --retry 12 --retry-delay 10 --retry-connrefused --connect-timeout 20 --config "$stage/curl-s3.cfg" \
-                --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
+              local code
+              code="$(curl -q -sS --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 \
+                --config "$stage/curl-s3.cfg" --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
                 -H "x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" \
-                "${S3_EP}/${S3_BUCKET}/$1" 2>/dev/null || true
+                -o "$stage/s3.get" -w '%{http_code}' "${S3_EP}/${S3_BUCKET}/$1")" || return 1
+              case "$code" in
+                200) cat "$stage/s3.get" ;;
+                404) ;;
+                *) echo "S3 answered $code to GET $1" >&2; return 1 ;;
+              esac
             }
           fi
           for t in linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64; do
@@ -577,7 +595,13 @@ jobs:
             s3_put install.sh "${S3_KEY_PREFIX}/install.sh" "application/x-sh" "no-store, no-transform"
           fi
           # Only advance latest.txt when TAG >= existing latest.txt so maintenance tags never roll back latest.
-          cur="$(s3_get "${S3_KEY_PREFIX}/latest.txt" | head -1 | tr -d '\r\n ' || true)"
+          # Advancing over a latest.txt nobody could read might roll it back, so
+          # it stays. A warning, not a failure: the release is already public.
+          if ! latest="$(s3_get "${S3_KEY_PREFIX}/latest.txt")"; then
+            echo "::warning::mirrored $REPO $TAG, but latest.txt could not be read, so it was NOT advanced; set it by hand"
+            exit 0
+          fi
+          cur="$(head -1 <<<"$latest" | tr -d '\r\n ')"
           advance=1
           if [ -n "$cur" ]; then
             cur_v="${cur#v}"; new_v="${TAG#v}"
