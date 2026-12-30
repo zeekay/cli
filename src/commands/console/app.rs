@@ -1873,7 +1873,7 @@ fn copy(text: &str) -> String {
 async fn sign_in(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> String {
     let _ = raw::leave(&mut io::stdout());
     let done = match Config::load(None) {
-        Ok(mut cfg) => crate::iam::login::login(&mut cfg, paths::DEFAULT_BRAND, None).await,
+        Ok(mut cfg) => crate::iam::login::login(&mut cfg, paths::DEFAULT_BRAND, None, None).await,
         Err(e) => Err(e),
     };
     let _ = enable_raw_mode();

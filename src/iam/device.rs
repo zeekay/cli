@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use super::oauth::{self, SCOPE};
 use super::paths::{self, DEVICE, TOKEN};
 use super::token::TokenSet;
+use super::ttl::Ttl;
 
 /// The RFC 8628 device-grant type sent on the token poll.
 pub const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -119,15 +120,19 @@ async fn request_token(
     origin: &str,
     client_id: &str,
     device_code: &str,
+    ttl: Option<Ttl>,
 ) -> Result<DeviceTokenResp> {
+    let lifetime = ttl.map(Ttl::seconds);
+    let mut form = vec![
+        ("grant_type", DEVICE_GRANT_TYPE),
+        ("client_id", client_id),
+        ("device_code", device_code),
+    ];
+    form.extend(lifetime.as_deref().map(|l| ("lifetime", l)));
     let resp = shared_http_client()
         .post(paths::endpoint(origin, TOKEN))
         .header("Accept", "application/json")
-        .form(&[
-            ("grant_type", DEVICE_GRANT_TYPE),
-            ("client_id", client_id),
-            ("device_code", device_code),
-        ])
+        .form(&form)
         .send()
         .await?;
     let status = resp.status();
@@ -174,6 +179,7 @@ async fn poll_loop(
     origin: &str,
     client_id: &str,
     device_code: &str,
+    ttl: Option<Ttl>,
     mut interval: Duration,
     deadline: Instant,
 ) -> Result<TokenSet> {
@@ -184,7 +190,7 @@ async fn poll_loop(
                 "device code expired before approval — run `hanzo auth login` again"
             ));
         }
-        match classify(request_token(origin, client_id, device_code).await?) {
+        match classify(request_token(origin, client_id, device_code, ttl).await?) {
             Poll::Done(tokens) => return Ok(tokens),
             Poll::Pending => {}
             Poll::SlowDown => interval += Duration::from_secs(5),
@@ -195,10 +201,17 @@ async fn poll_loop(
 
 /// Poll until the user approves or the code expires. The interval floors at 1s
 /// per RFC 8628; slow_down backs off inside the loop.
-async fn poll_device_token(origin: &str, client_id: &str, da: &DeviceAuthResp) -> Result<TokenSet> {
+async fn poll_device_token(
+    origin: &str,
+    client_id: &str,
+    da: &DeviceAuthResp,
+    ttl: Option<Ttl>,
+) -> Result<TokenSet> {
     let interval = Duration::from_secs(da.interval.max(1) as u64);
     let deadline = Instant::now() + Duration::from_secs(da.expires_in.max(1) as u64);
-    poll_loop(origin, client_id, &da.device_code, interval, deadline).await
+    let tokens = poll_loop(origin, client_id, &da.device_code, ttl, interval, deadline).await?;
+    oauth::kept(origin, &tokens, ttl).await?;
+    Ok(tokens)
 }
 
 /// Run the full interactive device sign-in to `brand` at its IAM `origin`,
@@ -210,6 +223,7 @@ pub async fn login(
     brand: &str,
     org: Option<&str>,
     want: Option<&str>,
+    ttl: Option<Ttl>,
 ) -> Result<TokenSet> {
     let client = oauth::client(org);
     let da = device_auth(origin, &client, SCOPE).await?;
@@ -232,7 +246,7 @@ pub async fn login(
         println!("\nApprove as {want}. If the page names another account, sign out there first.");
     }
     println!("\nWaiting for approval…");
-    poll_device_token(origin, &client, &da).await
+    poll_device_token(origin, &client, &da, ttl).await
 }
 
 /// Render a scannable QR of the verification link; skip silently if it cannot
@@ -380,6 +394,7 @@ mod tests {
             &url,
             "hanzo-app",
             "dc-1",
+            None,
             Duration::from_millis(5),
             Instant::now() + Duration::from_secs(10),
         )
@@ -397,6 +412,7 @@ mod tests {
             &url,
             "hanzo-app",
             "dc-1",
+            None,
             Duration::from_millis(5),
             Instant::now() + Duration::from_secs(10),
         )
@@ -413,6 +429,7 @@ mod tests {
             &url,
             "hanzo-app",
             "dc-1",
+            None,
             Duration::from_millis(1),
             Instant::now(),
         )

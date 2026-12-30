@@ -20,6 +20,7 @@ use super::identity::{Identity, Selector};
 use super::paths::{brand_flag, DEFAULT_BRAND};
 use super::provider::{self, Provider};
 use super::token::TokenSet;
+use super::ttl::Ttl;
 use super::{device, oauth, store};
 
 /// `hanzo auth login [--brand] [--account A]`: interactive OIDC sign-in. ADDS an
@@ -51,7 +52,15 @@ use super::{device, oauth, store};
 /// grants it to (`admin-cli` is not: a device code approvable by a session
 /// cookie alone is one click from a SuperAdmin token); otherwise the person
 /// signs in anywhere and pastes the callback URL back here.
-pub async fn login(cfg: &mut Config, brand: &str, account: Option<&str>) -> Result<()> {
+///
+/// `ttl` ends the whole sign-in after that long, renewals included; without it
+/// IAM's own lifetimes for the client stand.
+pub async fn login(
+    cfg: &mut Config,
+    brand: &str,
+    account: Option<&str>,
+    ttl: Option<Ttl>,
+) -> Result<()> {
     let brand: &str = &store::realm(cfg, brand)?;
     let origin = &oauth::server_url(brand)?; // reject unknown brands before opening a browser
     let browser = browser_here();
@@ -74,6 +83,7 @@ pub async fn login(cfg: &mut Config, brand: &str, account: Option<&str>) -> Resu
     let before = store::active(cfg, brand);
     let ask = oauth::Ask {
         hint: want.as_ref().map(|w| w.hint.clone()),
+        ttl,
     };
     let filed = if by_device(browser, device) {
         let tokens = device::login(
@@ -81,6 +91,7 @@ pub async fn login(cfg: &mut Config, brand: &str, account: Option<&str>) -> Resu
             brand,
             org.as_deref(),
             want.as_ref().map(|w| w.raw.as_str()),
+            ttl,
         )
         .await?;
         file(

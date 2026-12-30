@@ -12,7 +12,8 @@ pub(crate) async fn dispatch_auth(command: AuthCommands, config: &mut config::Co
             provider,
             token,
             account,
-        } => commands::auth::login(config, &brand, provider, token, account).await,
+            ttl,
+        } => commands::auth::login(config, &brand, provider, token, account, ttl).await,
         AuthCommands::Logout {
             identity,
             brand,
@@ -26,11 +27,15 @@ pub(crate) async fn dispatch_auth(command: AuthCommands, config: &mut config::Co
             clear_org,
             brand,
         } => commands::auth::switch_context(config, &brand, identity, context_org, clear_org),
-        AuthCommands::Token { brand, network } => {
+        AuthCommands::Token {
+            brand,
+            network,
+            ttl,
+        } => {
             if let Some(network) = network {
                 commands::network::bind(config, &network)?;
             }
-            commands::auth::token(config, &brand).await
+            commands::auth::token(config, &brand, ttl).await
         }
         AuthCommands::GitCredential { operation, brand } => {
             commands::auth::git_credential(config, &brand, operation).await

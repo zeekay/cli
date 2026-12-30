@@ -34,23 +34,24 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::iam::{context_switch, login as iam, onboarding, paths, store};
+use crate::iam::{context_switch, login as iam, onboarding, paths, store, ttl::Ttl};
 use crate::zap::{self, pq_tls};
 
 /// `hanzo auth login` — sign in through Hanzo IAM (OIDC) by default, or pass
 /// `--provider <name>` to sign in with another provider (`claude`, `chatgpt`,
 /// `agy`, `cursor`, `openai`, `anthropic`, or `pick` for the interactive menu).
 /// `--token -` reads a token/key from stdin, and `--account` signs in to Hanzo
-/// as that account (otherwise hanzo.ai asks which). The credential is filed in
-/// the portable vault.
+/// as that account (otherwise hanzo.ai asks which). `--ttl` ends the sign-in after
+/// that long. The credential is filed in the portable vault.
 pub async fn login(
     cfg: &mut Config,
     brand: &str,
     provider: Option<String>,
     token: Option<String>,
     account: Option<String>,
+    ttl: Option<Ttl>,
 ) -> Result<()> {
-    onboarding::run_login(cfg, brand, provider, token, account).await
+    onboarding::run_login(cfg, brand, provider, token, account, ttl).await
 }
 
 /// `hanzo auth logout [IDENTITY] [--all]` — sign out one identity (default: the
@@ -101,14 +102,17 @@ pub fn switch_context(
 /// …`). `--as` names another held identity (an org's active one, or exactly
 /// `owner/name`) and speaks for it without making it active. Nothing else is
 /// printed, so it pipes byte-exactly; it is never written to disk or the config.
-pub async fn token(cfg: &mut Config, brand: &str) -> Result<()> {
+/// `--ttl` prints one newly issued to last no longer than that.
+pub async fn token(cfg: &mut Config, brand: &str, ttl: Option<Ttl>) -> Result<()> {
     store::pin(cfg, brand)?;
     if !context_switch::is_saved_org_override(cfg, brand) {
         store::within(cfg, brand)?;
     }
-    let (id, tok) = store::active_token(cfg, brand)
-        .await?
-        .ok_or_else(|| anyhow!("not signed in — run `hanzo auth login`"))?;
+    let held = match ttl {
+        Some(ttl) => store::brief_token(cfg, brand, ttl).await?,
+        None => store::active_token(cfg, brand).await?,
+    };
+    let (id, tok) = held.ok_or_else(|| anyhow!("not signed in — run `hanzo auth login`"))?;
     // What prints here is forwarded by another program (Codex's `auth.command`,
     // Claude Code's `apiKeyHelper`, hanzo-mcp) to a server that refuses a spent
     // token with a 401 that program cannot explain. A session that could not be

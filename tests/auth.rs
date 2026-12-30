@@ -128,14 +128,15 @@ fn the_listing_names_each_identity_by_owner_name_and_address() {
     assert!(list.contains("* hanzo/z  z@hanzo.ai"), "{list}");
 }
 
-/// `--account` picks a Hanzo account in the browser; a token handed over
-/// already is one, so the two never combine.
+/// `--account` picks a Hanzo account in the browser and `--ttl` says how long that
+/// sign-in lasts; a token handed over already has both, so they never combine.
 #[test]
-fn an_account_never_rides_a_handed_token() {
+fn an_account_or_a_length_never_rides_a_handed_token() {
     let home = Home::new();
     for args in [
         vec!["auth", "login", "--token", "-", "--account", "hanzo/z"],
         vec!["auth", "login", "--token", "-", "--account", "z@hanzo.ai"],
+        vec!["auth", "login", "--token", "-", "--ttl", "8h"],
     ] {
         let out = hanzo(&home)
             .args(&args)
@@ -161,6 +162,12 @@ fn an_account_never_rides_a_handed_token() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("picks a Hanzo account"));
+    let out = hanzo(&home)
+        .args(["auth", "login", "--provider", "openai", "--ttl", "8h"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("how long a Hanzo sign-in lasts"));
 }
 
 /// With no browser to open, `logout` still ends the session at the server and

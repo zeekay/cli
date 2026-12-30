@@ -157,11 +157,11 @@ Multi-identity, like `gh auth switch` — hold many principals at once and switc
 between them; a second login never clobbers the first.
 
 ```bash
-hanzo auth login [--provider hanzo|openai|anthropic] [--token -] [--account owner/name|email]
+hanzo auth login [--provider hanzo|openai|anthropic] [--token -] [--account owner/name|email] [--ttl 8h]
 hanzo auth whoami [--json]      # the active identity
 hanzo auth list [--json]        # every identity, active one marked
 hanzo auth switch [owner/name]  # make an identity the active one, everywhere
-hanzo auth token                # the active short-lived access token
+hanzo auth token [--ttl 15m]    # the active access token, or a new one that ends sooner
 hanzo auth link list            # AI provider accounts signed in on your machines
 hanzo auth logout [identity] [--all]
 hanzo usage summary             # your own footprint over a window

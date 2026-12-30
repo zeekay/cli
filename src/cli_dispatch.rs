@@ -218,7 +218,8 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             provider,
             token,
             account,
-        } => commands::auth::login(&mut config, &brand, provider, token, account).await?,
+            ttl,
+        } => commands::auth::login(&mut config, &brand, provider, token, account, ttl).await?,
         Commands::Init {
             template,
             name,

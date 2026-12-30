@@ -299,6 +299,9 @@ enum Commands {
         token: Option<String>,
         #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
         account: Option<String>,
+        /// End this sign-in after `15m`, `8h`, `7d` (default: as long as Hanzo IAM allows)
+        #[arg(long, value_name = "TIME", conflicts_with = "token")]
+        ttl: Option<iam::ttl::Ttl>,
     },
 
     /// Scaffold `hanzo.toml` (or a new project), or index an existing folder with `--learn`

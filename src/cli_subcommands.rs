@@ -992,6 +992,9 @@ pub(crate) enum AuthCommands {
         token: Option<String>,
         #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
         account: Option<String>,
+        /// End this sign-in after `15m`, `8h`, `7d` (default: as long as Hanzo IAM allows)
+        #[arg(long, value_name = "TIME", conflicts_with = "token")]
+        ttl: Option<iam::ttl::Ttl>,
     },
     /// Sign out one identity (the active one by default), or every identity with `--all`
     Logout {
@@ -1033,6 +1036,9 @@ pub(crate) enum AuthCommands {
         brand: String,
         #[arg(long)]
         network: Option<String>,
+        /// Print a new one that lasts no longer than `90s`, `15m`, `8h`
+        #[arg(long, value_name = "TIME")]
+        ttl: Option<iam::ttl::Ttl>,
     },
     /// Git credential helper for factory.hanzo.ai and git.hanzo.ai
     #[command(name = "git-credential")]
