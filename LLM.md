@@ -374,7 +374,8 @@ rows greyed with their age, and a sibling the cloud has no reading of is read of
 hanzod (`GET /v1/events/snapshot` at its mesh address, 1.5 s, in parallel, with no
 bearer: hanzod answers it without one, and the address is an unsigned card's): memory and
 loaded models only, the rest `—` with the reason (`not reachable`, `signed out`, `no
-heartbeat`). The mouse is on from before the first frame to every exit (`commands/raw.rs`,
+heartbeat`). Both dashboards use Crossterm's Unix TTY reader so a closed terminal
+cannot trap the input thread in a zero-byte read. The mouse is on from before the first frame to every exit (`commands/raw.rs`,
 also a panic hook): tabs (the whole label, digit included), header items, every list row,
 right-click for the actions menu, the wheel for the list under the pointer, a double-click
 opens the row. Every border is a drag

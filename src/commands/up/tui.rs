@@ -1529,7 +1529,7 @@ impl App {
 // ── Runner & Event Loop ─────────────────────────────────────────────────────
 
 pub fn run_dashboard() -> Result<()> {
-    let _raw = Raw::take().context("failed to take the terminal")?;
+    let mode = Raw::take().context("failed to take the terminal")?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
         .context("failed to create ratatui terminal")?;
 
@@ -1538,14 +1538,18 @@ pub fn run_dashboard() -> Result<()> {
     // friends build an App to print from and must not.
     app.compute = super::compute::Board::start();
     app.savings = super::savings::Board::start();
-    run_app_loop(&mut terminal, &mut app)
+    run_app_loop(&mut terminal, &mut app, &mode)
 }
 
-fn run_app_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Result<()> {
+fn run_app_loop(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    mode: &Raw,
+) -> Result<()> {
     let tick_rate = Duration::from_millis(200);
     let mut last_tick = Instant::now();
 
-    loop {
+    while !mode.disconnected() {
         app.poll_telemetry();
         app.compute.poll();
         if let Some(notice) = app.compute.notice.take() {
@@ -1554,9 +1558,10 @@ fn run_app_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App
         app.savings.poll();
         terminal.draw(|f| ui(f, app))?;
 
+        // A zero timeout never enters the Unix TTY reader after a slow draw.
         let timeout = tick_rate
-            .checked_sub(last_tick.elapsed())
-            .unwrap_or_else(|| Duration::from_millis(0));
+            .saturating_sub(last_tick.elapsed())
+            .max(Duration::from_millis(1));
 
         if event::poll(timeout)? {
             match event::read()? {

@@ -1723,13 +1723,13 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
     board.set_layout(kept_layout(None));
     let started = Instant::now();
 
-    let _raw = Raw::take()?;
+    let terminal_mode = Raw::take()?;
     let ended = raw::ended();
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     app.spawn_names();
 
     loop {
-        if ended.load(Ordering::SeqCst) {
+        if ended.load(Ordering::SeqCst) || terminal_mode.disconnected() {
             break;
         }
         app.drain(&mut ui, &mut board);

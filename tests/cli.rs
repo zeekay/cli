@@ -16,6 +16,87 @@ use predicates::prelude::*;
 
 mod support;
 
+// Close the PTY while the CLI is reading keys. Without a controlling terminal
+// the child gets no SIGHUP, so the reader itself must handle the hangup.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn console_exits_when_its_terminal_disappears() {
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::unix::AsyncFd;
+    use tokio::time::timeout;
+
+    let home = tempfile::tempdir().unwrap();
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: both outputs and the window size are valid. Each new descriptor
+    // is owned by exactly one File, and the child must not inherit the master.
+    let (master, slave) = unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &size
+            ),
+            0
+        );
+        let master = File::from_raw_fd(master);
+        let slave = File::from_raw_fd(slave);
+        let fd = master.as_raw_fd();
+        assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        assert_eq!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), 0);
+        (master, slave)
+    };
+    let master = AsyncFd::new(master).unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_hanzo"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("TERM", "xterm-256color")
+        .env(support::LOOPBACK.0, support::LOOPBACK.1)
+        .current_dir(home.path())
+        .args(["console", "--read-only"])
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave)
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut bytes = [0; 512];
+    let n = timeout(
+        Duration::from_secs(10),
+        master.async_io(tokio::io::Interest::READABLE, |mut file| {
+            file.read(&mut bytes)
+        }),
+    )
+    .await
+    .expect("no console output")
+    .unwrap();
+    assert!(bytes[..n].windows(8).any(|s| s == b"\x1b[?1049h"));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(child.try_wait().unwrap().is_none());
+    drop(master);
+    let result = timeout(Duration::from_secs(5), child.wait()).await;
+    if result.is_err() {
+        let _ = child.kill().await;
+    }
+    support::reap(home.path());
+    let status = result.expect("console spun after PTY hangup").unwrap();
+    assert!(
+        matches!(status.code(), Some(0 | 1)),
+        "console crashed: {status}"
+    );
+}
+
 /// The home every `hanzo` here shares, for the length of the run.
 static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
 

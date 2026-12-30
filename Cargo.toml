@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-cli"
-version = "8.6.6"
+version = "8.6.7"
 edition = "2021"
 authors = ["Hanzo AI"]
 description = "Unified CLI for Hanzo AI development tools"
@@ -89,7 +89,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3.10"
 chrono = { version = "0.4", features = ["serde"] }
 ratatui = "0.29"
-crossterm = "0.28"
+# The default Unix reader retries a zero-byte read forever after a PTY closes.
+crossterm = { version = "0.28", features = ["use-dev-tty"] }
 
 # Cloud auth (HIP-0111 OIDC PKCE S256) & native KMS/release signing.
 sha2 = "0.10"                                              # PKCE S256 challenge & release checksums
