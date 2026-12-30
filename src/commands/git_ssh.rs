@@ -46,9 +46,9 @@ mod session;
 
 pub(crate) use attempt::answers_ssh;
 use attempt::{lock_in_auth_dir, GitRun};
-pub(crate) use session::{claim, SUPERVISOR_GRACE, SUPERVISOR_MAX_BACKOFF};
 pub(crate) use factory::{ensure_known_host, ZT_NAMES};
 use factory::{is_factory_host, is_zt_name};
+pub(crate) use session::{claim, SUPERVISOR_GRACE, SUPERVISOR_MAX_BACKOFF};
 
 use crate::commands::auth::{
     mint_ssh_cert, SshCertOptions, DEFAULT_SSH_CERT_AUDIENCE, DEFAULT_SSH_CERT_TTL,

@@ -47,15 +47,13 @@ impl recover::Run for GitRun<'_> {
             tunnel_port(&self.connect_host, &self.port),
         )
         .await
-        .map_err(
-            |(transport_name, err)| {
-                self.entry.transport = transport_name.to_string();
-                Failed {
-                    fault: Some(Fault::Silent),
-                    message: format!("dial failed ({transport_name}): {err}"),
-                }
-            },
-        )?;
+        .map_err(|(transport_name, err)| {
+            self.entry.transport = transport_name.to_string();
+            Failed {
+                fault: Some(Fault::Silent),
+                message: format!("dial failed ({transport_name}): {err}"),
+            }
+        })?;
         self.entry.transport = transport_name.to_string();
 
         let canonical_addr = join_host_port(&self.connect_host, &self.port);

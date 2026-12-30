@@ -390,7 +390,10 @@ mod tests {
     async fn a_restart_ends_the_supervised_proxy_once_a_window() {
         let home = tempfile::tempdir().unwrap();
         let m = machine(ours(), &[false, false, true]);
-        assert_eq!(mended(&m, home.path()).await.unwrap(), "restarted the tunnel");
+        assert_eq!(
+            mended(&m, home.path()).await.unwrap(),
+            "restarted the tunnel"
+        );
         assert_eq!(m.killed.get(), Some(11));
 
         // A second run inside the window waits, and ends nothing.
@@ -404,7 +407,10 @@ mod tests {
     async fn a_tunnel_that_answers_after_all_is_left_alone() {
         let home = tempfile::tempdir().unwrap();
         let m = machine(ours(), &[true]);
-        assert_eq!(mended(&m, home.path()).await.unwrap(), "the tunnel answers again");
+        assert_eq!(
+            mended(&m, home.path()).await.unwrap(),
+            "the tunnel answers again"
+        );
         assert_eq!(m.killed.get(), None);
     }
 

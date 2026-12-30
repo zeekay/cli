@@ -208,7 +208,10 @@ mod tests {
         let blob = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .unwrap();
-        for line in ["@revoked * ssh-ed25519 AAAA\n", "@cert-authority * ssh-ed25519 AAAA\n"] {
+        for line in [
+            "@revoked * ssh-ed25519 AAAA\n",
+            "@cert-authority * ssh-ed25519 AAAA\n",
+        ] {
             let home = tempfile::tempdir().unwrap();
             let path = home.path().join(".ssh/known_hosts");
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -219,7 +222,10 @@ mod tests {
         }
         // The pinned key itself, revoked, is still refused.
         let db = KnownHostsDb::parse(&format!("@revoked * {HOST_KEY}\ngit.zt {HOST_KEY}\n"));
-        let e = db.verify("git.zt", "22", algo, &blob).unwrap_err().to_string();
+        let e = db
+            .verify("git.zt", "22", algo, &blob)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("revoked"), "{e}");
     }
 }
