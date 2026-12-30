@@ -29,6 +29,21 @@ pub(super) struct GitRun<'a> {
     pub(super) held: Option<std::fs::File>,
 }
 
+impl GitRun<'_> {
+    /// The port of the tunnel this run goes through: its lock is that port's.
+    pub(super) fn guarded(&self) -> u16 {
+        guarded_port(&self.rc.zt_addr, &self.connect_host, &self.port)
+    }
+}
+
+/// The port of the address a run dials.
+fn guarded_port(zt_addr: &str, connect_host: &str, port: &str) -> u16 {
+    zt_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse().ok())
+        .unwrap_or_else(|| tunnel_port(connect_host, port))
+}
+
 impl recover::Run for GitRun<'_> {
     async fn attempt(&mut self) -> Result<i32, Failed> {
         let signer = fresh_signer(&self.rc.home_dir, SystemTime::now(), mint_iam_cert())
@@ -138,6 +153,7 @@ impl recover::Run for GitRun<'_> {
             &mut self.held,
             port,
             session::RESTART_WAIT,
+            recover::PEER_WAIT,
         )
         .await?;
         let _ = writeln!(self.stderr, "hanzo-git-ssh: {done}; trying again");

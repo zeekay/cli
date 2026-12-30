@@ -405,11 +405,11 @@ impl Guard {
                 Some(Some(why)) => {
                     misses += 1;
                     if misses >= 2 {
-                        let Guard::Git(_) = self else {
+                        // Never under a session: ask again at the next check.
+                        let Guard::Git(port) = *self else {
                             return (why, None);
                         };
-                        // Never under a session: ask again at the next check.
-                        match dirs::home_dir().and_then(|h| crate::commands::git_ssh::claim(&h)) {
+                        match dirs::home_dir().and_then(|h| crate::commands::git_ssh::claim(&h, port)) {
                             Some(held) => return (why, Some(held)),
                             None => misses = 1,
                         }

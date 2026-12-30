@@ -436,7 +436,15 @@ async fn run_inner(
         offered: Vec::new(),
         held: None,
     };
-    run.held = session::share(&rc.home_dir).await.ok();
+    let guarded = run.guarded();
+    let held = session::share(&rc.home_dir, guarded, || {
+        let _ = writeln!(
+            run.stderr,
+            "hanzo-git-ssh: waiting while the tunnel on port {guarded} is being restarted"
+        );
+    })
+    .await;
+    run.held = held.ok();
     let user_addr = (!rc.zt_addr.is_empty()).then_some(rc.zt_addr.as_str());
     match recover::drive(&mut run, user_addr).await {
         Ok(code) => {
@@ -3188,5 +3196,46 @@ mod tests {
             probe_zt: true,
         };
         assert!(dial_transport(&rc, "git.zt", port).await.is_ok());
+    }
+
+    /// The dial goes where ssh config says, and while the run lives nobody may
+    /// end the tunnel it went through.
+    #[tokio::test]
+    async fn a_run_dials_the_configured_port_and_holds_its_share() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (home, _) = home_with_cert(Some(3600));
+        let config = home.path().join("config");
+        std::fs::write(
+            &config,
+            format!("Host git.zt\n  HostName 127.0.0.1\n  Port {port}\n"),
+        )
+        .unwrap();
+        let known_hosts = home.path().join("kh");
+        std::fs::write(&known_hosts, "").unwrap();
+        let rc = RunConfig {
+            args: vec!["git@git.zt".into(), "git-upload-pack 'a/b.git'".into()],
+            home_dir: home.path().to_path_buf(),
+            audit_path: home.path().join("audit"),
+            ssh_config: config,
+            known_hosts,
+            zt_addr: String::new(),
+            probe_zt: true,
+        };
+        let server = async {
+            let accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+            let (mut sock, _) = accepted.expect("the configured port was dialed").unwrap();
+            sock.write_all(b"SSH-2.0-Go\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(
+                session::alone(home.path(), port).is_none(),
+                "the run holds no share"
+            );
+            drop(sock);
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (code, ()) = tokio::join!(run_with_io(rc, None, &mut out, &mut err), server);
+        assert_eq!(code, 1);
+        assert!(session::alone(home.path(), port).is_some(), "released");
     }
 }
