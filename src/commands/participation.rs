@@ -551,6 +551,26 @@ pub fn resolve_join_org(cfg_org: Option<&str>) -> String {
         .to_string()
 }
 
+/// Resolve the target organization for `hanzo cloud leave`:
+/// explicit `--as` / `cfg.org` takes precedence, then the org recorded in local
+/// `participation.json` from `join`, falling back to [`resolve_join_org`] (`"hanzo"`).
+pub fn resolve_leave_org(cfg_org: Option<&str>, recorded_org: Option<&str>) -> String {
+    if let Some(org) = cfg_org.map(str::trim).filter(|s| !s.is_empty()) {
+        return org.to_string();
+    }
+    resolve_join_org(recorded_org)
+}
+
+fn read_recorded_join_org(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let rec: ParticipationRecord = serde_json::from_str(&raw).ok()?;
+    let org = rec.org.trim();
+    (!org.is_empty()).then(|| org.to_string())
+}
+
 /// Build the `PUT /v1/network/mesh/nodes/:nodeId` payload with normalized HIP-1473
 /// execution classes, derived `failureDomain`, OSS/free-tier community defaults,
 /// and the signed ML-DSA-65 admission envelope.
@@ -763,6 +783,10 @@ pub async fn leave(
         }
     }
 
+    let rec_path = participation_path()?;
+    let recorded_org = read_recorded_join_org(&rec_path);
+    let target_org = resolve_leave_org(cfg.org.as_deref(), recorded_org.as_deref());
+
     let mut remote_revoked = false;
     let route = format!("/v1/network/mesh/nodes/{node_id}");
     if let Some((_id, tok)) = store::active_token(cfg, paths::DEFAULT_BRAND).await? {
@@ -772,7 +796,7 @@ pub async fn leave(
                 &Method::DELETE,
                 &route,
                 &tok.access_token,
-                cfg.org.as_deref(),
+                Some(target_org.as_str()),
                 None,
             )
             .await
@@ -787,11 +811,10 @@ pub async fn leave(
             if !api.is_empty() {
                 let url = format!("{api}{route}");
                 let client = reqwest::Client::new();
-                let mut req = client.delete(&url).bearer_auth(&tok.access_token);
-                if let Some(org) = cfg.org.as_deref() {
-                    req = req.header("X-Org-Id", org);
-                }
-                let resp = req
+                let resp = client
+                    .delete(&url)
+                    .bearer_auth(&tok.access_token)
+                    .header("X-Org-Id", &target_org)
                     .send()
                     .await
                     .with_context(|| format!("DELETE {url} failed"))?;
@@ -806,7 +829,6 @@ pub async fn leave(
         }
     }
 
-    let rec_path = participation_path()?;
     if rec_path.exists() {
         let _ = std::fs::remove_file(&rec_path);
     }
@@ -818,6 +840,7 @@ pub async fn leave(
     let out = json!({
         "node_id": node_id,
         "network": net.name,
+        "org": target_org,
         "drained": drained,
         "remote_revoked": remote_revoked,
         "key_revoked": revoke_key,
@@ -826,10 +849,11 @@ pub async fn leave(
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!(
-            "{} left {} (node_id={}, drained={}, key_revoked={})",
+            "{} left {} (node_id={}, org={}, drained={}, key_revoked={})",
             "✓".green(),
             net.name.cyan().bold(),
             node_id.cyan(),
+            target_org.cyan(),
             drained,
             revoke_key
         );
@@ -1665,5 +1689,49 @@ mod tests {
         assert!(msg.contains("hanzo"), "{msg}");
         assert!(msg.contains("oss-free"), "{msg}");
         assert!(msg.contains("hanzo --as hanzo auth login"), "{msg}");
+    }
+
+    #[test]
+    fn leave_org_defaults_to_hanzo_and_respects_recorded_and_explicit_org() {
+        // Unset cfg.org with no local record defaults to "hanzo" (matching join).
+        assert_eq!(resolve_leave_org(None, None), "hanzo");
+        assert_eq!(resolve_leave_org(Some(""), None), "hanzo");
+        assert_eq!(resolve_leave_org(Some("  "), Some("")), "hanzo");
+
+        // Unset cfg.org honors the recorded join org when present.
+        assert_eq!(resolve_leave_org(None, Some("acme")), "acme");
+        assert_eq!(resolve_leave_org(None, Some("hanzo")), "hanzo");
+
+        // Explicit `--as <org>` overrides both default and recorded join org.
+        assert_eq!(resolve_leave_org(Some("acme"), None), "acme");
+        assert_eq!(resolve_leave_org(Some("admin"), Some("hanzo")), "admin");
+
+        // Persisted participation.json round-trips recorded join org.
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join("participation.json");
+        assert_eq!(read_recorded_join_org(&rec_path), None);
+        let rec = ParticipationRecord {
+            node_id: "node-1".to_string(),
+            network: "mainnet".to_string(),
+            network_id: 36963,
+            chain_id: 36963,
+            org: "partner-org".to_string(),
+            workload_tier: OSS_FREE_WORKLOAD_TIER.to_string(),
+            execution_classes: vec!["server".to_string()],
+            joined_at: "2026-12-30T00:00:00Z".to_string(),
+        };
+        std::fs::write(&rec_path, serde_json::to_vec_pretty(&rec).unwrap()).unwrap();
+        assert_eq!(
+            read_recorded_join_org(&rec_path).as_deref(),
+            Some("partner-org")
+        );
+        assert_eq!(
+            resolve_leave_org(None, read_recorded_join_org(&rec_path).as_deref()),
+            "partner-org"
+        );
+        assert_eq!(
+            resolve_leave_org(Some("override-org"), read_recorded_join_org(&rec_path).as_deref()),
+            "override-org"
+        );
     }
 }

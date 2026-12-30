@@ -29,6 +29,7 @@ use std::path::PathBuf;
 const PRODUCTION_VALIDATOR_NETWORKS: [&str; 3] = ["mainnet", "testnet", "devnet"];
 const VALIDATOR_NETWORKS: [&str; 4] = ["mainnet", "testnet", "devnet", "local"];
 const ADMIN_ORG: &str = "admin";
+#[cfg(test)]
 const TEST_ALLOW_LOCAL_VALIDATOR_ENV: &str = "HANZO_TEST_ALLOW_LOCAL_VALIDATOR";
 pub const PRODUCTION_VALIDATOR_DENIED_MSG: &str = "production hanzod nodes for mainnet/testnet/devnet require admin org owner authority; join the 'hanzo' org to run an OSS/free-tier compute node";
 
@@ -38,16 +39,35 @@ pub fn is_production_validator_network(network_name: &str) -> bool {
         .any(|n| n.eq_ignore_ascii_case(network_name.trim()))
 }
 
+/// Non-test builds NEVER honor `HANZO_TEST_ALLOW_LOCAL_VALIDATOR`.
+#[inline]
+const fn release_local_validator_override() -> bool {
+    false
+}
+
+#[cfg(test)]
 fn local_validator_test_override() -> bool {
     std::env::var(TEST_ALLOW_LOCAL_VALIDATOR_ENV)
         .ok()
         .is_some_and(|v| v.trim() == "1")
 }
 
+#[cfg(not(test))]
+#[inline]
+const fn local_validator_test_override() -> bool {
+    release_local_validator_override()
+}
+
 /// Inspect unverified JWT claims for explicit admin/owner role markers.
-/// Used purely as a fail-closed local preflight guard (the server always verifies
-/// signatures and authorization authoritatively).
+/// Strictly fail-closed local preflight guard (the server always verifies
+/// signatures and authorization authoritatively):
+/// - Rejects OAuth application tokens (`type == "application"` or `sub: "app:..."`).
+/// - Rejects any explicit negative admin/owner boolean (`false`).
+/// - Rejects empty `roles: []` or tokens without positive admin/owner claim evidence.
 fn token_has_admin_owner_claims(access_token: &str) -> bool {
+    if crate::iam::identity::is_application(access_token) {
+        return false;
+    }
     let mut parts = access_token.split('.');
     let Some(payload_b64) = (match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some(h), Some(p), Some(s), None) if !h.is_empty() && !p.is_empty() && !s.is_empty() => {
@@ -66,18 +86,52 @@ fn token_has_admin_owner_claims(access_token: &str) -> bool {
         return false;
     };
 
+    if claims
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("application"))
+    {
+        return false;
+    }
+
+    const BOOL_ADMIN_CLAIMS: [&str; 5] = [
+        "isAdmin",
+        "isGlobalAdmin",
+        "isOwner",
+        "is_admin",
+        "is_owner",
+    ];
+    if BOOL_ADMIN_CLAIMS
+        .iter()
+        .any(|k| claims.get(*k).and_then(Value::as_bool) == Some(false))
+    {
+        return false;
+    }
+
+    if let Some(roles) = claims.get("roles").and_then(Value::as_array) {
+        if roles.is_empty() {
+            return false;
+        }
+    }
+
     let is_owner_role_name = |name: &str| {
         let lower = name.trim().to_ascii_lowercase();
         matches!(
             lower.as_str(),
-            "owner" | "admin" | "superadmin" | "super-admin" | "global-admin"
+            "owner"
+                | "admin"
+                | "superadmin"
+                | "super_admin"
+                | "super-admin"
+                | "global-admin"
+                | "global_admin"
         ) || lower.ends_with("/owner")
             || lower.ends_with("/admin")
     };
 
-    if claims.get("isGlobalAdmin").and_then(Value::as_bool) == Some(true)
-        || claims.get("isAdmin").and_then(Value::as_bool) == Some(true)
-        || claims.get("isOwner").and_then(Value::as_bool) == Some(true)
+    if BOOL_ADMIN_CLAIMS
+        .iter()
+        .any(|k| claims.get(*k).and_then(Value::as_bool) == Some(true))
     {
         return true;
     }
@@ -92,24 +146,15 @@ fn token_has_admin_owner_claims(access_token: &str) -> bool {
     }
 
     if let Some(roles) = claims.get("roles").and_then(Value::as_array) {
-        if !roles.is_empty() {
-            return roles.iter().any(|entry| {
-                entry
-                    .as_str()
-                    .or_else(|| entry.get("name").and_then(Value::as_str))
-                    .is_some_and(is_owner_role_name)
-            });
-        }
+        return roles.iter().any(|entry| {
+            entry
+                .as_str()
+                .or_else(|| entry.get("name").and_then(Value::as_str))
+                .is_some_and(is_owner_role_name)
+        });
     }
 
-    if claims.get("isAdmin").and_then(Value::as_bool) == Some(false)
-        || claims.get("isOwner").and_then(Value::as_bool) == Some(false)
-        || claims.get("isGlobalAdmin").and_then(Value::as_bool) == Some(false)
-    {
-        return false;
-    }
-
-    true
+    false
 }
 
 /// Fail-closed preflight RBAC check for production `hanzod` validator operations
@@ -2451,6 +2496,8 @@ mod tests {
         assert!(verify_validator_stake(&stake).is_err());
     }
 
+    static VALIDATOR_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn production_validator_guard_enforces_admin_owner_and_preserves_local_mode() {
         use crate::iam::identity::{
@@ -2461,13 +2508,48 @@ mod tests {
         let admin_owner_tok = claims_jwt(r#"{"owner":"admin","name":"z","sub":"u-1","isAdmin":true}"#);
         let admin_owner_id = Identity::from_access_token(&admin_owner_tok).unwrap();
 
+        let admin_global_tok =
+            claims_jwt(r#"{"owner":"admin","name":"z","sub":"u-1","isGlobalAdmin":true}"#);
+        let admin_global_id = Identity::from_access_token(&admin_global_tok).unwrap();
+
+        let admin_roles_owner_tok =
+            claims_jwt(r#"{"owner":"admin","name":"z","sub":"u-1","roles":["owner"]}"#);
+        let admin_roles_owner_id = Identity::from_access_token(&admin_roles_owner_tok).unwrap();
+
+        let admin_snake_owner_tok =
+            claims_jwt(r#"{"owner":"admin","name":"z","sub":"u-1","is_owner":true}"#);
+        let admin_snake_owner_id = Identity::from_access_token(&admin_snake_owner_tok).unwrap();
+
+        let admin_role_super_tok =
+            claims_jwt(r#"{"owner":"admin","name":"z","sub":"u-1","role":"super_admin"}"#);
+        let admin_role_super_id = Identity::from_access_token(&admin_role_super_tok).unwrap();
+
+        // Fail-closed cases inside `admin` org:
         let admin_minimal_tok = jwt("admin", "z");
         let admin_minimal_id = Identity::from_access_token(&admin_minimal_tok).unwrap();
+
+        let admin_empty_roles_tok =
+            claims_jwt(r#"{"owner":"admin","name":"member","sub":"u-2","roles":[]}"#);
+        let admin_empty_roles_id = Identity::from_access_token(&admin_empty_roles_tok).unwrap();
+
+        let admin_app_tok = claims_jwt(
+            r#"{"owner":"admin","name":"bot","type":"application","sub":"app:admin/bot","isAdmin":true}"#,
+        );
+        let admin_app_id = Identity::from_access_token(&admin_app_tok).unwrap();
+
+        let admin_app_type_only_tok =
+            claims_jwt(r#"{"owner":"admin","name":"bot","type":"application","sub":"u-bot","roles":["owner"]}"#);
+        let admin_app_type_only_id = Identity::from_access_token(&admin_app_type_only_tok).unwrap();
 
         let admin_member_tok = claims_jwt(
             r#"{"owner":"admin","name":"viewer","sub":"u-2","isAdmin":false,"roles":["member"]}"#,
         );
         let admin_member_id = Identity::from_access_token(&admin_member_tok).unwrap();
+
+        let admin_negative_bool_tok = claims_jwt(
+            r#"{"owner":"admin","name":"viewer","sub":"u-2","is_admin":false,"roles":["owner"]}"#,
+        );
+        let admin_negative_bool_id = Identity::from_access_token(&admin_negative_bool_tok).unwrap();
 
         let hanzo_member_tok = claims_jwt(r#"{"owner":"hanzo","name":"alice","sub":"u-3","isAdmin":false}"#);
         let hanzo_member_id = Identity::from_access_token(&hanzo_member_tok).unwrap();
@@ -2514,20 +2596,29 @@ mod tests {
                 "{net} hanzo admin: {err}"
             );
 
-            // Non-owner member inside `admin` org fails closed.
-            let err = check_production_validator_authority(
-                net,
-                false,
-                false,
-                Some("admin"),
-                Some((&admin_member_id, &admin_member_tok)),
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(
-                err.contains(PRODUCTION_VALIDATOR_DENIED_MSG),
-                "{net} admin member: {err}"
-            );
+            // `admin`-org OAuth application tokens (even with isAdmin/roles) fail closed.
+            for (label, id, tok) in [
+                ("admin app", &admin_app_id, &admin_app_tok),
+                ("admin app type only", &admin_app_type_only_id, &admin_app_type_only_tok),
+                ("admin empty roles", &admin_empty_roles_id, &admin_empty_roles_tok),
+                ("admin no role/admin claims", &admin_minimal_id, &admin_minimal_tok),
+                ("admin member", &admin_member_id, &admin_member_tok),
+                ("admin negative bool", &admin_negative_bool_id, &admin_negative_bool_tok),
+            ] {
+                let err = check_production_validator_authority(
+                    net,
+                    false,
+                    false,
+                    Some("admin"),
+                    Some((id, tok)),
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    err.contains(PRODUCTION_VALIDATOR_DENIED_MSG),
+                    "{net} {label}: {err}"
+                );
+            }
 
             // Admin owner targeting a non-admin org via `--as hanzo` fails closed.
             let err = check_production_validator_authority(
@@ -2544,24 +2635,17 @@ mod tests {
                 "{net} --as hanzo: {err}"
             );
 
-            // `admin` org owners are admitted.
-            check_production_validator_authority(
-                net,
-                false,
-                false,
-                None,
-                Some((&admin_owner_id, &admin_owner_tok)),
-            )
-            .unwrap_or_else(|e| panic!("{net} admin owner should be allowed: {e}"));
-
-            check_production_validator_authority(
-                net,
-                false,
-                false,
-                Some("admin"),
-                Some((&admin_minimal_id, &admin_minimal_tok)),
-            )
-            .unwrap_or_else(|e| panic!("{net} minimal admin owner should be allowed: {e}"));
+            // `admin` org owners with positive admin/owner claim evidence are admitted.
+            for (label, org, id, tok) in [
+                ("isAdmin", None, &admin_owner_id, &admin_owner_tok),
+                ("isGlobalAdmin", Some("admin"), &admin_global_id, &admin_global_tok),
+                ("roles:[owner]", Some("admin"), &admin_roles_owner_id, &admin_roles_owner_tok),
+                ("is_owner", Some("admin"), &admin_snake_owner_id, &admin_snake_owner_tok),
+                ("role:super_admin", Some("admin"), &admin_role_super_id, &admin_role_super_tok),
+            ] {
+                check_production_validator_authority(net, false, false, org, Some((id, tok)))
+                    .unwrap_or_else(|e| panic!("{net} admin owner ({label}) should be allowed: {e}"));
+            }
 
             // `--dry-run` and hermetic local test override remain allowed.
             check_production_validator_authority(net, true, false, None, None)
@@ -2585,7 +2669,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_validator_guard_ignores_env_override_even_when_set() {
+        use crate::iam::identity::{testjwt::claims_jwt, Identity};
+
+        struct RestoreEnv(Option<String>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(TEST_ALLOW_LOCAL_VALIDATOR_ENV, v),
+                    None => std::env::remove_var(TEST_ALLOW_LOCAL_VALIDATOR_ENV),
+                }
+            }
+        }
+
+        let _lock = VALIDATOR_ENV_LOCK.lock().await;
+        let _restore = RestoreEnv(std::env::var(TEST_ALLOW_LOCAL_VALIDATOR_ENV).ok());
+        std::env::set_var(TEST_ALLOW_LOCAL_VALIDATOR_ENV, "1");
+
+        // Under #[cfg(test)], the test-only helper observes the env var,
+        // while the release-build helper unconditionally evaluates to `false`.
+        assert!(local_validator_test_override());
+        assert!(!release_local_validator_override());
+
+        let hanzo_admin_tok =
+            claims_jwt(r#"{"owner":"hanzo","name":"lead","sub":"u-4","isAdmin":true}"#);
+        let hanzo_admin_id = Identity::from_access_token(&hanzo_admin_tok).unwrap();
+
+        for net in ["mainnet", "testnet", "devnet"] {
+            let err = check_production_validator_authority(
+                net,
+                false,
+                release_local_validator_override(),
+                None,
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(PRODUCTION_VALIDATOR_DENIED_MSG),
+                "{net} release override unauth must fail closed even with env=1: {err}"
+            );
+
+            let err = check_production_validator_authority(
+                net,
+                false,
+                release_local_validator_override(),
+                Some("hanzo"),
+                Some((&hanzo_admin_id, &hanzo_admin_tok)),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains(PRODUCTION_VALIDATOR_DENIED_MSG),
+                "{net} release override hanzo admin must fail closed even with env=1: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn validate_start_and_stake_fail_closed_for_unauthenticated_production_networks() {
+        let _lock = VALIDATOR_ENV_LOCK.lock().await;
         for net in ["mainnet", "testnet", "devnet"] {
             let mut cfg = Config::default();
             cfg.org = Some("hanzo".to_string());

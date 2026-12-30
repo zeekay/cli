@@ -825,7 +825,7 @@ pub fn validate_zoo_segment(raw: &str) -> Result<String, Error> {
 ///
 /// Requires `path == "/v1/zoo"` or `path.starts_with("/v1/zoo/")` and rejects
 /// dot-segments (`..` or `.`), empty segments (`//`), `\`, `?`, `#`,
-/// percent-encoded traversal (`%2e`, `%2f`, `%5c`), and ASCII control chars.
+/// any percent-encoded sequences (`%`), and ASCII control chars.
 pub fn validate_zoo_resource_path(path: &str) -> Result<&str, Error> {
     if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(Error::Wire {
@@ -839,17 +839,10 @@ pub fn validate_zoo_resource_path(path: &str) -> Result<&str, Error> {
             cause: "zoo resource path must be '/v1/zoo' or start with '/v1/zoo/'".to_string(),
         });
     }
-    if path.contains("..") || path.contains(['\\', '?', '#']) {
+    if path.contains("..") || path.contains(['\\', '?', '#', '%']) {
         return Err(Error::Wire {
             url: path.to_string(),
-            cause: "zoo resource path must not contain '..', '\\', '?', or '#'".to_string(),
-        });
-    }
-    let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
-        return Err(Error::Wire {
-            url: path.to_string(),
-            cause: "zoo resource path must not contain encoded traversal sequences (%2e/%2f/%5c)"
+            cause: "zoo resource path must not contain '..', '\\', '?', '#', or '%'"
                 .to_string(),
         });
     }
@@ -1231,6 +1224,12 @@ mod tests {
             "/v1/zoo/models/%2e%2e/admin",
             "/v1/zoo/models/%2E%2E/admin",
             "/v1/zoo/models/a%2fb",
+            "/v1/zoo/models/a%5cb",
+            "/v1/zoo/models/zen7%3fadmin=1",
+            "/v1/zoo/models/zen7%23frag",
+            "/v1/zoo/models/zen7%00",
+            "/v1/zoo/models/zen7%0d%0aX-Injected:1",
+            "/v1/zoo/models/%252e%252e/admin",
             "/v1/zoo/models/a\\b",
             "/v1/zoo/models/zen7?admin=1",
             "/v1/zoo/models/zen7#frag",
