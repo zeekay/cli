@@ -228,6 +228,13 @@ const PQ_KEX_ALGORITHM: &str = "mlkem768x25519-sha256";
 const DEFAULT_IAM_ZAP_ADDRS: &[&str] = &["iam.zt:9653", "cloud.zt:9653"];
 const DEFAULT_IAM_ZAP_PORT: u16 = 9653;
 const IAM_ZAP_TIMEOUT: Duration = Duration::from_secs(10);
+const CANONICAL_HANZO_API_ORIGIN: &str = "https://api.hanzo.ai";
+const SSH_CA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SSH_CA_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const SSH_CA_TOKEN_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+const SSH_CA_MAX_RETRIES: usize = 1;
+const SSH_CA_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+const SSH_CERT_WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const ALLOWED_SSH_CERT_KEY_PREFIXES: &[&str] = &[
     "ssh-ed25519 ",
     "sk-ssh-ed25519@openssh.com ",
@@ -270,17 +277,14 @@ pub(crate) async fn mint_ssh_cert(
         None => default_ssh_key_path()?,
     };
     let cert_path = cert_path_for_key(&key_path);
-    let lock_subject = cert_path.clone();
-    let _cert_lock =
-        tokio::task::spawn_blocking(move || crate::config::Lock::acquire(&lock_subject))
-            .await
-            .context("waiting for SSH certificate lock")??;
 
     let pub_key = ensure_ssh_keypair(&key_path)?;
     let normalized_pub = validate_ssh_public_key(&pub_key)?;
 
+    // Perform network I/O before acquiring the cert file lock so a slow or
+    // timed-out SSH CA request never holds `~/.ssh/hanzo_ed25519-cert.pub.lock`.
     // Fabric-first: dial private `.zt` Pure-PQ ZAP (ML-KEM-1024 + ML-DSA-65, empty ALPN,
-    // 0x82/0x83/0x84) BEFORE touching public HTTPS / Cloudflare (`https://hanzo.ai`).
+    // 0x82/0x83/0x84) BEFORE touching public HTTPS (`https://api.hanzo.ai`).
     let resp = if let Some(zap_resp) = try_iam_over_native_pq_zap(
         opts.issuer.as_deref(),
         &tok.access_token,
@@ -301,7 +305,7 @@ pub(crate) async fn mint_ssh_cert(
             );
         }
         let endpoint = paths::iam_url(&origin, paths::SSH_CERTIFICATE);
-        let token_endpoint = paths::endpoint(&origin, paths::TOKEN);
+        let token_endpoint = paths::iam_url(&origin, paths::TOKEN);
 
         let bearer = exchange_ssh_cert_bearer(&token_endpoint, &tok.access_token, &opts.audience)
             .await
@@ -318,17 +322,43 @@ pub(crate) async fn mint_ssh_cert(
         .await?
     };
 
-    write_certificate_atomic(&cert_path, &resp.certificate)?;
-    if opts.key_path.is_none() {
-        let auth_cert = crate::paths::auth_dir().join("ssh-cert.pub");
-        let _ = write_certificate_atomic(&auth_cert, &resp.certificate);
-    }
+    let mirror_auth_cert = opts
+        .key_path
+        .is_none()
+        .then(|| crate::paths::auth_dir().join("ssh-cert.pub"));
+    write_ssh_certificates_locked(
+        &cert_path,
+        mirror_auth_cert.as_deref(),
+        &resp.certificate,
+        SSH_CERT_WRITE_LOCK_TIMEOUT,
+    )
+    .await?;
     Ok(Minted {
         id,
         resp,
         key_path,
         cert_path,
     })
+}
+
+async fn write_ssh_certificates_locked(
+    cert_path: &Path,
+    mirror_auth_cert: Option<&Path>,
+    certificate: &str,
+    lock_timeout: Duration,
+) -> Result<()> {
+    let lock_subject = cert_path.to_path_buf();
+    let _cert_lock = tokio::task::spawn_blocking(move || {
+        crate::config::Lock::acquire_timeout(&lock_subject, lock_timeout)
+    })
+    .await
+    .context("waiting for SSH certificate lock")??;
+
+    write_certificate_atomic(cert_path, certificate)?;
+    if let Some(auth_cert) = mirror_auth_cert {
+        let _ = write_certificate_atomic(auth_cert, certificate);
+    }
+    Ok(())
 }
 
 /// `hanzo auth ssh-cert` — [`mint_ssh_cert`], report it, and optionally
@@ -386,6 +416,15 @@ pub async fn ssh_cert(cfg: &mut Config, brand: &str, opts: SshCertOptions) -> Re
     Ok(())
 }
 
+fn canonical_ssh_ca_origin(origin: &str) -> String {
+    let trimmed = paths::trim_server_url(origin.trim());
+    if trimmed.eq_ignore_ascii_case("https://hanzo.ai") {
+        CANONICAL_HANZO_API_ORIGIN.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn resolve_ssh_ca_origin(brand: &str, override_issuer: Option<&str>) -> Result<String> {
     if let Some(raw) = override_issuer {
         let trimmed = paths::trim_server_url(raw.trim());
@@ -400,10 +439,11 @@ fn resolve_ssh_ca_origin(brand: &str, override_issuer: Option<&str>) -> Result<S
         {
             bail!("--issuer must be an https:// origin (or zap+native+pq:// / http://127.0.0.1 / http://localhost)");
         }
-        return Ok(trimmed.to_string());
+        return Ok(canonical_ssh_ca_origin(trimmed));
     }
-    paths::server_url_for_brand(brand)
-        .ok_or_else(|| anyhow!("unknown IAM brand {brand:?}; pass --issuer https://hanzo.ai"))
+    let resolved = paths::server_url_for_brand(brand)
+        .ok_or_else(|| anyhow!("unknown IAM brand {brand:?}; pass --issuer {CANONICAL_HANZO_API_ORIGIN}"))?;
+    Ok(canonical_ssh_ca_origin(&resolved))
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -869,7 +909,8 @@ async fn exchange_ssh_cert_bearer(
     }
     let client_id = crate::iam::identity::party(subject_token)?;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+        .connect_timeout(SSH_CA_CONNECT_TIMEOUT)
+        .timeout(SSH_CA_TOKEN_EXCHANGE_TIMEOUT)
         .build()
         .ok()?;
     let resp = client
@@ -909,8 +950,37 @@ async fn request_ssh_certificate(
     audience: &str,
     source_address: Option<&str>,
 ) -> Result<SshCertResponse> {
+    request_ssh_certificate_with_policy(
+        endpoint,
+        bearer_token,
+        public_key,
+        ttl,
+        audience,
+        source_address,
+        SSH_CA_CONNECT_TIMEOUT,
+        SSH_CA_REQUEST_TIMEOUT,
+        SSH_CA_MAX_RETRIES,
+        SSH_CA_RETRY_BACKOFF,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn request_ssh_certificate_with_policy(
+    endpoint: &str,
+    bearer_token: &str,
+    public_key: &str,
+    ttl: &str,
+    audience: &str,
+    source_address: Option<&str>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    max_retries: usize,
+    retry_backoff: Duration,
+) -> Result<SshCertResponse> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
         .build()
         .context("building HTTP client for SSH CA")?;
 
@@ -940,16 +1010,19 @@ async fn request_ssh_certificate(
 
         let resp = match sent {
             Ok(r) => r,
-            Err(e)
-                if attempt < crate::iam::oauth::RETRY_BACKOFF_MS.len()
-                    && (e.is_timeout() || e.is_connect() || e.is_request()) =>
-            {
-                let delay = crate::iam::oauth::jittered_backoff(
-                    crate::iam::oauth::RETRY_BACKOFF_MS[attempt],
-                );
+            Err(e) if attempt < max_retries && (e.is_timeout() || e.is_connect() || e.is_request()) => {
+                let delay = crate::iam::oauth::jittered_backoff(retry_backoff.as_millis() as u64);
                 attempt += 1;
                 tokio::time::sleep(delay).await;
                 continue;
+            }
+            Err(e) if e.is_timeout() => {
+                bail!(
+                    "POST {endpoint} timed out after {:.1}s (after {} attempt{}) — verify api.hanzo.ai IAM health or retry",
+                    request_timeout.as_secs_f64(),
+                    attempt + 1,
+                    if attempt == 0 { "" } else { "s" }
+                );
             }
             Err(e) => return Err(e).with_context(|| format!("POST {endpoint}")),
         };
@@ -983,10 +1056,8 @@ async fn request_ssh_certificate(
             }
             let retryable_5xx = matches!(status.as_u16(), 502 | 504)
                 || (status.as_u16() == 503 && !detail_lc.contains("not configured"));
-            if retryable_5xx && attempt < crate::iam::oauth::RETRY_BACKOFF_MS.len() {
-                let delay = crate::iam::oauth::jittered_backoff(
-                    crate::iam::oauth::RETRY_BACKOFF_MS[attempt],
-                );
+            if retryable_5xx && attempt < max_retries {
+                let delay = crate::iam::oauth::jittered_backoff(retry_backoff.as_millis() as u64);
                 attempt += 1;
                 tokio::time::sleep(delay).await;
                 continue;
@@ -1503,5 +1574,141 @@ mod tests {
         .await
         .unwrap();
         assert!(fallback.is_none());
+    }
+
+    #[test]
+    fn resolve_ssh_ca_origin_enforces_canonical_api_endpoint() {
+        let default_origin = resolve_ssh_ca_origin("hanzo", None).unwrap();
+        assert_eq!(default_origin, "https://api.hanzo.ai");
+        assert_eq!(
+            paths::iam_url(&default_origin, paths::SSH_CERTIFICATE),
+            "https://api.hanzo.ai/v1/iam/ssh/certificate"
+        );
+        assert_eq!(
+            resolve_ssh_ca_origin("hanzo", Some("https://hanzo.ai")).unwrap(),
+            "https://api.hanzo.ai"
+        );
+        assert_eq!(
+            resolve_ssh_ca_origin("hanzo", Some("https://hanzo.ai/")).unwrap(),
+            "https://api.hanzo.ai"
+        );
+        assert_eq!(
+            resolve_ssh_ca_origin("hanzo", Some("http://127.0.0.1:8080/")).unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            resolve_ssh_ca_origin("hanzo@id-dev.hanzo.ai", None).unwrap(),
+            "https://id-dev.hanzo.ai"
+        );
+        assert_eq!(
+            resolve_ssh_ca_origin("lux", None).unwrap(),
+            "https://lux.id"
+        );
+        assert_eq!(SSH_CA_CONNECT_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(SSH_CA_REQUEST_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(SSH_CA_MAX_RETRIES, 1);
+    }
+
+    #[tokio::test]
+    async fn request_ssh_certificate_enforces_timeout_and_bounded_single_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            // Accept up to 4 connections and hold them open without replying to trigger request timeout.
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                match tokio::time::timeout(Duration::from_secs(2), listener.accept()).await {
+                    Ok(Ok((sock, _))) => {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        held.push(sock);
+                    }
+                    _ => break,
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let endpoint = format!("http://{addr}{}", paths::SSH_CERTIFICATE);
+        let started = std::time::Instant::now();
+        let err = request_ssh_certificate_with_policy(
+            &endpoint,
+            "test-iam-jwt",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey",
+            "4h",
+            "hanzo-git",
+            None,
+            Duration::from_millis(200),
+            Duration::from_millis(150),
+            SSH_CA_MAX_RETRIES,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "SSH CA timeout must bound total duration; took {elapsed:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "expected initial attempt + exactly 1 bounded retry"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("timed out"), "{msg}");
+        assert!(msg.contains(&endpoint), "{msg}");
+        assert!(msg.contains("2 attempts"), "{msg}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn write_ssh_certificates_locked_times_out_when_contended_and_releases_on_drop() {
+        let dir = temp_dir("lock-hygiene");
+        let cert_path = dir.join("hanzo_ed25519-cert.pub");
+        let mirror_path = dir.join("ssh-cert.pub");
+
+        // External lock held: bounded lock acquisition fails fast instead of hanging.
+        let holder = crate::config::Lock::acquire(&cert_path).unwrap();
+        let err = write_ssh_certificates_locked(
+            &cert_path,
+            Some(&mirror_path),
+            "ssh-ed25519-cert-v01@openssh.com AAAA",
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+
+        // Release holder: write succeeds and releases the lock immediately.
+        drop(holder);
+        write_ssh_certificates_locked(
+            &cert_path,
+            Some(&mirror_path),
+            "ssh-ed25519-cert-v01@openssh.com AAAA",
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&cert_path).unwrap().trim(),
+            "ssh-ed25519-cert-v01@openssh.com AAAA"
+        );
+        assert_eq!(
+            fs::read_to_string(&mirror_path).unwrap().trim(),
+            "ssh-ed25519-cert-v01@openssh.com AAAA"
+        );
+
+        // Lock must be free immediately after write_ssh_certificates_locked returns.
+        assert!(
+            crate::config::Lock::acquire_timeout(&cert_path, Duration::from_millis(50)).is_ok()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

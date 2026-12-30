@@ -45,7 +45,7 @@ mod recover;
 mod session;
 
 pub(crate) use attempt::answers_ssh;
-use attempt::{lock_in_auth_dir, GitRun};
+use attempt::{lock_in_auth_dir_timeout, GitRun};
 pub(crate) use factory::{ensure_known_host, ZT_NAMES};
 use factory::{is_factory_host, is_zt_name};
 pub(crate) use session::{claim, SUPERVISOR_GRACE, SUPERVISOR_MAX_BACKOFF};
@@ -1659,23 +1659,53 @@ fn iam_signer(home: &Path, margin: u64, now: SystemTime) -> Result<AuthSigner> {
     })
 }
 
-/// [`iam_signer`], serialized under an OS file lock and running `mint` when
-/// the certificate is missing, malformed, or within [`CERT_RENEW_SECS`] (5 min)
-/// of expiry. Concurrent callers wait on the lock and reuse the newly minted cert.
+/// Maximum time to wait for another process renewing the IAM SSH certificate.
+const SSH_CERT_LOCK_TIMEOUT: Duration = Duration::from_secs(20);
+/// Upper bound on a single SSH certificate mint operation while holding the renewal lock.
+const SSH_CERT_MINT_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// [`iam_signer`], serialized under a bounded OS file lock and running `mint`
+/// when the certificate is missing, malformed, or within [`CERT_RENEW_SECS`]
+/// (5 min) of expiry. Concurrent callers wait up to [`SSH_CERT_LOCK_TIMEOUT`]
+/// and reuse the newly minted cert; any mint failure or timeout releases the
+/// lock immediately.
 async fn fresh_signer(
     home: &Path,
     now: SystemTime,
     mint: impl std::future::Future<Output = Result<()>>,
 ) -> Result<AuthSigner> {
+    fresh_signer_with_timeouts(
+        home,
+        now,
+        SSH_CERT_LOCK_TIMEOUT,
+        SSH_CERT_MINT_TIMEOUT,
+        mint,
+    )
+    .await
+}
+
+async fn fresh_signer_with_timeouts(
+    home: &Path,
+    now: SystemTime,
+    lock_timeout: Duration,
+    mint_timeout: Duration,
+    mint: impl std::future::Future<Output = Result<()>>,
+) -> Result<AuthSigner> {
     if let Ok(signer) = iam_signer(home, CERT_RENEW_SECS, now) {
         return Ok(signer);
     }
-    let _guard = lock_in_auth_dir(home, "ssh-cert.pub").await?;
+    let _guard = lock_in_auth_dir_timeout(home, "ssh-cert.pub", lock_timeout).await?;
     // Re-check after acquiring the OS flock: a concurrent `hanzo git-ssh` may have just minted it.
     if let Ok(signer) = iam_signer(home, CERT_RENEW_SECS, now) {
         return Ok(signer);
     }
-    mint.await?;
+    match tokio::time::timeout(mint_timeout, mint).await {
+        Ok(res) => res?,
+        Err(_) => bail!(
+            "timed out after {:.1}s minting IAM SSH certificate — lock released; verify api.hanzo.ai health or run `hanzo auth ssh-cert`",
+            mint_timeout.as_secs_f64()
+        ),
+    }
     iam_signer(home, 0, now)
 }
 
@@ -3032,6 +3062,64 @@ mod tests {
             let mode = std::fs::metadata(&auth_cert).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[tokio::test]
+    async fn fresh_signer_releases_lock_on_mint_failure_and_timeout() {
+        let (home, now) = home_with_cert(Some(-10));
+        let lock_subject = home.path().join(".hanzo").join("auth").join("ssh-cert.pub");
+
+        // 1. Failed mint must release the renewal lock immediately.
+        let err = fresh_signer_with_timeouts(
+            home.path(),
+            now,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            async { bail!("ca unavailable") },
+        )
+        .await
+        .err()
+        .expect("mint failure must return error");
+        assert!(err.to_string().contains("ca unavailable"), "{err}");
+        assert!(
+            crate::config::Lock::acquire_timeout(&lock_subject, Duration::from_millis(50)).is_ok(),
+            "renewal lock must be released after mint error"
+        );
+
+        // 2. Hung mint must time out promptly and release the renewal lock.
+        let started = std::time::Instant::now();
+        let err = fresh_signer_with_timeouts(
+            home.path(),
+            now,
+            Duration::from_millis(200),
+            Duration::from_millis(120),
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .err()
+        .expect("hung mint must time out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            crate::config::Lock::acquire_timeout(&lock_subject, Duration::from_millis(50)).is_ok(),
+            "renewal lock must be released after mint timeout"
+        );
+
+        // 3. Contended renewal lock must time out cleanly instead of blocking forever.
+        let _held = crate::config::Lock::acquire(&lock_subject).unwrap();
+        let started = std::time::Instant::now();
+        let err = fresh_signer_with_timeouts(
+            home.path(),
+            now,
+            Duration::from_millis(120),
+            Duration::from_millis(200),
+            async { Ok(()) },
+        )
+        .await
+        .err()
+        .expect("contended lock must time out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 
     #[test]

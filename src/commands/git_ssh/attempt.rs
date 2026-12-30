@@ -206,11 +206,20 @@ async fn remint(
 
 /// An OS file lock on `~/.hanzo/auth/<name>`: concurrent `git-ssh` runs act one at a time.
 pub(super) async fn lock_in_auth_dir(home: &Path, name: &str) -> Result<crate::config::Lock> {
+    lock_in_auth_dir_timeout(home, name, super::SSH_CERT_LOCK_TIMEOUT).await
+}
+
+/// Bounded variant of [`lock_in_auth_dir`] that fails cleanly if another holder hangs.
+pub(super) async fn lock_in_auth_dir_timeout(
+    home: &Path,
+    name: &str,
+    timeout: Duration,
+) -> Result<crate::config::Lock> {
     let subject = home.join(".hanzo").join("auth").join(name);
     if let Some(parent) = subject.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    tokio::task::spawn_blocking(move || crate::config::Lock::acquire(&subject))
+    tokio::task::spawn_blocking(move || crate::config::Lock::acquire_timeout(&subject, timeout))
         .await
         .context("waiting for a lock in ~/.hanzo/auth")?
 }
