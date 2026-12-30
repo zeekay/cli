@@ -15,4 +15,4 @@
 # release-waivers.findings line for line (`driftgate --findings` writes it).
 #
 # No entry below this line means nothing is waived.
-the_live_server_contradicts_this_command_tree_in_neither_direction | 8.6.7 | Zach Kelling (CTO) | 2026-12-30 | hand-written commands call routes production's API document does not declare, and the document has products with no command; findings frozen in release-waivers.findings
+the_live_server_contradicts_this_command_tree_in_neither_direction | 8.6.7 | Zach Kelling (CTO) | 2026-12-30 | hand-written commands call routes production's API document does not declare, documented routes production does not serve, and the document has products with no command; findings frozen in release-waivers.findings
