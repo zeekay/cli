@@ -48,7 +48,14 @@ fn linked_ai_accounts_live_under_auth_and_git_ci_cd_are_flat_top_level() {
             ["hanzo", "git", "repos", "list"].as_slice(),
             "/v1/git/repos",
         ),
-        (["hanzo", "git", "keys", "list"].as_slice(), "/v1/git/keys"),
+        (
+            ["hanzo", "git", "activity"].as_slice(),
+            "/v1/git/activity",
+        ),
+        (
+            ["hanzo", "provider", "factory", "webhook"].as_slice(),
+            "/v1/provider/factory/webhook",
+        ),
         (
             ["hanzo", "git", "repos", "pulls", "list", "cli"].as_slice(),
             "/v1/git/repos/{name}/pulls",
