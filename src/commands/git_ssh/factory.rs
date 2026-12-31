@@ -34,7 +34,7 @@ pub(super) fn is_factory_host(host: &str) -> bool {
     is_zt_name(host)
         || matches!(
             host.trim().to_ascii_lowercase().as_str(),
-            "git.hanzo.ai" | "ssh.hanzo.ai" | "factory.hanzo.ai" | "forge.hanzo.ai" | "hanzo.codes"
+            "git.hanzo.ai" | "ssh.hanzo.ai" | "factory.hanzo.ai" | "hanzo.codes"
         )
 }
 

@@ -240,7 +240,7 @@ mod tests {
             (
                 403,
                 "/v1/git/workflows",
-                r#"{"code":"forbidden","detail":"forge: ..."}"#,
+                r#"{"code":"forbidden","detail":"factory: ..."}"#,
             ),
             (502, "/v1/platform/apps", "error code: 502"),
             (

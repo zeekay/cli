@@ -40,7 +40,7 @@ export CARGO_NET_GIT_FETCH_WITH_CLI=true
 (
   header="Authorization: Basic $({ printf 'x-access-token:'; tr -d '\n' <"$token_file"; } | base64 -w0)"
   echo "::add-mask::${header#Authorization: Basic }"
-  # Cargo's own retries cover crate downloads over a slow forge; its git fetches
+  # Cargo's own retries cover crate downloads over a slow Factory; its git fetches
   # go through the git CLI, which only `retry` repeats.
   export CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=120
   export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2

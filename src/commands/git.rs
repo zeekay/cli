@@ -980,7 +980,7 @@ fn git_output(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 pub(crate) fn detect_repo_name(dir: &Path) -> Result<String> {
-    for remote in ["factory", "origin", "forge"] {
+    for remote in ["factory", "origin"] {
         if let Ok(url) = git_output(dir, &["remote", "get-url", remote]) {
             if let Ok(name) = parse_repo_from_remote_url(&url) {
                 return Ok(name);

@@ -5,10 +5,10 @@
 # registered there; github.com has none at any level, so a job github.com picks
 # up simply queues. Hanzo Git reads BOTH `.hanzo/workflows` and
 # `.github/workflows`, and GitHub reads only `.github/workflows` — so a file
-# left under `.github/` runs TWICE: once on the forge, and once on GitHub where
+# left under `.github/` runs TWICE: once on the Factory, and once on GitHub where
 # nothing can pick it up and the job queues in silence (the Nov 21 runs sat
 # queued for hours). This file lives under `.hanzo/workflows/` since Nov 21,
-# 2026, so there is exactly one execution, on the forge.
+# 2026, so there is exactly one execution, on the Factory.
 #
 # The `uses:` pin names `.github/workflows/build.yml`, which is where hanzoai/ci
 # publishes the reusable. Checked at tag v1 against a deliberately bogus path as

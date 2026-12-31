@@ -138,28 +138,28 @@ The remaining gaps are elsewhere:
   the build already uploaded rather than a second reading of the bytes, and each
   rewrite READ BACK, because an anchor that stops matching would leave the
   previous release's checksum under the new url and say nothing. Four targets:
-  Homebrew has no windows. It pushes the FORGE with `FORGE_TOKEN` and the push
+  Homebrew has no windows. It pushes the Factory with `FACTORY_TOKEN` and the push
   mirror carries it to github, where `brew tap` clones — the first run wrote
   github directly and left git.hanzo.ai a commit behind, with the mirror aimed at
   a github main it no longer contained.
 
-**CI runs on the FORGE. This is the whole story, and both halves bit us.**
+**CI runs on the Factory. This is the whole story, and both halves bit us.**
 - `runs-on: hanzo-build-linux-amd64` is a **git.hanzo.ai** label, advertised by
   the `git-runner-0..9` pool (28 labels, every one mapping to
   `docker://catthehacker/ubuntu:act-24.04`). **github.com has zero runners** at
   org or repo level — the ARC scale set that once served this label is gone,
   down to the `autoscalingrunnersets` CRD.
-- The forge reads BOTH `.hanzo/workflows` and `.github/workflows`; GitHub reads
+- The Factory reads BOTH `.hanzo/workflows` and `.github/workflows`; GitHub reads
   only `.github/workflows`. So a pipeline left under `.github/` runs **twice** —
-  once on the forge, and once on GitHub where nothing can pick it up and the job
+  once on the Factory, and once on GitHub where nothing can pick it up and the job
   queues in silence (v1.9.13's GitHub copy sat 17 hours). Everything CI lives in
   `.hanzo/workflows/` so there is exactly one build per tag.
-- **`github.token` is a FORGE token.** Publishing a GitHub Release with it fails,
+- **`github.token` is a Factory token.** Publishing a GitHub Release with it fails,
   and fails LAST — after checkout, the tag check, Zig, cargo-zigbuild, the macOS
   SDK, the test gate and all five cross-builds have passed. The only symptom is
   `could not create or find release <tag>`. Use `secrets.GH_PAT` (org secret at
   git.hanzo.ai/hanzoai; repo-level secrets are empty and org secrets inherit).
-- The split to keep straight: **BUILD is the forge's, DISTRIBUTION is GitHub's.**
+- The split to keep straight: **BUILD is the Factory's, DISTRIBUTION is GitHub's.**
   hanzo.sh resolves `api.github.com/repos/hanzoai/cli/releases/latest`, so assets
   must land on GitHub Releases no matter where they were compiled. That crossing
   is the one place this pipeline needs a credential.
@@ -559,7 +559,7 @@ carries a `requestId`, which a cloud session start and every operation that decl
 needs: `git@git.zt:<org>/<repo>.git`, or the same under `factory.zt`. `link git`
 sets git's global `core.sshCommand` to `hanzo git-ssh` (it refuses to replace a
 command that is not `git-ssh`; `doctor --fix` sets the same one), writes the
-`Host git.zt factory.zt ...` stanza, records the forge's host key if the tunnel has
+`Host git.zt factory.zt ...` stanza, records the Factory's host key if the tunnel has
 none, joins the fabric on a first run and carries `127.0.0.1:2224` to the Factory.
 Its supervisor starts zt again when the port stops giving an SSH banner.
 
@@ -1066,7 +1066,7 @@ and why.
   It used to be described as a PUSH — cloud's release sending `repository_dispatch:
   spec-update` with `(version, sha, spec_sha256)`. That event was undeliverable in
   both directions: this repo has no `.github/workflows` for GitHub to run, the
-  forge has no repository_dispatch endpoint, and on a push hanzoai/ci's client lane
+  Factory has no repository_dispatch endpoint, and on a push hanzoai/ci's client lane
   is check-only at the LOCKED ref anyway. Across 104 runs the pin moved once, by
   hand. The trigger is deleted; the side WITH runners asks.
 
@@ -1767,7 +1767,7 @@ as a coded 503 instead of a 502 Cloudflare replaces. A body that is not a proble
 (Cloudflare's "error code: 502") is printed as it came; only an EMPTY 503 keeps the old line.
 
 ## spec: pinned to what production serves, and a local alias owns its spelling (2026-11-19)
-The forge `cicd` job's client lane checks `spec/cloud.json` against `https://api.hanzo.ai/v1/openapi.json`,
+The Factory `cicd` job's client lane checks `spec/cloud.json` against `https://api.hanzo.ai/v1/openapi.json`,
 not against the ref in `.spec-lock`. So every cloud deploy turns the check red until someone re-pins.
 Every `main` run from cli#56 (2026-11-16) through cli#60 failed on it ("would gain 53 operations and lose 6").
 Older runs failed too, for causes not checked here. The re-pin moved `.spec-lock`
@@ -1892,7 +1892,7 @@ is said in words: it used to be `export KUBECONFIG=` for everyone, which is a sy
 PowerShell. Windows gives no reliable PowerShell-vs-cmd signal, so it reports `unknown` there.
 
 **Proved vs not, stated where it is true:**
-- Linux x86_64 runs every test, on the forge pool. macOS arm64 and Windows are type-checked (`cargo
+- Linux x86_64 runs every test, on the Factory pool. macOS arm64 and Windows are type-checked (`cargo
   check --target`), not run: this estate has no macOS or Windows runner. `hanzo up plan` says so on
   those machines.
 - The steps' acts run live in this release only as far as this machine allows. The full VM boot is

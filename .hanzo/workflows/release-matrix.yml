@@ -4,7 +4,7 @@ name: Release Matrix (CLI)
 # `.hanzo/workflows/` rather than `.github/workflows/`. Moved there Nov 21,
 # 2026: while it sat under `.github/`, GitHub queued a dead copy against a
 # label nothing offers on every tag (six runs sat queued Nov 21 alone), beside
-# the one real build on the forge.
+# the one real build on the Factory.
 #
 # The runners are git.hanzo.ai's. A job runs in the fleet's Nix-built runner
 # image (oci.hanzo.ai/hanzoai/runner), as a user who cannot become root. That
@@ -79,9 +79,9 @@ env:
   CI_RUST_SHA256: '3efcd26cc5ad1d219c5348039ecf89df200790835d8854605b1fd198fd823d00'
   CI_KMS_PIN: '36c6937a47d66d04116d64354f800dd6560a38d5'
   CI_KMS_SHA256: 'ff4578c149a95be420ccfd6975853ac29a385302c40bb84a129ef1b556d8e545'
-  # The forge and the API drop for a minute at a time, and a leg lost to one such
+  # The Factory and the API drop for a minute at a time, and a leg lost to one such
   # answer costs hours of queue. `retry LABEL COMMAND...` tries 12 times, 10 s
-  # apart, only while the error looks like an outage. The forge also answers 401
+  # apart, only while the error looks like an outage. The Factory also answers 401
   # when IAM is away, so `flaky` retries that; a real refusal is still a refusal
   # on the twelfth try. Defined once, and only evaluated before any dependency
   # code has run in the job.
@@ -252,10 +252,10 @@ jobs:
       # THE COMPILER is hanzoai/ci's bin/rust-toolchain: a pinned Rust release,
       # verified by checksum and run through the image's own loader. rustup's
       # binaries do not start here (`libz.so.1`). It is read by commit from the
-      # forge and checked by content. It exists only while its command runs, so
+      # Factory and checked by content. It exists only while its command runs, so
       # scripts/release-build.sh is that command: fetch, test, build.
       #
-      # THE DEPENDENCIES: Cargo.lock names git repositories on the forge and
+      # THE DEPENDENCIES: Cargo.lock names git repositories on the Factory and
       # one of them, hanzoai/rsi, is private. The script reads them with this
       # job's own token, sent as a header, for the fetch and nothing else.
       #
@@ -303,11 +303,11 @@ jobs:
           CARGO_INCREMENTAL: '0'
         run: |
           set -euo pipefail
-          forge="$(mktemp -d)"
-          git init -q "$forge"
+          factory="$(mktemp -d)"
+          git init -q "$factory"
           eval "$RETRY"
-          GIT_TERMINAL_PROMPT=0 retry "hanzoai/ci" git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
-          git -C "$forge" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          GIT_TERMINAL_PROMPT=0 retry "hanzoai/ci" git -C "$factory" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$factory" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
           echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
           # exec and -u: whatever the runner exports by itself stops here too.
           exec env -u JOB_TOKEN -u GITHUB_TOKEN -u ACTIONS_RUNTIME_TOKEN JOB_TOKEN_FILE="$RUNNER_TEMP/job-token" \
@@ -354,7 +354,7 @@ jobs:
       # dependency code that ran earlier in this job can take GH_PAT; the
       # hardening inside the step stops accidents only. The fix is to build and
       # publish in separate jobs, which needs files passed between jobs, and no
-      # run on record shows upload-artifact working on this forge.
+      # run on record shows upload-artifact working on this Factory.
       #
       # Publish STRAIGHT from the build job, over the REST API.
       #
@@ -772,11 +772,11 @@ jobs:
           HOME="$(mktemp -d)"; export HOME
           unset XDG_CONFIG_HOME
           [ -n "${KMS_CLIENT_ID:-}" ] && [ -n "${KMS_CLIENT_SECRET:-}" ] || { echo "::error::npm needs the secrets KMS_CLIENT_ID and KMS_CLIENT_SECRET"; exit 1; }
-          forge="$(mktemp -d)"
-          git init -q "$forge"
+          factory="$(mktemp -d)"
+          git init -q "$factory"
           eval "$RETRY"
-          GIT_TERMINAL_PROMPT=0 retry "hanzoai/ci" git -C "$forge" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_KMS_PIN"
-          git -C "$forge" cat-file blob "$CI_KMS_PIN:bin/kms" > "$RUNNER_TEMP/kms"
+          GIT_TERMINAL_PROMPT=0 retry "hanzoai/ci" git -C "$factory" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_KMS_PIN"
+          git -C "$factory" cat-file blob "$CI_KMS_PIN:bin/kms" > "$RUNNER_TEMP/kms"
           echo "$CI_KMS_SHA256  $RUNNER_TEMP/kms" | sha256sum -c -
           NODE_AUTH_TOKEN=$(retry "NPM_TOKEN" bash "$RUNNER_TEMP/kms" NPM_TOKEN prod)
           [ -n "$NODE_AUTH_TOKEN" ] || { echo "::error::KMS returned an empty NPM_TOKEN"; exit 1; }
@@ -789,7 +789,7 @@ jobs:
           # --ignore-scripts: postinstall fetches a binary, and it must run on the
           # INSTALLING machine, not on this runner where it would bake one
           # platform's binary into the tarball.
-          # --no-provenance: a token publish on Forge 422s without it (same as publish-npm.yml).
+          # --no-provenance: a token publish on Factory 422s without it (same as publish-npm.yml).
           # Retrying is safe: a version publishes once. After a lost answer the
           # registry is asked whether it has it; a refusal (4xx) fails at once.
           name="$(node -p 'require("./package.json").name')"

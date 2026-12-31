@@ -80,7 +80,7 @@ pub const DEFAULT_PROBES: &[HealthProbe] = &[
     },
     HealthProbe {
         section: "Core Control Plane & Canonical APIs",
-        name: "Git Forge",
+        name: "Hanzo Factory",
         url: "https://git.hanzo.ai/v1/version",
         kind: ProbeKind::JsonContains("\"version\""),
     },

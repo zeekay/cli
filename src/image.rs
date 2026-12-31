@@ -9,7 +9,7 @@
 //! nothing about a cluster already running.
 //!
 //! Public repositories answer the anonymous token dance; private ones
-//! (`oci.hanzo.ai`, `pkg.hanzo.ai`, `forge.hanzo.ai`, `git.hanzo.ai`,
+//! (`oci.hanzo.ai`, `pkg.hanzo.ai`, `factory.hanzo.ai`, `git.hanzo.ai`,
 //! `ghcr.io`, or anything in `~/.docker/config.json`) ask for a Basic
 //! credential on the token realm — or, on Hanzo Factory, issue an anonymous token
 //! first and refuse the manifest until a Basic credential mints a user token.
@@ -224,7 +224,7 @@ pub async fn pin_with(
 /// inside the guest cluster requires authentication.
 ///
 /// Public images yield `None` so no secret is planted when none is needed; for
-/// private images on `oci.hanzo.ai`, `pkg.hanzo.ai`, `forge.hanzo.ai`,
+/// private images on `oci.hanzo.ai`, `pkg.hanzo.ai`, `factory.hanzo.ai`,
 /// `git.hanzo.ai`, `ghcr.io` or a custom registry, the credential verified
 /// against the manifest endpoint (or the first configured credential on a
 /// network hiccup) is returned.
@@ -251,13 +251,13 @@ pub async fn pull_secret_for(http: &Client, reference: &str, cfg: &mut Config) -
 /// 1. `$DOCKER_CONFIG/config.json` / `~/.docker/config.json` (`credHelpers`,
 ///    `credsStore`, and `auths`) — honours `docker login <registry>` everywhere.
 /// 2. Registry-specific environment variables (`HANZO_REGISTRY_TOKEN`,
-///    `OCI_TOKEN`, `HANZO_API_KEY`, `FORGE_TOKEN`, `GIT_TOKEN`, `GHCR_TOKEN`,
+///    `OCI_TOKEN`, `HANZO_API_KEY`, `FACTORY_TOKEN`, `GIT_TOKEN`, `GHCR_TOKEN`,
 ///    `GH_TOKEN`, `GITHUB_TOKEN`).
 /// 3. Native CLI credentials:
 ///    - `oci.hanzo.ai` / `pkg.hanzo.ai`: stored Hanzo `sk-*` key, then the
 ///      active `hanzo auth login` OIDC access token (accepted for pull-only
 ///      registry tokens at `hanzo.ai/v1/iam/registry/token`).
-///    - `forge.hanzo.ai` / `git.hanzo.ai`: active Hanzo identity token.
+///    - `factory.hanzo.ai` / `git.hanzo.ai`: active Hanzo identity token.
 ///    - `ghcr.io`: `gh auth token`.
 pub async fn credentials_for(registry: &str, cfg: &mut Config) -> Vec<Credential> {
     let mut out = Vec::new();
@@ -298,16 +298,16 @@ pub async fn credentials_for(registry: &str, cfg: &mut Config) -> Vec<Credential
                 push(Credential::new("token", tok.access_token));
             }
         }
-        "forge.hanzo.ai" | "git.hanzo.ai" => {
+        "factory.hanzo.ai" | "git.hanzo.ai" => {
             let active = store::active_token(cfg, paths::DEFAULT_BRAND)
                 .await
                 .ok()
                 .flatten();
-            let default_user = env_nonempty("FORGE_USER")
+            let default_user = env_nonempty("FACTORY_USER")
                 .or_else(|| env_nonempty("GIT_USER"))
                 .or_else(|| active.as_ref().map(|(id, _)| id.name.clone()))
                 .unwrap_or_else(|| "token".into());
-            for var in ["FORGE_TOKEN", "GIT_TOKEN", "GITEA_TOKEN"] {
+            for var in ["FACTORY_TOKEN", "GIT_TOKEN", "GITEA_TOKEN"] {
                 if let Some(tok) = env_nonempty(var) {
                     push(Credential::new(&default_user, &tok));
                     push(Credential::new("token", tok));
@@ -518,7 +518,7 @@ fn auth_hint(registry: &str) -> String {
         "oci.hanzo.ai" | "pkg.hanzo.ai" => {
             format!("sign in with `hanzo auth login` (or `docker login {registry}`)")
         }
-        "forge.hanzo.ai" | "git.hanzo.ai" => {
+        "factory.hanzo.ai" | "git.hanzo.ai" => {
             format!("run `docker login {registry}` or set GIT_TOKEN (with read:package scope)")
         }
         "ghcr.io" => "run `gh auth login` or `docker login ghcr.io`, or set GH_TOKEN".into(),
@@ -604,7 +604,7 @@ async fn blob(
 ///    - `Bearer`: ask the named `realm` anonymously first. If the realm refuses
 ///      (`oci.hanzo.ai`, `pkg.hanzo.ai`, `ghcr.io`) OR issues an anonymous
 ///      token whose subsequent manifest GET is refused/hidden with `401`/`403`/`404`
-///      (`forge.hanzo.ai`, `git.hanzo.ai`), ask the realm again carrying each
+///      (`factory.hanzo.ai`, `git.hanzo.ai`), ask the realm again carrying each
 ///      candidate `Credential` as `Authorization: Basic …`.
 async fn get_with(
     http: &Client,
@@ -1044,7 +1044,7 @@ mod tests {
                 "pkg.hanzo.ai": { "username": "u", "password": "p" },
             },
             "credHelpers": {
-                "forge.hanzo.ai": "osxkeychain"
+                "factory.hanzo.ai": "osxkeychain"
             },
             "credsStore": "desktop"
         })
@@ -1068,14 +1068,14 @@ mod tests {
             }]
         );
 
-        let forge = docker_credentials_from_str(&cfg, "forge.hanzo.ai", |h, s| {
-            Credential::new(format!("{h}:{s}"), "forge-pat")
+        let factory = docker_credentials_from_str(&cfg, "factory.hanzo.ai", |h, s| {
+            Credential::new(format!("{h}:{s}"), "factory-pat")
         });
         assert_eq!(
-            forge[0],
+            factory[0],
             Credential {
-                username: "osxkeychain:forge.hanzo.ai".into(),
-                secret: "forge-pat".into()
+                username: "osxkeychain:factory.hanzo.ai".into(),
+                secret: "factory-pat".into()
             }
         );
     }
@@ -1146,7 +1146,7 @@ mod tests {
         assert_eq!(pinned, format!("127.0.0.1:{port}/hanzoai/cloud@sha256:arm"));
     }
 
-    /// Private Hanzo Factory (`git.hanzo.ai` / legacy `forge.hanzo.ai`) shape: `/v2/token`
+    /// Private Hanzo Factory (`git.hanzo.ai` / `factory.hanzo.ai`) shape: `/v2/token`
     /// returns `200 OK` with an anonymous JWT (`uid=-1`), and the manifest
     /// returns `404` until `/v2/token` is re-asked with Basic credentials.
     #[tokio::test]
@@ -1199,7 +1199,7 @@ mod tests {
         });
 
         let reference = format!("127.0.0.1:{port}/hanzoai/cloud:main");
-        let creds = vec![Credential::new("a", "forge-pat").unwrap()];
+        let creds = vec![Credential::new("a", "factory-pat").unwrap()];
         let pinned = pin_with(&Client::new(), &reference, "arm64", &creds)
             .await
             .unwrap();
