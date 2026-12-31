@@ -6,9 +6,11 @@ use crate::iam::store;
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
 use hanzo_gen::Root;
+use serde::Serialize;
+use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{instructions, network, stopped, zt, Caller};
@@ -278,7 +280,7 @@ pub(super) fn update_git_zt_ssh_config(existing: &str, port: u16) -> Option<Stri
 }
 
 /// Idempotently ensure the unified `# Managed by hanzo link` block (`Host git.zt`
-/// + `Host *.zt`) exists in `~/.ssh/config` so both `git@git.zt:...` and
+/// and `Host *.zt`) exists in `~/.ssh/config` so both `git@git.zt:...` and
 /// `ssh <machine>.zt` work with zero ceremony.
 pub(crate) fn ensure_git_zt_ssh_config(port: u16) -> Result<()> {
     let Some(home) = dirs::home_dir() else {
@@ -928,94 +930,469 @@ pub(super) fn listens_in(table: &str, port: u16) -> bool {
     })
 }
 
-/// `hanzo link status` — this identity on the network, what the org publishes,
-/// and which tunnels run here.
-pub async fn status(cfg: &mut Config, signer: Signer) -> Result<()> {
-    let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
-    println!(
-        "{} {}/{} in {}",
-        "identity".bold(),
-        caller.who.owner,
-        caller.who.name,
-        caller.org.cyan()
-    );
-    match caller.identities().await {
-        Ok(ids) => match ids.iter().find(|i| i.external_id == caller.sub) {
-            Some(i) => println!("  on {}'s network as {} [{}]", caller.org, i.name.cyan(), i.roles.join(", ")),
-            None => println!(
-                "  not in {}'s list: `hanzo link` joins it (an identity the platform holds is never listed)",
-                caller.org
-            ),
-        },
-        Err(e) => println!("  {} {e}", "unreadable:".red()),
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct IdentityStatus {
+    pub signed_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ServiceStatus {
+    pub service: String,
+    pub fqdn: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ServicesStatus {
+    pub items: Vec<ServiceStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TunnelStatus {
+    pub pid: u32,
+    pub what: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listening: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct BrowserProxyStatus {
+    pub active: bool,
+    pub bind: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct InstructionsStatus {
+    pub local_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_digest: Option<String>,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LinkStatusReport {
+    pub identity: IdentityStatus,
+    pub services: ServicesStatus,
+    pub tunnels: Vec<TunnelStatus>,
+    pub git_zt: crate::commands::git_ssh::GitZtProxyStatus,
+    pub ssh_cert: crate::commands::git_ssh::SshCertStatus,
+    pub browser_proxy: BrowserProxyStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<InstructionsStatus>,
+}
+
+/// `hanzo link status` / `hanzo link ls` — this identity on the network,
+/// active linked services, local ZT tunnels, `git.zt` proxy health, and
+/// redacted IAM SSH certificate validity window.
+pub async fn status(cfg: &mut Config, signer: Signer, json: bool) -> Result<()> {
+    let home = crate::commands::git_ssh::resolved_home_for_status();
+    let env_addr = std::env::var("HANZO_GIT_ZT_ADDR").ok();
+    let report = collect_status_with(
+        cfg,
+        &signer,
+        home.as_deref(),
+        env_addr.as_deref(),
+        crate::commands::git_ssh::STATUS_PROBE_TIMEOUT,
+        SystemTime::now(),
+        true,
+    )
+    .await;
+    if json {
+        println!("{}", render_status_json(&report)?);
+    } else {
+        print!("{}", render_status_text(&report));
     }
-    println!("{}", "services".bold());
-    match caller.services().await {
-        Ok(s) if s.is_empty() => println!("  none published by {}", caller.org),
-        Ok(s) => s
-            .iter()
-            .for_each(|svc| println!("  {}  {}.zt", svc.service.cyan(), svc.service)),
-        Err(e) => println!("  {} {e}", "unreadable:".red()),
-    }
-    println!("{}", "tunnels".bold());
-    let ps = hanzo_gen::exe::find("ps").and_then(|ps| {
-        hanzo_gen::exe::command(ps)
-            .args(["-eo", "pid=,args="])
-            .output()
-            .ok()
-    });
-    let running = ps
-        .map(|o| tunnels(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
-    if running.is_empty() {
-        println!("  no zt tunnel is running here");
-    }
-    for t in &running {
-        let listening = t.port.map(|p| {
-            let up = std::net::TcpStream::connect_timeout(
-                &([127, 0, 0, 1], p).into(),
-                Duration::from_millis(500),
-            )
-            .is_ok();
-            if up {
-                format!(" :{p} listening").green()
-            } else {
-                format!(" :{p} not listening").red()
+    Ok(())
+}
+
+pub(super) async fn collect_status_with(
+    cfg: &mut Config,
+    signer: &Signer,
+    home: Option<&Path>,
+    env_git_zt_addr: Option<&str>,
+    git_probe_timeout: Duration,
+    now: SystemTime,
+    include_cloud_and_local_procs: bool,
+) -> LinkStatusReport {
+    let caller = if include_cloud_and_local_procs {
+        Caller::sign_in(cfg, signer.token_command.as_deref()).await
+    } else {
+        Err(anyhow!("offline status probe"))
+    };
+
+    let (identity, services, targets) = match &caller {
+        Ok(caller) => {
+            let mut id_status = IdentityStatus {
+                signed_in: true,
+                account: Some(format!("{}/{}", caller.who.owner, caller.who.name)),
+                org: Some(caller.org.clone()),
+                network_name: None,
+                roles: Vec::new(),
+                error: None,
+            };
+            match caller.identities().await {
+                Ok(ids) => {
+                    if let Some(i) = ids.iter().find(|i| i.external_id == caller.sub) {
+                        id_status.network_name = Some(i.name.clone());
+                        id_status.roles = i.roles.clone();
+                    }
+                }
+                Err(e) => {
+                    id_status.error = Some(e.to_string());
+                }
             }
+            let svc_status = match caller.services().await {
+                Ok(list) => ServicesStatus {
+                    items: list
+                        .into_iter()
+                        .map(|svc| ServiceStatus {
+                            fqdn: format!("{}.zt", svc.service),
+                            service: svc.service,
+                        })
+                        .collect(),
+                    error: None,
+                },
+                Err(e) => ServicesStatus {
+                    items: Vec::new(),
+                    error: Some(e.to_string()),
+                },
+            };
+            let targets = caller.targets().await.ok();
+            (id_status, svc_status, targets)
+        }
+        Err(e) => (
+            IdentityStatus {
+                signed_in: false,
+                account: None,
+                org: None,
+                network_name: None,
+                roles: Vec::new(),
+                error: Some(e.to_string()),
+            },
+            ServicesStatus {
+                items: Vec::new(),
+                error: Some("unavailable while signed out".to_string()),
+            },
+            None,
+        ),
+    };
+
+    let tunnel_rows = if include_cloud_and_local_procs {
+        let ps = hanzo_gen::exe::find("ps").and_then(|ps| {
+            hanzo_gen::exe::command(ps)
+                .args(["-eo", "pid=,args="])
+                .output()
+                .ok()
         });
-        println!(
-            "  pid {}  {}{}",
-            t.pid,
-            t.what,
-            listening.map(|l| l.to_string()).unwrap_or_default()
-        );
-    }
-    println!("{}", "browser proxy".bold());
-    let proxy =
+        let running = ps
+            .map(|o| tunnels(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default();
+        running
+            .into_iter()
+            .map(|t| {
+                let listening = t.port.map(|p| {
+                    std::net::TcpStream::connect_timeout(
+                        &([127, 0, 0, 1], p).into(),
+                        Duration::from_millis(500),
+                    )
+                    .is_ok()
+                });
+                TunnelStatus {
+                    pid: t.pid,
+                    what: t.what,
+                    port: t.port,
+                    listening,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let git_target = crate::commands::git_ssh::resolve_git_zt_target(home, env_git_zt_addr);
+    let git_zt = crate::commands::git_ssh::probe_git_zt_proxy(git_target, git_probe_timeout).await;
+
+    let ssh_cert = match home {
+        Some(h) => crate::commands::git_ssh::inspect_ssh_cert(h, now),
+        None => crate::commands::git_ssh::SshCertStatus {
+            state: "missing",
+            path: None,
+            key_id: None,
+            valid_after_utc: None,
+            valid_before_utc: None,
+            remaining_secs: None,
+            key_present: false,
+            key_matches: None,
+            detail: Some("cannot determine home directory".to_string()),
+        },
+    };
+
+    let proxy = if include_cloud_and_local_procs {
         super::browser::probe_status(super::browser::DEFAULT_BIND, super::browser::DEFAULT_PORT)
-            .await;
+            .await
+    } else {
+        None
+    };
     let proxy_line = super::browser::format_status_line(
         proxy.as_ref(),
         super::browser::DEFAULT_BIND,
         super::browser::DEFAULT_PORT,
     );
-    if proxy.is_some() {
-        println!("  {}", proxy_line.green());
+    let browser_proxy = BrowserProxyStatus {
+        active: proxy.is_some(),
+        bind: super::browser::DEFAULT_BIND.to_string(),
+        port: super::browser::DEFAULT_PORT,
+        mode: proxy.map(|p| p.mode),
+        summary: proxy_line,
+    };
+
+    let instructions = if include_cloud_and_local_procs {
+        Root::need().ok().map(|root| {
+            let local_path = instructions::resolve_path(&root);
+            let local_digest = instructions::local_hash(&local_path);
+            let lines = instructions::status_lines(
+                &local_path,
+                local_digest.as_deref(),
+                targets.as_deref(),
+            );
+            InstructionsStatus {
+                local_path: local_path.display().to_string(),
+                local_digest,
+                lines,
+            }
+        })
     } else {
-        println!("  {}", proxy_line.dimmed());
+        None
+    };
+
+    LinkStatusReport {
+        identity,
+        services,
+        tunnels: tunnel_rows,
+        git_zt,
+        ssh_cert,
+        browser_proxy,
+        instructions,
     }
-    if let Ok(root) = Root::need() {
-        let local_path = instructions::resolve_path(&root);
-        let local_digest = instructions::local_hash(&local_path);
-        let targets = caller.targets().await.ok();
-        println!("{}", "instructions".bold());
-        for line in
-            instructions::status_lines(&local_path, local_digest.as_deref(), targets.as_deref())
-        {
-            println!("{line}");
+}
+
+pub(super) fn render_status_json(report: &LinkStatusReport) -> Result<String> {
+    serde_json::to_string_pretty(report).context("serializing link status JSON")
+}
+
+pub(super) fn render_status_text(report: &LinkStatusReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+
+    if report.identity.signed_in {
+        let account = report.identity.account.as_deref().unwrap_or("unknown");
+        let org = report.identity.org.as_deref().unwrap_or("unknown");
+        let _ = writeln!(out, "{} {} in {}", "identity".bold(), account, org.cyan());
+        if let Some(err) = &report.identity.error {
+            let _ = writeln!(out, "  {} {err}", "unreadable:".red());
+        } else if let Some(name) = &report.identity.network_name {
+            let _ = writeln!(
+                out,
+                "  on {org}'s network as {} [{}]",
+                name.cyan(),
+                report.identity.roles.join(", ")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  not in {org}'s list: `hanzo link` joins it (an identity the platform holds is never listed)"
+            );
+        }
+    } else {
+        let _ = writeln!(out, "{}", "identity".bold());
+        let reason = report
+            .identity
+            .error
+            .as_deref()
+            .unwrap_or("not signed in (run `hanzo auth login`)");
+        let _ = writeln!(out, "  {} {reason}", "unavailable:".yellow());
+    }
+
+    let _ = writeln!(out, "{}", "services".bold());
+    if let Some(err) = &report.services.error {
+        let _ = writeln!(out, "  {} {err}", "unreadable:".red());
+    } else if report.services.items.is_empty() {
+        let org = report.identity.org.as_deref().unwrap_or("this org");
+        let _ = writeln!(out, "  none published by {org}");
+    } else {
+        for svc in &report.services.items {
+            let _ = writeln!(out, "  {}  {}", svc.service.cyan(), svc.fqdn);
         }
     }
-    Ok(())
+
+    let _ = writeln!(out, "{}", "tunnels".bold());
+    if report.tunnels.is_empty() {
+        let _ = writeln!(out, "  no zt tunnel is running here");
+    } else {
+        for t in &report.tunnels {
+            let listening = match (t.port, t.listening) {
+                (Some(p), Some(true)) => format!(" :{p} listening").green().to_string(),
+                (Some(p), Some(false)) => format!(" :{p} not listening").red().to_string(),
+                _ => String::new(),
+            };
+            let _ = writeln!(out, "  pid {}  {}{}", t.pid, t.what, listening);
+        }
+    }
+
+    let _ = writeln!(out, "{}", "git zt proxy".bold());
+    let git = &report.git_zt;
+    match git.state {
+        "healthy" => {
+            let banner = git.ssh_banner.as_deref().unwrap_or("SSH-2.0");
+            let _ = writeln!(
+                out,
+                "  {} ({})  {}",
+                git.addr.cyan(),
+                git.source,
+                format!("healthy ({banner})").green()
+            );
+        }
+        "no_banner" => {
+            let detail = git.detail.as_deref().unwrap_or("no SSH banner");
+            let _ = writeln!(
+                out,
+                "  {} ({})  {}",
+                git.addr.cyan(),
+                git.source,
+                format!("stalled — {detail}").yellow()
+            );
+        }
+        _ => {
+            let detail = git.detail.as_deref().unwrap_or("unreachable");
+            let _ = writeln!(
+                out,
+                "  {} ({})  {}",
+                git.addr.cyan(),
+                git.source,
+                format!("unreachable — {detail}").red()
+            );
+        }
+    }
+
+    let _ = writeln!(out, "{}", "iam ssh cert".bold());
+    let cert = &report.ssh_cert;
+    let window = match (&cert.valid_after_utc, &cert.valid_before_utc) {
+        (Some(a), Some(b)) => format!("; {a} .. {b}"),
+        (None, Some(b)) => format!("; valid until {b}"),
+        _ => String::new(),
+    };
+    let key_id_suffix = cert
+        .key_id
+        .as_deref()
+        .map(|id| format!("  key_id={id}"))
+        .unwrap_or_default();
+    match cert.state {
+        "valid" => {
+            let rem = cert
+                .remaining_secs
+                .and_then(|r| u64::try_from(r).ok())
+                .map(crate::commands::git_ssh::format_duration_compact)
+                .unwrap_or_else(|| "unknown".into());
+            let _ = writeln!(
+                out,
+                "  {}{}",
+                format!("valid ({rem} remaining{window})").green(),
+                key_id_suffix
+            );
+            if let Some(detail) = &cert.detail {
+                let _ = writeln!(out, "  {}", detail.yellow());
+            }
+        }
+        "expiring_soon" => {
+            let rem = cert
+                .remaining_secs
+                .and_then(|r| u64::try_from(r).ok())
+                .map(crate::commands::git_ssh::format_duration_compact)
+                .unwrap_or_else(|| "0s".into());
+            let _ = writeln!(
+                out,
+                "  {}{}",
+                format!("expiring soon ({rem} remaining{window})").yellow(),
+                key_id_suffix
+            );
+            if let Some(detail) = &cert.detail {
+                let _ = writeln!(out, "  {}", detail.dimmed());
+            }
+        }
+        "expired" => {
+            let ago = cert
+                .remaining_secs
+                .map(|r| crate::commands::git_ssh::format_duration_compact(r.unsigned_abs()))
+                .unwrap_or_else(|| "unknown".into());
+            let _ = writeln!(
+                out,
+                "  {}{}",
+                format!("expired ({ago} ago{window})").red(),
+                key_id_suffix
+            );
+            if let Some(detail) = &cert.detail {
+                let _ = writeln!(out, "  {}", detail.dimmed());
+            }
+        }
+        "not_yet_valid" => {
+            let _ = writeln!(
+                out,
+                "  {}{}",
+                format!("not yet valid ({})", window.trim_start_matches("; ")).yellow(),
+                key_id_suffix
+            );
+            if let Some(detail) = &cert.detail {
+                let _ = writeln!(out, "  {}", detail.dimmed());
+            }
+        }
+        "key_mismatch" => {
+            let detail = cert
+                .detail
+                .as_deref()
+                .unwrap_or("certificate does not match local key");
+            let _ = writeln!(out, "  {}{}", format!("key mismatch — {detail}").red(), key_id_suffix);
+        }
+        "invalid" => {
+            let detail = cert.detail.as_deref().unwrap_or("invalid certificate");
+            let _ = writeln!(out, "  {}", format!("invalid — {detail}").red());
+        }
+        _ => {
+            let detail = cert.detail.as_deref().unwrap_or("missing");
+            let _ = writeln!(out, "  {}", format!("missing — {detail}").yellow());
+        }
+    }
+
+    let _ = writeln!(out, "{}", "browser proxy".bold());
+    if report.browser_proxy.active {
+        let _ = writeln!(out, "  {}", report.browser_proxy.summary.green());
+    } else {
+        let _ = writeln!(out, "  {}", report.browser_proxy.summary.dimmed());
+    }
+
+    if let Some(instr) = &report.instructions {
+        let _ = writeln!(out, "{}", "instructions".bold());
+        for line in &instr.lines {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    out
 }
 
 /// A running `zt tunnel`, read off the process table.
@@ -1026,6 +1403,30 @@ pub(super) struct Tunnel {
     pub(super) what: String,
     /// The local port a proxy listens on.
     pub(super) port: Option<u16>,
+}
+
+/// Whether `arg` looks like a `zt tunnel proxy` `<service>:<port>` pair
+/// (excluding URLs, flags, and loopback bind addresses like `127.0.0.1:1085`).
+fn is_proxy_service_pair(arg: &str) -> bool {
+    if arg.starts_with('-') || arg.contains("://") || arg.contains('/') {
+        return false;
+    }
+    let Some((svc, port_str)) = arg.rsplit_once(':') else {
+        return false;
+    };
+    if svc.is_empty()
+        || svc.parse::<std::net::IpAddr>().is_ok()
+        || (svc.starts_with('[') && svc.ends_with(']'))
+    {
+        return false;
+    }
+    if !svc
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return false;
+    }
+    port_str.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
 /// Every `zt tunnel …` in `ps -eo pid=,args=` output.
@@ -1040,7 +1441,33 @@ pub(super) fn tunnels(ps: &str) -> Vec<Tunnel> {
                 return None;
             }
             let mode = words.next()?;
-            let pairs: Vec<&str> = words.take_while(|w| !w.starts_with('-')).collect();
+            let mut pairs: Vec<&str> = Vec::new();
+            let mut skip_next = false;
+            for w in words {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if matches!(
+                    w,
+                    "--bind"
+                        | "--socks"
+                        | "--controller"
+                        | "--token-command"
+                        | "--config"
+                        | "--as"
+                        | "-c"
+                ) {
+                    skip_next = true;
+                    continue;
+                }
+                if w.starts_with('-') {
+                    continue;
+                }
+                if mode == "proxy" && is_proxy_service_pair(w) {
+                    pairs.push(w);
+                }
+            }
             let port = pairs
                 .first()
                 .and_then(|p| p.rsplit(':').next()?.parse().ok());

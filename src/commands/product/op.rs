@@ -813,9 +813,27 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
+            &["link", "status"],
+            "Show active Hanzo ZT linked services, local tunnels, git ZT proxy health, and IAM SSH cert validity",
+            obj_schema(
+                json!({
+                    "json": { "type": "boolean", "description": "Emit structured JSON" }
+                }),
+                &[],
+            ),
+            &["link:read"],
+            true,
+            true,
+        ),
+        builtin(
             &["link", "ls"],
             "List active Hanzo ZT linked services and machine link status",
-            obj_schema(json!({}), &[]),
+            obj_schema(
+                json!({
+                    "json": { "type": "boolean", "description": "Emit structured JSON" }
+                }),
+                &[],
+            ),
             &["link:read"],
             true,
             true,

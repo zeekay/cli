@@ -813,9 +813,10 @@ fn decode_stream_frame(f: &[u8]) -> Result<(u32, &[u8])> {
 }
 
 #[cfg(test)]
-pub(crate) fn decode_op_request_for_test(
-    f: &[u8],
-) -> Result<(String, Vec<(String, String)>, Vec<u8>)> {
+pub(crate) type DecodedOpRequest = (String, Vec<(String, String)>, Vec<u8>);
+
+#[cfg(test)]
+pub(crate) fn decode_op_request_for_test(f: &[u8]) -> Result<DecodedOpRequest> {
     let (root, size) = parse_op_header(f, MSG_OP_REQUEST, OP_REQ_SLOTS)?;
     let op_id = String::from_utf8(read_var(f, size, root + OP_REQ_OP_ID)?.to_vec())
         .context("op_id UTF-8")?;

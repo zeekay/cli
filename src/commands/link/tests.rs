@@ -618,3 +618,175 @@ fn a_first_run_on_an_empty_home_ends_with_a_passing_host_check() {
         crate::commands::git_ssh::host_check(home.path(), name, live).unwrap();
     }
 }
+
+#[test]
+fn hanzo_link_status_parses_cleanly_and_is_not_rejected_as_unknown_target() {
+    use clap::Parser;
+
+    // `hanzo link status` MUST parse as LinkCommands::Status, not fail as unknown [TARGET].
+    let parsed = crate::Cli::try_parse_from(["hanzo", "link", "status"])
+        .expect("hanzo link status must parse");
+    let Some(crate::Commands::Link {
+        target: None,
+        command: Some(crate::LinkCommands::Status { json, signer }),
+        ..
+    }) = parsed.command
+    else {
+        panic!("expected LinkCommands::Status");
+    };
+    assert!(!json);
+    assert!(signer.token_command.is_none());
+
+    let parsed_json = crate::Cli::try_parse_from([
+        "hanzo",
+        "link",
+        "status",
+        "--json",
+        "--token-command",
+        "/etc/hanzo/link/token",
+    ])
+    .expect("hanzo link status --json parses");
+    let Some(crate::Commands::Link {
+        command: Some(crate::LinkCommands::Status { json, signer }),
+        ..
+    }) = parsed_json.command
+    else {
+        panic!("expected LinkCommands::Status with --json");
+    };
+    assert!(json);
+    assert_eq!(
+        signer.token_command.as_deref(),
+        Some("/etc/hanzo/link/token")
+    );
+
+    // `hanzo link ls --json` also parses.
+    let parsed_ls = crate::Cli::try_parse_from(["hanzo", "link", "ls", "--json"])
+        .expect("hanzo link ls --json parses");
+    let Some(crate::Commands::Link {
+        command: Some(crate::LinkCommands::Ls { json, .. }),
+        ..
+    }) = parsed_ls.command
+    else {
+        panic!("expected LinkCommands::Ls");
+    };
+    assert!(json);
+
+    // Unknown words still fail cleanly and list `status` in the hint.
+    let err = crate::Cli::try_parse_from(["hanzo", "link", "bogus"])
+        .err()
+        .expect("unknown target must fail")
+        .to_string();
+    assert!(err.contains("status"), "error hint should list status: {err}");
+}
+
+#[test]
+fn tunnels_parses_both_legacy_and_unified_flags_first_zt_proxies() {
+    let ps = "\
+        44827 /Users/z/.local/bin/hanzo-zt tunnel proxy --bind 127.0.0.1 --socks 127.0.0.1:1085 --controller https://api.hanzo.ai/v1/zt --token-command /Users/z/.hanzo/link/token git.hanzo:2224 ssh.hanzo:2225\n\
+        30708 /Users/z/.local/bin/hanzo-zt tunnel proxy git.hanzo:2224 --bind 127.0.0.1 --controller https://zt-api.hanzo.ai --token-command /Users/z/.local/bin/hanzo auth token --dial-only\n";
+    let parsed = tunnels(ps);
+    assert_eq!(
+        parsed,
+        [
+            Tunnel {
+                pid: 44827,
+                what: "proxy git.hanzo:2224 ssh.hanzo:2225".into(),
+                port: Some(2224),
+            },
+            Tunnel {
+                pid: 30708,
+                what: "proxy git.hanzo:2224".into(),
+                port: Some(2224),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn link_status_reports_git_zt_proxy_health_and_redacted_ssh_cert_window() {
+    use std::time::{Duration, UNIX_EPOCH};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    // Spin up a local loopback mock SSH banner server to simulate a healthy git ZT proxy.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let _ = sock.write_all(b"SSH-2.0-OpenSSH_9.9 HanzoZT\r\n").await;
+        }
+    });
+
+    // Prepare an isolated home directory with an Ed25519 keypair + valid IAM user cert.
+    let home = tempfile::tempdir().unwrap();
+    let ssh_dir = home.path().join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let now_secs = 1_798_700_000u64;
+    let now = UNIX_EPOCH + Duration::from_secs(now_secs);
+    let (ca_sk, _, _) =
+        crate::commands::git_ssh::tests::make_test_openssh_ed25519_key([11u8; 32], "ca");
+    let (user_sk, user_pem, _) =
+        crate::commands::git_ssh::tests::make_test_openssh_ed25519_key([12u8; 32], "z@hanzo.ai");
+    std::fs::write(ssh_dir.join("hanzo_ed25519"), &user_pem).unwrap();
+    let cert_line = crate::commands::git_ssh::tests::make_test_user_cert(
+        &ca_sk,
+        &user_sk.verifying_key().to_bytes(),
+        crate::commands::git_ssh::SSH_CERT_TYPE_USER,
+        "hanzo:hanzo/z:2d4d67ab",
+        now_secs - 300,
+        now_secs + 7200,
+    );
+    std::fs::write(ssh_dir.join("hanzo_ed25519-cert.pub"), &cert_line).unwrap();
+
+    let mut cfg = Config::default();
+    let env_addr = addr.to_string();
+    let report = fabric::collect_status_with(
+        &mut cfg,
+        &Signer::default(),
+        Some(home.path()),
+        Some(&env_addr),
+        Duration::from_secs(2),
+        now,
+        false,
+    )
+    .await;
+    srv.await.unwrap();
+
+    assert_eq!(report.git_zt.addr, env_addr);
+    assert_eq!(report.git_zt.source, "HANZO_GIT_ZT_ADDR");
+    assert!(!report.git_zt.managed);
+    assert_eq!(report.git_zt.state, "healthy");
+    assert!(report.git_zt.tcp_reachable);
+    assert_eq!(
+        report.git_zt.ssh_banner.as_deref(),
+        Some("SSH-2.0-OpenSSH_9.9 HanzoZT")
+    );
+
+    assert_eq!(report.ssh_cert.state, "valid");
+    assert_eq!(report.ssh_cert.remaining_secs, Some(7200));
+    assert_eq!(report.ssh_cert.key_matches, Some(true));
+    assert_eq!(
+        report.ssh_cert.key_id.as_deref(),
+        Some("hanzo:hanzo/z:2d4d67ab")
+    );
+
+    let text = fabric::render_status_text(&report);
+    let json = fabric::render_status_json(&report).unwrap();
+    let parsed_json: serde_json::Value = serde_json::from_str(&json).unwrap();
+
+    assert!(text.contains("git zt proxy"), "{text}");
+    assert!(text.contains("healthy (SSH-2.0-OpenSSH_9.9 HanzoZT)"), "{text}");
+    assert!(text.contains("iam ssh cert"), "{text}");
+    assert!(text.contains("valid (2h 0m remaining"), "{text}");
+    assert_eq!(parsed_json["git_zt"]["state"], "healthy");
+    assert_eq!(parsed_json["ssh_cert"]["state"], "valid");
+    assert_eq!(parsed_json["ssh_cert"]["remaining_secs"], 7200);
+
+    // Zero secret/key/cert-blob leakage in BOTH text and JSON output.
+    let cert_b64 = cert_line.split_whitespace().nth(1).unwrap();
+    for rendered in [&text, &json] {
+        assert!(!rendered.contains("OPENSSH PRIVATE KEY"));
+        assert!(!rendered.contains(&user_pem));
+        assert!(!rendered.contains(cert_b64));
+    }
+}

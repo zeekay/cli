@@ -295,7 +295,7 @@ pub fn has_commit_signoff(log_text: &str) -> bool {
     let mut has_revert = false;
     for line in log_text.lines() {
         let stripped = line
-            .trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '>' | '*' | '-'))
+            .trim_start_matches([' ', '\t', '>', '*', '-'])
             .to_ascii_lowercase();
         if starts_with_word(&stripped, "testing") {
             has_testing = true;

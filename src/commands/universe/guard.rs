@@ -1228,12 +1228,9 @@ pub(crate) fn match_poison_lineage(line: &str) -> Option<&'static str> {
             return Some(term);
         }
     }
-    for wb in ["securegate", "simplici"] {
-        if contains_word_bounded(&lower, wb) {
-            return Some(wb);
-        }
-    }
-    None
+    ["securegate", "simplici"]
+        .into_iter()
+        .find(|&wb| contains_word_bounded(&lower, wb))
 }
 
 fn contains_word_bounded(haystack: &str, needle: &str) -> bool {

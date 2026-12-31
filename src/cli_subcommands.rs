@@ -388,7 +388,7 @@ pub(crate) fn parse_link_target(raw: &str) -> Result<String, String> {
     } else {
         Err(format!(
             "unknown link subcommand or target `{s}` — pass a local port (e.g. `hanzo link 3000`), \
-             or one of: ssh, git, browser, ls, rm"
+             or one of: status, ssh, git, browser, ls, rm"
         ))
     }
 }
@@ -437,8 +437,19 @@ pub(crate) enum LinkCommands {
         #[command(flatten)]
         signer: commands::link::Signer,
     },
+    /// Show active Hanzo ZT linked services, local tunnels, git ZT proxy health, and IAM SSH cert validity
+    Status {
+        /// Emit structured JSON (redacted; never prints secrets or tokens)
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        signer: commands::link::Signer,
+    },
     /// List active Hanzo ZT linked services and machine link status
     Ls {
+        /// Emit structured JSON (redacted; never prints secrets or tokens)
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         signer: commands::link::Signer,
     },

@@ -43,12 +43,17 @@ mod attempt;
 mod factory;
 mod recover;
 mod session;
+mod status;
 
 pub(crate) use attempt::answers_ssh;
 use attempt::{lock_in_auth_dir_timeout, GitRun};
 pub(crate) use factory::{ensure_known_host, ZT_NAMES};
 use factory::{is_factory_host, is_zt_name};
 pub(crate) use session::{claim, SUPERVISOR_GRACE, SUPERVISOR_MAX_BACKOFF};
+pub(crate) use status::{
+    format_duration_compact, inspect_ssh_cert, probe_git_zt_proxy, resolve_git_zt_target,
+    resolved_home_for_status, GitZtProxyStatus, SshCertStatus, STATUS_PROBE_TIMEOUT,
+};
 
 use crate::commands::auth::{
     mint_ssh_cert, SshCertOptions, DEFAULT_SSH_CERT_AUDIENCE, DEFAULT_SSH_CERT_TTL,
@@ -106,7 +111,7 @@ const MSG_CHANNEL_FAILURE: u8 = 100;
 const MSG_PING: u8 = 192;
 const MSG_PONG: u8 = 193;
 
-const SSH_CERT_TYPE_USER: u32 = 1;
+pub(crate) const SSH_CERT_TYPE_USER: u32 = 1;
 const CERT_ALGO_ED25519_V01: &str = "ssh-ed25519-cert-v01@openssh.com";
 const KEY_ALGO_ED25519: &str = "ssh-ed25519";
 const KEY_ALGO_RSA: &str = "ssh-rsa";
@@ -1550,6 +1555,7 @@ struct ParsedUserCert {
     cert_blob: Vec<u8>,
     pub_bytes: [u8; 32],
     key_id: String,
+    valid_after: u64,
     valid_before: u64,
 }
 
@@ -1592,7 +1598,7 @@ fn parse_ed25519_user_cert(cert_line: &str) -> Result<ParsedUserCert> {
     }
     let key_id = r.str()?.to_string();
     let _valid_principals = r.bytes()?;
-    let _valid_after = r.u64()?;
+    let valid_after = r.u64()?;
     let valid_before = r.u64()?;
     let _critical_options = r.bytes()?;
     let _extensions = r.bytes()?;
@@ -1607,6 +1613,7 @@ fn parse_ed25519_user_cert(cert_line: &str) -> Result<ParsedUserCert> {
         cert_blob,
         pub_bytes,
         key_id,
+        valid_after,
         valid_before,
     })
 }
@@ -2756,11 +2763,11 @@ fn parse_disconnect_error(pkt: &[u8]) -> anyhow::Error {
 // ── Unit Tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ml_kem::kem::Encapsulate;
 
-    fn make_test_openssh_ed25519_key(
+    pub(crate) fn make_test_openssh_ed25519_key(
         seed: [u8; 32],
         comment: &str,
     ) -> (SigningKey, String, String) {
@@ -2804,7 +2811,7 @@ mod tests {
         (sk, pem, pub_line)
     }
 
-    fn make_test_user_cert(
+    pub(crate) fn make_test_user_cert(
         ca_sk: &SigningKey,
         user_pub: &[u8; 32],
         cert_type: u32,

@@ -263,8 +263,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             Some(LinkCommands::Browser { port, bind, signer }) => {
                 commands::link::browser::run(&mut config, port, bind, signer).await?;
             }
-            Some(LinkCommands::Ls { signer }) => {
-                commands::link::status(&mut config, signer).await?
+            Some(LinkCommands::Status { json, signer })
+            | Some(LinkCommands::Ls { json, signer }) => {
+                commands::link::status(&mut config, signer, json).await?
             }
             Some(LinkCommands::Rm { name, signer }) => {
                 commands::link::rm(&mut config, name, signer).await?;

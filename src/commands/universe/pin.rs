@@ -394,9 +394,7 @@ pub fn is_valid_sha256_digest(s: &str) -> bool {
 pub fn channel_of(version: &str) -> Option<Channel> {
     let core = version.strip_prefix('v').unwrap_or(version);
     if let Some((base, rest)) = core.split_once("-dev.") {
-        if parse_semver_tuple(base).is_none() {
-            return None;
-        }
+        parse_semver_tuple(base)?;
         let (run_str, sha_str) = rest.split_once(".g")?;
         if !run_str.is_empty()
             && run_str.bytes().all(|b| b.is_ascii_digit())

@@ -362,6 +362,8 @@ fn compute_owns_machines_gpus_fleet_vm_runner_status_and_link_is_top_level() {
         ["hanzo", "compute", "machines", "usage", "--json"].as_slice(),
         ["hanzo", "compute", "machines", "use", "mch_dgx01", "--json"].as_slice(),
         ["hanzo", "compute", "gpus", "--json"].as_slice(),
+        ["hanzo", "link", "status"].as_slice(),
+        ["hanzo", "link", "status", "--json"].as_slice(),
         ["hanzo", "link", "ls"].as_slice(),
         ["hanzo", "link", "ssh"].as_slice(),
         ["hanzo", "link", "git"].as_slice(),
