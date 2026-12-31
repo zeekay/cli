@@ -308,7 +308,7 @@ pub async fn collect_local_snapshot(cfg: Option<&mut Config>) -> Result<Value> {
     let dir = up::up_dir()?;
     let sup_pid = up::running(&dir, up::SUPERVISOR);
     let native = sup_pid.is_none() && up::host_native_k3s_active();
-    let kc = up::kubeconfig_path().ok().filter(|p| p.is_file());
+    let kc = up::existing_local_kubeconfig_path();
     let kube = local_kube_client();
     let cloud_replicas = match &kube {
         Some(k) => k.cloud_replicas().await.ok().flatten(),
@@ -477,7 +477,7 @@ pub async fn doctor_checks(cfg: &mut Config) -> Result<DoctorResponse> {
         },
     });
 
-    let kc = up::kubeconfig_path().ok();
+    let kc = up::existing_or_canonical_kubeconfig_path().ok();
     let kc_exists = kc.as_ref().is_some_and(|p| p.is_file());
     checks.push(DoctorCheck {
         layer: "infrastructure".into(),

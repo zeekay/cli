@@ -1,4 +1,4 @@
-//! Native Rust Kubernetes API client over `~/.kube/hanzo.yaml` mTLS (or bearer
+//! Native Rust Kubernetes API client over `~/.hanzo/kube.yml` mTLS (or bearer
 //! token for native Linux k3s), keeping k3s warm across `hanzo down` / `hanzo up`
 //! cycles and driving multi-project namespace/deployment/service reconciliation.
 

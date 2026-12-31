@@ -35,7 +35,7 @@ attestations). Checksums are required in either mode.
 `hanzo upgrade [tool…]` brings every Hanzo tool and installed agent to its current release. It never replaces a newer `hanzo` with an older release unless `HANZO_VERSION` names that release or `HANZO_ALLOW_DOWNGRADE=1` is set. Windows always takes the latest release (`HANZO_VERSION` does not select one there), and only `HANZO_ALLOW_DOWNGRADE=1` overrides the guard.
 
 Run `hanzo doctor` to check executable paths, versions, authentication, GPU
-runtimes, local kubeconfig validity (`~/.kube/hanzo.yaml`), default port
+runtimes, local kubeconfig validity (`~/.hanzo/kube.yml`), default port
 conflicts (`8080`, `9090`, `1234`, `8000`), and stale runtime sockets.
 `--offline` skips network checks; `--verify` downloads current releases and
 compares installed bytes against checksummed, provenance-verified artifacts.
@@ -191,7 +191,7 @@ hanzo compute clusters create|list|rm    # the compute you rent, and BYO cluster
 hanzo compute clusters pools create|rm|scale   # node pools on a cluster
 hanzo compute fleet get                  # everything you bring: BYO machines + clusters (DO / AWS / GCP)
 hanzo engine serve <model>               # serve a model locally on an OpenAI-compatible endpoint
-hanzo up [--link <cluster>]     # local k3s in a microVM; writes ~/.kube/hanzo.yaml
+hanzo up [--link <cluster>]     # local k3s in a microVM; writes ~/.hanzo/kube.yml
 hanzo host serve [service]      # the Hanzo Cloud API from this machine (was `hanzo up`)
 ```
 

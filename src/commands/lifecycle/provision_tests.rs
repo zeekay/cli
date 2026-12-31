@@ -375,10 +375,10 @@ fn the_shell_is_read_never_assumed() {
     }
     assert_eq!(Shell::from_env(None), Shell::Unknown);
 
-    let path = "/Users/a b/.kube/hanzo.yaml";
+    let path = "/Users/a b/.hanzo/kube.yml";
     assert_eq!(
         Shell::Posix("zsh".into()).export_line("KUBECONFIG", path),
-        "export KUBECONFIG='/Users/a b/.kube/hanzo.yaml'"
+        "export KUBECONFIG='/Users/a b/.hanzo/kube.yml'"
     );
     assert_eq!(
         Shell::Pwsh.export_line("K", "C:\\it's"),
@@ -532,8 +532,8 @@ async fn a_journal_with_other_steps_under_the_same_key_starts_over_without_panic
 #[test]
 fn nu_takes_a_literal_string_so_a_windows_path_is_not_read_as_escapes() {
     assert_eq!(
-        Shell::Nu.export_line("KUBECONFIG", "C:\\Users\\a\\hanzo.yaml"),
-        "$env.KUBECONFIG = 'C:\\Users\\a\\hanzo.yaml'"
+        Shell::Nu.export_line("KUBECONFIG", "C:\\Users\\a\\kube.yml"),
+        "$env.KUBECONFIG = 'C:\\Users\\a\\kube.yml'"
     );
     assert_eq!(Shell::Nu.export_line("K", "it's"), "$env.K = r#'it's'#");
 }

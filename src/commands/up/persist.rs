@@ -32,12 +32,12 @@ use super::manifest::{
     workload_for_with_extra,
 };
 use super::{
-    adopt_native_linux_kubeconfig, checkpoint, kubeconfig_path, read_state, running, write_state,
-    Boot, KubeClient, SUPERVISOR, UP_TIMEOUT,
+    adopt_native_linux_kubeconfig, checkpoint, existing_or_canonical_kubeconfig_path, read_state,
+    running, write_state, Boot, KubeClient, SUPERVISOR, UP_TIMEOUT,
 };
+use crate::commands::vm;
 #[cfg(any(unix, test))]
 use crate::commands::vm::Rpc;
-use crate::commands::vm;
 use crate::config::Config;
 use crate::image;
 
@@ -303,7 +303,7 @@ pub(crate) async fn reconcile_warm_cluster(
     let kc = if native_warm {
         adopt_native_linux_kubeconfig()?
     } else {
-        kubeconfig_path()?
+        existing_or_canonical_kubeconfig_path()?
     };
     let kube = KubeClient::from_kubeconfig(&kc)?;
     let replicas = kube.cloud_replicas().await?;

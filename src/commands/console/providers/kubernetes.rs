@@ -242,8 +242,9 @@ impl KubeProvider {
         let home = dirs::home_dir();
 
         // Where the cluster comes from never depends on what answers right now: the
-        // `KUBECONFIG` files, then kubectl's own `~/.kube/config`, then the files
-        // `hanzo` writes; the first one that reads names the current context.
+        // `KUBECONFIG` files, then Hanzo's canonical `~/.hanzo/kube.yml`, then
+        // legacy `~/.kube/hanzo.yaml`, `~/.kube/hanzo-aws.yaml`, and kubectl's
+        // `~/.kube/config`; the first one that reads names the current context.
         let mut candidates: Vec<PathBuf> = env_kc
             .iter()
             .flat_map(|v| v.split(':'))
@@ -251,7 +252,12 @@ impl KubeProvider {
             .map(PathBuf::from)
             .collect();
         if let Some(h) = &home {
-            for rel in [".kube/config", ".kube/hanzo.yaml", ".kube/hanzo-aws.yaml"] {
+            for rel in [
+                ".hanzo/kube.yml",
+                ".kube/hanzo.yaml",
+                ".kube/hanzo-aws.yaml",
+                ".kube/config",
+            ] {
                 candidates.push(h.join(rel));
             }
         }

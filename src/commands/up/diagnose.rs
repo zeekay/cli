@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use super::manifest::ACCOUNT;
 use super::{
-    budget, kubeconfig_path, rewrite_server, running, up_dir, write_kubeconfig, KubeClient,
-    LOCAL_PORT, SUPERVISOR,
+    budget, existing_local_kubeconfig_path, kubeconfig_path, rewrite_server, running, up_dir,
+    write_kubeconfig, KubeClient, LOCAL_PORT, SUPERVISOR,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,9 +200,8 @@ pub async fn checks() -> Vec<Check> {
         }
     }
 
-    let Some(kube) = kubeconfig_path()
-        .ok()
-        .and_then(|p| KubeClient::from_kubeconfig(&p).ok())
+    let Some(kube) =
+        existing_local_kubeconfig_path().and_then(|p| KubeClient::from_kubeconfig(&p).ok())
     else {
         out.push(check(
             "cluster",
@@ -434,7 +433,7 @@ pub async fn checks() -> Vec<Check> {
     out
 }
 
-/// Sync host-native Linux k3s kubeconfig into `~/.kube/hanzo.yaml` when readable.
+/// Sync host-native Linux k3s kubeconfig into `~/.hanzo/kube.yml` when readable.
 pub(crate) fn adopt_native_linux_kubeconfig() -> Result<PathBuf> {
     let dest = kubeconfig_path()?;
     adopt_native_linux_kubeconfig_from(
@@ -484,7 +483,7 @@ pub(crate) fn classify_kubeconfig_adoption_error(
         return anyhow!(
             "permission denied reading {} for native Linux k3s.\n\
              Copy it with readable permissions (or configure k3s `--write-kubeconfig-mode 644`):\n  \
-               mkdir -p ~/.kube && sudo install -m 600 -o $USER {} {}",
+               mkdir -p ~/.hanzo && sudo install -m 600 -o $USER {} {}",
             src.display(),
             src.display(),
             dest.display()

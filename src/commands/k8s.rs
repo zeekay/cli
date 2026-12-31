@@ -39,8 +39,10 @@ const DEFAULT_NS: &str = "hanzo";
 /// Pure kubeconfig selector:
 /// - Explicit `KUBECONFIG` env var always wins.
 /// - Unless `remote_requested` (`--remote` or `tunnel`/`connect`), prefers local
-///   `~/.kube/hanzo.yaml` whenever it exists AND `127.0.0.1:6443` is reachable.
-/// - Otherwise falls back to `~/.kube/hanzo-aws.yaml`, `~/.kube/hanzo.yaml`, `~/.kube/config`.
+///   `~/.hanzo/kube.yml` (falling back to legacy `~/.kube/hanzo.yaml`) whenever
+///   it exists AND `127.0.0.1:6443` is reachable.
+/// - Otherwise falls back to `~/.kube/hanzo-aws.yaml`, `~/.hanzo/kube.yml`,
+///   `~/.kube/hanzo.yaml`, `~/.kube/config`.
 pub(crate) fn select_kubeconfig_from(
     home: Option<&Path>,
     env_kubeconfig: Option<&str>,
@@ -54,11 +56,20 @@ pub(crate) fn select_kubeconfig_from(
         }
     }
     let home = home?;
-    let local_hanzo = home.join(".kube/hanzo.yaml");
-    if !remote_requested && local_k3s_open && local_hanzo.is_file() {
-        return Some(local_hanzo);
+    if !remote_requested && local_k3s_open {
+        for rel in [".hanzo/kube.yml", ".kube/hanzo.yaml"] {
+            let local_hanzo = home.join(rel);
+            if local_hanzo.is_file() {
+                return Some(local_hanzo);
+            }
+        }
     }
-    for rel in [".kube/hanzo-aws.yaml", ".kube/hanzo.yaml", ".kube/config"] {
+    for rel in [
+        ".kube/hanzo-aws.yaml",
+        ".hanzo/kube.yml",
+        ".kube/hanzo.yaml",
+        ".kube/config",
+    ] {
         let candidate = home.join(rel);
         if candidate.is_file() {
             return Some(candidate);
@@ -343,7 +354,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
 
     let kubeconfig = resolve_kubeconfig_for(force_remote || is_tunnel_cmd).ok_or_else(|| {
         anyhow!(
-            "no kubeconfig found at ~/.kube/hanzo.yaml, ~/.kube/hanzo-aws.yaml, or ~/.kube/config"
+            "no kubeconfig found at ~/.hanzo/kube.yml, ~/.kube/hanzo-aws.yaml, ~/.kube/hanzo.yaml, or ~/.kube/config"
         )
     })?;
 
@@ -424,17 +435,27 @@ mod tests {
     #[test]
     fn local_hanzo_kubeconfig_wins_when_6443_is_reachable() {
         let dir = tempfile::tempdir().unwrap();
+        let hanzo = dir.path().join(".hanzo");
         let kube = dir.path().join(".kube");
+        std::fs::create_dir_all(&hanzo).unwrap();
         std::fs::create_dir_all(&kube).unwrap();
         let aws = kube.join("hanzo-aws.yaml");
-        let local = kube.join("hanzo.yaml");
+        let legacy = kube.join("hanzo.yaml");
+        let local = hanzo.join("kube.yml");
         std::fs::write(&aws, "apiVersion: v1\n").unwrap();
-        std::fs::write(&local, "apiVersion: v1\n").unwrap();
+        std::fs::write(&legacy, "apiVersion: v1\n").unwrap();
 
-        // Local :6443 reachable -> ~/.kube/hanzo.yaml wins over hanzo-aws.yaml
+        // Legacy ~/.kube/hanzo.yaml read-fallback works before rotation
         assert_eq!(
             select_kubeconfig_from(Some(dir.path()), None, false, true),
-            Some(local.clone())
+            Some(legacy)
+        );
+
+        // Canonical ~/.hanzo/kube.yml wins over both legacy and hanzo-aws.yaml
+        std::fs::write(&local, "apiVersion: v1\n").unwrap();
+        assert_eq!(
+            select_kubeconfig_from(Some(dir.path()), None, false, true),
+            Some(local)
         );
         // --remote / tunnel requested -> ~/.kube/hanzo-aws.yaml wins
         assert_eq!(
