@@ -777,6 +777,7 @@ enum Arrived {
 /// closed the port the browser was about to return to — Safari's "Can't connect
 /// to the server" while the real code sat in its address bar. No refusal spends
 /// the verifier, so the race simply goes on.
+#[allow(clippy::too_many_arguments)]
 async fn arrive(
     listener: &TcpListener,
     state: &str,
@@ -1760,7 +1761,7 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gone = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
-        assert!(!refresh(&gone, &issued_to("admin-cli", "rt"))
+        assert!(!refresh(&gone, &issued_to("admin-cli", "rt"), None)
             .await
             .unwrap_err()
             .is::<Spent>());

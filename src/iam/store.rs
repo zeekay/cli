@@ -161,8 +161,8 @@ async fn active_token_on(
     vault: FileVault,
     cfg: &mut Config,
     brand: &str,
-) -> Result<Option<(Identity, TokenSet)>> {
     ttl: Option<Ttl>,
+) -> Result<Option<(Identity, TokenSet)>> {
     let brand: &str = &realm(cfg, brand)?;
     let usable = |t: &TokenSet| ttl.is_none() && !expiring(&t.access_token, now_unix());
     let Some((id, tok)) = active_token_in(&vault, cfg, brand)? else {
@@ -3134,6 +3134,10 @@ mod tests {
                                     } else {
                                         "z"
                                     };
+                                    let life = body
+                                        .split('&')
+                                        .find_map(|p| p.strip_prefix("lifetime="))
+                                        .map_or(3600, |n| n.parse().unwrap());
                                     let at = refresh_jwt(
                                         &origin,
                                         &owner,
@@ -3162,10 +3166,6 @@ mod tests {
                         payload.len()
                     );
                     let _ = stream.write_all(resp.as_bytes()).await;
-                                    let life = body
-                                        .split('&')
-                                        .find_map(|p| p.strip_prefix("lifetime="))
-                                        .map_or(3600, |n| n.parse().unwrap());
                 });
             }
         });
@@ -3468,7 +3468,6 @@ mod tests {
         assert_eq!(tok.refresh_token.as_deref(), Some("rt-2"));
         assert!(!expiring(&tok.access_token, now_unix()));
     }
-}
 
     /// `--ttl` is a new token even while the held one is good, IAM is told how long
     /// it lasts, and the next command that needs more renews it to the usual length.
@@ -3498,3 +3497,4 @@ mod tests {
         }
         assert_eq!(state.lock().unwrap().requests, 3);
     }
+}
