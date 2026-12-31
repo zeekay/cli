@@ -313,7 +313,7 @@ enum Commands {
         memory: commands::init::MemoryArgs,
     },
 
-    /// Link this machine, SSH, Git, or a local port onto Hanzo ZT & Fleet (`--contribute` opts into Zen 8 Open Network)
+    /// Link this machine, SSH, Git, or a local port onto Hanzo ZT & Fleet
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Link {
         /// Optional local port or URL to publish over Hanzo ZT (e.g. `3000`, `127.0.0.1:8080`)

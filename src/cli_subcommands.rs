@@ -772,6 +772,7 @@ pub(crate) enum NetworkCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum ContributeCommands {
+    /// Show local contribution policy, Zen 8 Open Network status, and Stake-for-SI preview
     Status {
         /// Display Zen 8 Open Network 48h cohort unlock timeline and Stake-for-SI preview
         #[arg(long)]
@@ -782,6 +783,8 @@ pub(crate) enum ContributeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Enable idle compute contribution with signed ML-DSA-65 consent
+    #[command(alias = "start")]
     Enable {
         #[arg(long = "class", value_name = "CLASS")]
         classes: Vec<String>,
@@ -810,6 +813,8 @@ pub(crate) enum ContributeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Disable local compute contribution and revoke signed consent
+    #[command(alias = "stop")]
     Disable {
         #[arg(long)]
         json: bool,

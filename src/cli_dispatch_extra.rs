@@ -169,7 +169,7 @@ pub(crate) async fn dispatch_contribute(
             )
             .await
         }
-        None if show_status || !parent_zen8_beta => {
+        None if show_status || (!parent_zen8_beta && !parent_consent && !parent_sync) => {
             commands::genesis::contribute_status_with_options(
                 parent_zen8_beta,
                 parent_stake,

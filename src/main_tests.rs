@@ -886,6 +886,8 @@ fn leading_globals_and_compute_vm_and_link_parse() {
         ["hanzo", "link", "git", "--port", "2222", "--install"].as_slice(),
         ["hanzo", "link", "host", "engine", "127.0.0.1:1235"].as_slice(),
         ["hanzo", "link", "dial", "k8s.hanzo", "26443"].as_slice(),
+        ["hanzo", "link", "--contribute"].as_slice(),
+        ["hanzo", "link", "--stake", "1000"].as_slice(),
         ["hanzo", "link", "0"].as_slice(),
     ] {
         assert!(Cli::try_parse_from(bad).is_err(), "{bad:?} should fail");

@@ -790,3 +790,54 @@ async fn link_status_reports_git_zt_proxy_health_and_redacted_ssh_cert_window() 
         assert!(!rendered.contains(cert_b64));
     }
 }
+
+#[test]
+fn hanzo_link_rejects_contribute_flag_and_help_is_pure_zt_link() {
+    use clap::{CommandFactory, Parser};
+
+    // `hanzo link --contribute` and `hanzo link --stake` are strictly decoupled onto `hanzo contribute`.
+    for bad in [
+        ["hanzo", "link", "--contribute"].as_slice(),
+        ["hanzo", "link", "--name", "dgx", "--contribute"].as_slice(),
+        ["hanzo", "link", "--contribute", "--stake", "1000"].as_slice(),
+        ["hanzo", "link", "--stake", "1000"].as_slice(),
+    ] {
+        assert!(
+            crate::Cli::try_parse_from(bad).is_err(),
+            "{bad:?} must be rejected on `hanzo link`"
+        );
+    }
+
+    // `hanzo link --help` must not mention `--contribute` or Zen 8 Open Network.
+    let root = crate::Cli::command();
+    let mut link_cmd = root.find_subcommand("link").expect("link subcommand").clone();
+    let help = link_cmd.render_help().to_string();
+    assert!(
+        !help.contains("--contribute"),
+        "`hanzo link --help` must not advertise --contribute:\n{help}"
+    );
+    assert!(
+        !help.contains("Zen 8"),
+        "`hanzo link --help` must not mention Zen 8:\n{help}"
+    );
+
+    // Top-level `hanzo contribute` owns the entire opt-in and management surface.
+    for good in [
+        ["hanzo", "contribute"].as_slice(),
+        ["hanzo", "contribute", "--consent"].as_slice(),
+        ["hanzo", "contribute", "--consent", "--stake", "1000"].as_slice(),
+        ["hanzo", "contribute", "--zen8-beta", "--consent", "--stake", "1000"].as_slice(),
+        ["hanzo", "contribute", "status"].as_slice(),
+        ["hanzo", "contribute", "enable", "--zen8-beta", "--consent"].as_slice(),
+        ["hanzo", "contribute", "start", "--zen8-beta", "--consent"].as_slice(),
+        ["hanzo", "contribute", "disable"].as_slice(),
+        ["hanzo", "contribute", "stop"].as_slice(),
+        ["hanzo", "contribute", "credits"].as_slice(),
+        ["hanzo", "contribute", "mine", "--once"].as_slice(),
+    ] {
+        assert!(
+            crate::Cli::try_parse_from(good).is_ok(),
+            "{good:?} must parse cleanly as top-level `hanzo contribute`"
+        );
+    }
+}

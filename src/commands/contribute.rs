@@ -2426,4 +2426,54 @@ mod tests {
         assert!(!att.verified);
         assert!(att.detail.contains("unexpected signature_domain"));
     }
+
+    #[test]
+    fn contribute_is_standalone_top_level_and_decoupled_from_link() {
+        // `hanzo link --contribute` is no longer accepted on `link`.
+        assert!(
+            Cli::try_parse_from(["hanzo", "link", "--contribute"]).is_err(),
+            "`hanzo link --contribute` must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["hanzo", "link", "--contribute", "--stake", "1000"]).is_err(),
+            "`hanzo link --contribute --stake` must be rejected"
+        );
+
+        // Standalone top-level `hanzo contribute` owns opt-in, status, enable/start, disable/stop, credits, mine.
+        match Cli::try_parse_from(["hanzo", "contribute", "--consent", "--stake", "250"])
+            .expect("parse `hanzo contribute --consent --stake 250`")
+            .command
+        {
+            Some(Commands::Contribute {
+                consent,
+                stake,
+                command,
+                ..
+            }) => {
+                assert!(consent);
+                assert_eq!(stake, Some(250.0));
+                assert!(command.is_none());
+            }
+            _ => panic!("expected top-level Commands::Contribute"),
+        }
+
+        assert!(matches!(
+            Cli::try_parse_from(["hanzo", "contribute", "start", "--consent"])
+                .expect("parse `hanzo contribute start`")
+                .command,
+            Some(Commands::Contribute {
+                command: Some(ContributeCommands::Enable { consent: true, .. }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hanzo", "contribute", "stop"])
+                .expect("parse `hanzo contribute stop`")
+                .command,
+            Some(Commands::Contribute {
+                command: Some(ContributeCommands::Disable { .. }),
+                ..
+            })
+        ));
+    }
 }

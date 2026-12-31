@@ -753,7 +753,7 @@ pub fn contribute_status_with_options(
         None => {
             println!("  status    {}", "disabled (opt-in required)".dimmed());
             println!(
-                "  hint      run `hanzo link --contribute` or `hanzo contribute enable --zen8-beta --consent`"
+                "  hint      run `hanzo contribute --consent` or `hanzo contribute enable --zen8-beta --consent`"
             );
         }
         Some(p) => {
@@ -899,6 +899,7 @@ pub async fn contribute_enable_with_zen8(
     if sync_remote && !hanzod_synced {
         bail!("--sync requested, but local hanzod refused or is not running (`hanzo host start`)");
     }
+    let device_share_synced = host::sync_device_share_scope(cfg, effective_scope).await;
 
     let stake_mult = stake_amount.map(zen8_stake_multiplier);
 
@@ -908,6 +909,7 @@ pub async fn contribute_enable_with_zen8(
             serde_json::to_string_pretty(&json!({
                 "policy": policy,
                 "hanzod_synced": hanzod_synced,
+                "device_share_synced": device_share_synced,
                 "zen8_beta": {
                     "opt_in": policy.zen8_beta_opt_in,
                     "min_availability_pct": policy.min_availability_pct,
@@ -979,6 +981,7 @@ pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
         )
         .await
         .is_ok();
+    let device_share_synced = host::sync_device_share_scope(cfg, "personal").await;
 
     if json_out {
         println!(
@@ -987,6 +990,7 @@ pub async fn contribute_disable(cfg: &Config, json_out: bool) -> Result<()> {
                 "policy": policy,
                 "drained_mining": drained,
                 "hanzod_synced": hanzod_synced,
+                "device_share_synced": device_share_synced,
             }))?
         );
     } else {
@@ -2293,31 +2297,79 @@ mod tests {
             _ => panic!("unexpected parsed command for flat `hanzo contribute`"),
         }
 
-        // 6. Composable `hanzo link --name dgx --contribute --stake 1000`
-        let cli_link = Cli::try_parse_from([
-            "hanzo",
-            "link",
-            "--name",
-            "dgx",
-            "--contribute",
-            "--stake",
-            "1000",
-        ])
-        .expect("parse link --name --contribute");
-        match cli_link.command {
-            Some(Commands::Link { opts, .. }) => {
-                assert_eq!(opts.name.as_deref(), Some("dgx"));
-                assert!(opts.contribute);
-                assert!(!opts.private);
-                assert_eq!(opts.stake, Some(1000.0));
+        // 6. Direct top-level `hanzo contribute --consent --stake 1000` (without explicit --zen8-beta)
+        let cli_flat_consent =
+            Cli::try_parse_from(["hanzo", "contribute", "--consent", "--stake", "1000"])
+                .expect("parse flat contribute --consent --stake");
+        match cli_flat_consent.command {
+            Some(Commands::Contribute {
+                zen8_beta,
+                stake,
+                consent,
+                command,
+                ..
+            }) => {
+                assert!(!zen8_beta);
+                assert_eq!(stake, Some(1000.0));
+                assert!(consent);
+                assert!(command.is_none());
             }
-            _ => panic!("unexpected parsed command for `hanzo link --contribute`"),
+            _ => panic!("unexpected parsed command for `hanzo contribute --consent --stake`"),
         }
 
-        // 7. Conflicting `hanzo link --contribute --private` fails closed
+        // 7. Top-level `hanzo contribute start` / `hanzo contribute stop` aliases parse cleanly
+        match Cli::try_parse_from([
+            "hanzo",
+            "contribute",
+            "start",
+            "--zen8-beta",
+            "--consent",
+            "--stake",
+            "500",
+        ])
+        .expect("parse `hanzo contribute start`")
+        .command
+        {
+            Some(Commands::Contribute {
+                command:
+                    Some(ContributeCommands::Enable {
+                        zen8_beta,
+                        consent,
+                        stake,
+                        ..
+                    }),
+                ..
+            }) => {
+                assert!(zen8_beta);
+                assert!(consent);
+                assert_eq!(stake, Some(500.0));
+            }
+            _ => panic!("expected ContributeCommands::Enable for `hanzo contribute start`"),
+        }
+        match Cli::try_parse_from(["hanzo", "contribute", "stop", "--json"])
+            .expect("parse `hanzo contribute stop`")
+            .command
+        {
+            Some(Commands::Contribute {
+                command: Some(ContributeCommands::Disable { json }),
+                ..
+            }) => assert!(json),
+            _ => panic!("expected ContributeCommands::Disable for `hanzo contribute stop`"),
+        }
+
+        // 8. `hanzo link --contribute` and `hanzo link --stake` are no longer accepted on `link`
         assert!(
-            Cli::try_parse_from(["hanzo", "link", "--contribute", "--private"]).is_err(),
-            "--contribute and --private must conflict"
+            Cli::try_parse_from(["hanzo", "link", "--contribute"]).is_err(),
+            "`hanzo link --contribute` must be rejected; contribute is its own top-level command"
+        );
+        assert!(
+            Cli::try_parse_from(["hanzo", "link", "--name", "dgx", "--contribute", "--stake", "1000"])
+                .is_err(),
+            "`hanzo link --contribute --stake` must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["hanzo", "link", "--stake", "1000"]).is_err(),
+            "`hanzo link --stake` must be rejected"
         );
     }
 

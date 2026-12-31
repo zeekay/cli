@@ -258,6 +258,44 @@ async fn set_machine_share_scope(seam: &Seam, id: &str, scope: &str) -> bool {
     }
 }
 
+/// Best-effort cloud `/v1/devices/{id}/share` scope sync for a linked machine
+/// (used by `hanzo contribute` to elevate to `"network"` on opt-in or revoke
+/// to `"personal"` on disable). Non-fatal when offline, signed out, unlinked,
+/// or in hermetic test mode.
+pub(crate) async fn sync_device_share_scope(cfg: &Config, scope: &str) -> bool {
+    if crate::commands::lifecycle::client::hermetic_test_mode() || !is_signed_in(cfg) {
+        return false;
+    }
+    let Some(id) = cfg
+        .device
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let mut cfg_copy = cfg.clone();
+    match tokio::time::timeout(Duration::from_secs(3), async {
+        let Ok(seam) = Seam::open(&mut cfg_copy, DEFAULT_BRAND).await else {
+            return false;
+        };
+        set_machine_share_scope(&seam, id, scope).await
+    })
+    .await
+    {
+        Ok(ok) => ok,
+        Err(_) => {
+            tracing::warn!(
+                machine_id = %id,
+                share_scope = %scope,
+                "timed out syncing machine share_scope={scope}"
+            );
+            false
+        }
+    }
+}
+
 /// Best-effort sync of local `hanzod`'s SSE worker so it connects immediately
 /// using the registered `device_id`. Non-fatal when `hanzod` is not running.
 async fn sync_hanzod_worker(url: &str, device_id: &str) -> bool {
@@ -515,7 +553,6 @@ pub struct HostLinkOpts {
     pub zap: Option<String>,
     pub share_providers: bool,
     pub private: bool,
-    pub contribute: bool,
     pub once: bool,
     pub json: bool,
 }
@@ -524,8 +561,6 @@ impl HostLinkOpts {
     pub(crate) fn requested_share_scope(&self) -> &'static str {
         if self.private {
             "personal"
-        } else if self.contribute {
-            "network"
         } else {
             "org"
         }
@@ -567,7 +602,6 @@ pub async fn link(cfg: &mut Config, opts: HostLinkOpts) -> Result<Option<Heartbe
                 "providers": providers,
                 "rotated_key": rotated,
                 "share_scope": share_scope,
-                "contribute": opts.contribute,
                 "hanzod_worker_synced": worker_synced,
             }))?
         );
