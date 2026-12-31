@@ -417,14 +417,14 @@ fn local_bin() -> Result<PathBuf> {
 async fn install(dest: &std::path::Path) -> Result<PathBuf> {
     let platform = platform(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
         anyhow!(
-            "no zt build for {}-{}. Get one from https://github.com/hanzozt/zt/releases \
-             and put it on PATH",
+            "no zt build for {}-{}. Get one from https://hanzo.sh/releases/hanzozt/zt \
+             (or build from git@git.hanzo.zt:hanzozt/zt.git) and put it on PATH",
             std::env::consts::OS,
             std::env::consts::ARCH
         )
     })?;
     let asset = format!("zt-{platform}.tar.gz");
-    let url = format!("https://github.com/hanzozt/zt/releases/download/v{VERSION}/{asset}");
+    let url = format!("https://hanzo.sh/releases/hanzozt/zt/v{VERSION}/{asset}");
     eprintln!(
         "installing zt v{VERSION} ({platform}) → {} …",
         dest.display()

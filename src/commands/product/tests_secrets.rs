@@ -62,7 +62,7 @@ fn a_failed_resource_is_rendered_not_refused() {
         "id": "sess_39509ae3f553c09110030c113eda4382",
         "kind": "coding",
         "status": "error",
-        "error": "coding: clone: exit 128: fatal: unable to access 'https://github.com/hanzo-inc/cloud.git/'",
+        "error": "coding: clone: exit 128: fatal: unable to access 'https://factory.hanzo.ai/hanzo-inc/cloud.git/'",
         "events": [{"kind": "message", "content": "the prompt"}],
     });
     assert!(envelope_error(&run).is_none());

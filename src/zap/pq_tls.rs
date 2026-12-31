@@ -258,6 +258,7 @@ impl MlDsaAlg {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum MlDsaPublicKey {
     Dsa44(ml_dsa_44::PublicKey),
     Dsa65(ml_dsa_65::PublicKey),
@@ -331,6 +332,7 @@ impl MlDsaPublicKey {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum MlDsaPrivateKey {
     Dsa44(ml_dsa_44::PrivateKey),
     Dsa65(ml_dsa_65::PrivateKey),

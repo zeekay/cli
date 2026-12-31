@@ -260,8 +260,9 @@ fn here() -> Result<PathBuf> {
         .to_path_buf())
 }
 
-/// Where the releases are.
-const RELEASES: &str = "https://github.com";
+/// Factory-native git/releases fallback when the primary static mirror (`https://hanzo.sh/releases`)
+/// does not yet publish a tool's release tag.
+const RELEASES: &str = "https://factory.hanzo.ai";
 
 /// One of Hanzo's native tools, as hanzo.sh's table names it.
 #[derive(Debug, PartialEq)]
@@ -423,8 +424,8 @@ const MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const MAX_GITHUB_CANDIDATE_PROBES: usize = 15;
-const MAX_GITHUB_RUST_V_PROBES: usize = 5;
+const MAX_CANDIDATE_TAG_PROBES: usize = 15;
+const MAX_RUST_V_TAG_PROBES: usize = 5;
 
 /// Options controlling `hanzo upgrade`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -438,14 +439,14 @@ pub struct Options {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReleaseSource {
     Factory,
-    GitHub,
+    FactoryGit,
 }
 
 impl ReleaseSource {
     fn as_str(self) -> &'static str {
         match self {
             ReleaseSource::Factory => "factory",
-            ReleaseSource::GitHub => "github",
+            ReleaseSource::FactoryGit => "factory-git",
         }
     }
 }
@@ -541,7 +542,7 @@ enum FetchOutcome {
 }
 
 /// Validate and resolve `--release-url` / `HANZO_RELEASE_BASE_URL`.
-/// Returns `Ok(None)` when set to `"none"` (skip Factory channel, use GitHub directly).
+/// Returns `Ok(None)` when set to `"none"` (skip static `hanzo.sh/releases` mirror, query Factory git directly).
 pub fn resolve_release_url(raw: Option<&str>) -> Result<Option<String>> {
     let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(Some(DEFAULT_RELEASE_BASE_URL.to_string()));
@@ -696,7 +697,7 @@ fn parse_sha256sums(body: &str, asset: &str) -> Option<String> {
     None
 }
 
-fn parse_github_refs_tags(body: &[u8]) -> Vec<String> {
+fn parse_git_refs_tags(body: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(body);
     let mut tags = Vec::new();
     for segment in text.split(['\0', '\n']) {
@@ -721,15 +722,15 @@ fn parse_github_refs_tags(body: &[u8]) -> Vec<String> {
     tags
 }
 
-fn github_candidate_tags(sorted_tags: &[String]) -> Vec<String> {
+fn git_candidate_tags(sorted_tags: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    for tag in sorted_tags.iter().take(MAX_GITHUB_CANDIDATE_PROBES) {
+    for tag in sorted_tags.iter().take(MAX_CANDIDATE_TAG_PROBES) {
         out.push(tag.clone());
     }
     for tag in sorted_tags
         .iter()
         .filter(|t| t.starts_with("rust-v"))
-        .take(MAX_GITHUB_RUST_V_PROBES)
+        .take(MAX_RUST_V_TAG_PROBES)
     {
         if !out.contains(tag) {
             out.push(tag.clone());
@@ -738,8 +739,8 @@ fn github_candidate_tags(sorted_tags: &[String]) -> Vec<String> {
     out
 }
 
-fn github_token() -> Option<String> {
-    ["HANZO_INSTALL_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+fn factory_install_token() -> Option<String> {
+    ["HANZO_INSTALL_TOKEN", "HANZO_API_TOKEN"]
         .into_iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
 }
@@ -860,70 +861,30 @@ async fn fetch_factory_asset_sum(
     parse_sha256sums(&body, asset)
 }
 
-fn github_release_json_has_asset(json: &serde_json::Value, asset: &str) -> bool {
-    let Some(assets) = json.get("assets").and_then(serde_json::Value::as_array) else {
-        return false;
-    };
-    let sum_name = format!("{asset}.sha256");
-    let has_asset = assets
-        .iter()
-        .any(|a| a.get("name").and_then(serde_json::Value::as_str) == Some(asset));
-    let has_sum = assets
-        .iter()
-        .any(|a| a.get("name").and_then(serde_json::Value::as_str) == Some(sum_name.as_str()));
-    has_asset && has_sum
-}
-
-async fn github_tag_has_asset(
+async fn factory_git_tag_has_asset(
     client: &reqwest::Client,
-    github_base: &str,
+    factory_git_base: &str,
     repo: &str,
     tag: &str,
     asset: &str,
     token: Option<&str>,
 ) -> bool {
-    let base = github_base.trim_end_matches('/');
-    if let Some(tok) = token.filter(|t| !t.is_empty() && base == RELEASES) {
-        let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
-        if let Ok(resp) = client
-            .get(&api_url)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "hanzo-cli")
-            .bearer_auth(tok)
-            .timeout(METADATA_TIMEOUT)
-            .send()
-            .await
-        {
-            let status = resp.status();
-            if status.is_success() {
-                return resp
-                    .json::<serde_json::Value>()
-                    .await
-                    .is_ok_and(|json| github_release_json_has_asset(&json, asset));
-            }
-            if !matches!(status.as_u16(), 401 | 403) {
-                return false;
-            }
-        } else {
-            return false;
-        }
-    }
+    let base = factory_git_base.trim_end_matches('/');
     let sum_url = format!("{base}/{repo}/releases/download/{tag}/{asset}.sha256");
     let asset_url = format!("{base}/{repo}/releases/download/{tag}/{asset}");
     let head_ok = |u: String| async move {
-        client
-            .head(&u)
-            .timeout(METADATA_TIMEOUT)
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
+        let mut req = client.head(&u).timeout(METADATA_TIMEOUT);
+        if let Some(tok) = token.filter(|t| !t.is_empty() && base == RELEASES) {
+            req = req.bearer_auth(tok);
+        }
+        req.send().await.is_ok_and(|r| r.status().is_success())
     };
     head_ok(sum_url).await && head_ok(asset_url).await
 }
 
-async fn github_latest_tag(
+async fn factory_git_latest_tag(
     client: &reqwest::Client,
-    github_base: &str,
+    factory_git_base: &str,
     repo: &str,
     asset: Option<&str>,
     token: Option<&str>,
@@ -931,7 +892,7 @@ async fn github_latest_tag(
     if !is_safe_repo(repo) {
         return None;
     }
-    let base = github_base.trim_end_matches('/');
+    let base = factory_git_base.trim_end_matches('/');
     let url = format!("{base}/{repo}.git/info/refs?service=git-upload-pack");
     let send_refs = |tok: Option<&str>| {
         let mut req = client.get(&url).timeout(METADATA_TIMEOUT);
@@ -950,15 +911,15 @@ async fn github_latest_tag(
         Err(_) => return None,
     };
     let bytes = resp.bytes().await.ok()?;
-    let sorted = parse_github_refs_tags(&bytes);
+    let sorted = parse_git_refs_tags(&bytes);
     if sorted.is_empty() {
         return None;
     }
     let Some(asset) = asset else {
         return sorted.into_iter().next();
     };
-    for candidate in github_candidate_tags(&sorted) {
-        if github_tag_has_asset(client, base, repo, &candidate, asset, active_token).await {
+    for candidate in git_candidate_tags(&sorted) {
+        if factory_git_tag_has_asset(client, base, repo, &candidate, asset, active_token).await {
             return Some(candidate);
         }
     }
@@ -968,7 +929,7 @@ async fn github_latest_tag(
 async fn resolve_latest_release(
     client: &reqwest::Client,
     factory_base: Option<&str>,
-    github_base: &str,
+    factory_git_base: &str,
     repo: &str,
     asset: Option<&str>,
     token: Option<&str>,
@@ -981,11 +942,11 @@ async fn resolve_latest_release(
             });
         }
     }
-    github_latest_tag(client, github_base, repo, asset, token)
+    factory_git_latest_tag(client, factory_git_base, repo, asset, token)
         .await
         .map(|tag| LatestRelease {
             tag,
-            source: ReleaseSource::GitHub,
+            source: ReleaseSource::FactoryGit,
         })
 }
 
@@ -1055,7 +1016,7 @@ async fn audit_dir(
     dir: &Path,
     targets: &[AuditTarget],
     factory_base: Option<&str>,
-    github_base: &str,
+    factory_git_base: &str,
     platform: Option<&str>,
     token: Option<&str>,
 ) -> Vec<AuditRow> {
@@ -1064,7 +1025,7 @@ async fn audit_dir(
         let client = client.clone();
         let dir = dir.to_path_buf();
         let factory_base = factory_base.map(str::to_string);
-        let github_base = github_base.to_string();
+        let factory_git_base = factory_git_base.to_string();
         let platform = platform.map(str::to_string);
         let token = token.map(str::to_string);
         set.spawn(async move {
@@ -1081,7 +1042,7 @@ async fn audit_dir(
             let latest = resolve_latest_release(
                 &client,
                 factory_base.as_deref(),
-                &github_base,
+                &factory_git_base,
                 &target.repo,
                 asset.as_deref(),
                 token.as_deref(),
@@ -1486,13 +1447,13 @@ struct FetchOptions<'a> {
     token: Option<&'a str>,
 }
 
-/// Resolve `tool`'s latest release (Factory-native channel first, GitHub fallback),
+/// Resolve `tool`'s latest release (Factory-native static mirror first, Factory git fallback),
 /// enforce fail-closed anti-downgrade & up-to-date guards, verify SHA-256, unpack, and install.
 #[cfg_attr(not(windows), allow(dead_code))]
 async fn fetch_release(
     client: &reqwest::Client,
     factory_base: Option<&str>,
-    github_base: &str,
+    factory_git_base: &str,
     tool: &Native,
     platform: &str,
     dir: &Path,
@@ -1526,14 +1487,15 @@ async fn fetch_release(
     let (tag, source, tarball_url, want) = match resolved {
         Some(item) => item,
         None => {
-            let tag = github_latest_tag(client, github_base, &tool.repo, Some(&asset), token)
-                .await
-                .with_context(|| {
-                    format!("no stable release of {} has a build for {platform}", tool.repo)
-                })?;
+            let tag =
+                factory_git_latest_tag(client, factory_git_base, &tool.repo, Some(&asset), token)
+                    .await
+                    .with_context(|| {
+                        format!("no stable release of {} has a build for {platform}", tool.repo)
+                    })?;
             let url = format!(
                 "{}/{}/releases/download/{tag}/{asset}",
-                github_base.trim_end_matches('/'),
+                factory_git_base.trim_end_matches('/'),
                 tool.repo
             );
             let sum_bytes = client
@@ -1554,7 +1516,7 @@ async fn fetch_release(
             if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
                 bail!("{asset}.sha256 is not a SHA-256 digest");
             }
-            (tag, ReleaseSource::GitHub, url, want)
+            (tag, ReleaseSource::FactoryGit, url, want)
         }
     };
 
@@ -1681,7 +1643,7 @@ pub async fn run(names: Vec<String>, options: Options) -> Result<()> {
         let targets = audit_targets(&names)?;
         let dir = here()?;
         let client = release_http_client()?;
-        let token = github_token();
+        let token = factory_install_token();
         let rows = audit_dir(
             &client,
             &dir,
@@ -1742,7 +1704,7 @@ pub async fn run(names: Vec<String>, options: Options) -> Result<()> {
             );
         }
         if cfg!(windows) {
-            let token = github_token();
+            let token = factory_install_token();
             for tool in native
                 .iter()
                 .filter_map(|n| tools.iter().find(|t| &t.name == n))
@@ -2066,7 +2028,7 @@ mod tests {
         assert!(e.contains("could not read the tool table"), "{e}");
     }
 
-    /// A release server of one asset: the tarball and its `.sha256`, as GitHub serves them.
+    /// A release server of one asset: the tarball and its `.sha256`, as Factory serves them.
     async fn serve(files: Vec<(String, Vec<u8>)>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2248,7 +2210,7 @@ unavailable_rows() {
     cat <<'ROWS'
 desktop|no standalone desktop release is published yet
 engine|the engine is built into hanzod; install hanzod
-bot|source is public at github.com/hanzoai/bot; its current release has no prebuilt binaries
+bot|source is at git@git.hanzo.zt:hanzoai/bot.git; its current release has no prebuilt binaries
 ROWS
 }
 ";
@@ -2433,7 +2395,7 @@ ROWS
 
         let refs = b"001e# service=git-upload-pack\n0000003faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/v1.0.0\0multi_ack\n003fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/tags/v1.2.0\n003fcccccccccccccccccccccccccccccccccccccccc refs/tags/v1.2.0^{}\n003fdddddddddddddddddddddddddddddddddddddddd refs/tags/rust-v0.9.0\n003feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee refs/tags/v1.2.0-rc.1\n";
         assert_eq!(
-            parse_github_refs_tags(refs),
+            parse_git_refs_tags(refs),
             vec!["v1.2.0", "v1.0.0", "rust-v0.9.0"]
         );
     }
@@ -2514,7 +2476,7 @@ ROWS
     }
 
     #[test]
-    fn tar_root_entry_and_github_json_asset_checks_are_strict() {
+    fn tar_root_entry_checks_are_strict() {
         assert!(is_root_tar_entry(Path::new("hanzo.exe"), "hanzo.exe"));
         assert!(is_root_tar_entry(Path::new("./hanzo.exe"), "hanzo.exe"));
         assert!(!is_root_tar_entry(
@@ -2522,30 +2484,11 @@ ROWS
             "hanzo.exe"
         ));
         assert!(!is_root_tar_entry(Path::new("../hanzo.exe"), "hanzo.exe"));
-
-        let ok_json = serde_json::json!({
-            "assets": [
-                {"name": "hanzo-linux-amd64.tar.gz"},
-                {"name": "hanzo-linux-amd64.tar.gz.sha256"}
-            ]
-        });
-        assert!(github_release_json_has_asset(
-            &ok_json,
-            "hanzo-linux-amd64.tar.gz"
-        ));
-        let spoof_json = serde_json::json!({
-            "body": "mentions \"hanzo-linux-amd64.tar.gz\" and \"hanzo-linux-amd64.tar.gz.sha256\"",
-            "assets": [{"name": "hanzo-linux-amd64.tar.gz"}]
-        });
-        assert!(!github_release_json_has_asset(
-            &spoof_json,
-            "hanzo-linux-amd64.tar.gz"
-        ));
         assert!(audit_targets(&names(&["dev"])).is_ok());
     }
 
     #[tokio::test]
-    async fn audit_check_reports_factory_github_fallback_and_zero_mutations() {
+    async fn audit_check_reports_factory_git_fallback_and_zero_mutations() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2568,11 +2511,11 @@ ROWS
             ("/hanzoai/gen/latest.txt".into(), b"v0.4.0\n".to_vec()),
         ])
         .await;
-        let gh_refs = b"003fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/tags/rust-v1.1.24\n";
-        let github = serve(vec![
+        let git_refs = b"003fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/tags/rust-v1.1.24\n";
+        let factory_git = serve(vec![
             (
                 "/hanzoai/mcp.git/info/refs?service=git-upload-pack".into(),
-                gh_refs.to_vec(),
+                git_refs.to_vec(),
             ),
             (
                 "/hanzoai/mcp/releases/download/rust-v1.1.24/hanzo-mcp-linux-amd64.tar.gz.sha256"
@@ -2599,7 +2542,7 @@ ROWS
             dir.path(),
             &targets,
             Some(&factory),
-            &github,
+            &factory_git,
             Some("linux-amd64"),
             None,
         )
@@ -2657,7 +2600,7 @@ ROWS
                 tool: "hanzo-mcp".into(),
                 installed: Some("1.1.23".into()),
                 latest: Some("rust-v1.1.24".into()),
-                source: Some(ReleaseSource::GitHub),
+                source: Some(ReleaseSource::FactoryGit),
                 status: AuditStatus::UpgradeAvailable,
             }
         );
@@ -2669,11 +2612,11 @@ ROWS
         assert!(rendered.contains("local-newer"), "{rendered}");
         assert!(rendered.contains("not-installed"), "{rendered}");
         assert!(rendered.contains("factory"), "{rendered}");
-        assert!(rendered.contains("github"), "{rendered}");
+        assert!(rendered.contains("factory-git"), "{rendered}");
     }
 
     #[tokio::test]
-    async fn fetch_release_prefers_factory_respects_antidowngrade_and_falls_back_to_github() {
+    async fn fetch_release_prefers_factory_respects_antidowngrade_and_falls_back_to_factory_git() {
         use sha2::{Digest, Sha256};
         use std::os::unix::fs::PermissionsExt;
 
@@ -2699,25 +2642,25 @@ ROWS
             (format!("/hanzoai/cli/v1.2.3/{asset}"), tgz.clone()),
         ])
         .await;
-        let github_refs = b"003faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/v1.2.4\n";
-        let body_gh = b"#!/bin/sh\necho 'hanzo 1.2.4'\n";
-        let tgz_gh = tarball("hanzo.exe", body_gh);
-        let sum_gh: String = Sha256::digest(&tgz_gh)
+        let git_refs = b"003faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/v1.2.4\n";
+        let body_git = b"#!/bin/sh\necho 'hanzo 1.2.4'\n";
+        let tgz_git = tarball("hanzo.exe", body_git);
+        let sum_git: String = Sha256::digest(&tgz_git)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let github = serve(vec![
+        let factory_git = serve(vec![
             (
                 "/hanzoai/cli.git/info/refs?service=git-upload-pack".into(),
-                github_refs.to_vec(),
+                git_refs.to_vec(),
             ),
             (
                 format!("/hanzoai/cli/releases/download/v1.2.4/{asset}.sha256"),
-                format!("{sum_gh}  {asset}\n").into_bytes(),
+                format!("{sum_git}  {asset}\n").into_bytes(),
             ),
             (
                 format!("/hanzoai/cli/releases/download/v1.2.4/{asset}"),
-                tgz_gh,
+                tgz_git,
             ),
         ])
         .await;
@@ -2734,7 +2677,7 @@ ROWS
         let kept = fetch_release(
             &client,
             Some(&factory),
-            &github,
+            &factory_git,
             &tool,
             "windows-amd64",
             dir.path(),
@@ -2761,7 +2704,7 @@ ROWS
         let installed = fetch_release(
             &client,
             Some(&factory),
-            &github,
+            &factory_git,
             &tool,
             "windows-amd64",
             dir.path(),
@@ -2786,7 +2729,7 @@ ROWS
         let up_to_date = fetch_release(
             &client,
             Some(&factory),
-            &github,
+            &factory_git,
             &tool,
             "windows-amd64",
             dir.path(),
@@ -2811,7 +2754,7 @@ ROWS
         let forced = fetch_release(
             &client,
             Some(&factory),
-            &github,
+            &factory_git,
             &tool,
             "windows-amd64",
             dir.path(),
@@ -2832,11 +2775,11 @@ ROWS
             }
         );
 
-        // 5. factory_base = None falls back directly to GitHub tags/releases.
-        let gh_installed = fetch_release(
+        // 5. factory_base = None falls back directly to Factory git tags/releases.
+        let git_installed = fetch_release(
             &client,
             None,
-            &github,
+            &factory_git,
             &tool,
             "windows-amd64",
             dir.path(),
@@ -2849,11 +2792,11 @@ ROWS
         .await
         .unwrap();
         assert_eq!(
-            gh_installed,
+            git_installed,
             FetchOutcome::Installed {
                 path: target,
                 tag: "v1.2.4".into(),
-                source: ReleaseSource::GitHub,
+                source: ReleaseSource::FactoryGit,
             }
         );
     }

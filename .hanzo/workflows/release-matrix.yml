@@ -375,11 +375,8 @@ jobs:
       # v1.9.15 and v1.9.16 all failed exactly here, which is why users are
       # still on v1.9.12.
       #
-      # GH_PAT is an org secret at git.hanzo.ai/hanzoai (repo-level secrets are
-      # empty; org secrets inherit) — the same one cloud publishes with. BUILD
-      # happens on Hanzo Git; DISTRIBUTION stays on GitHub Releases because
-      # hanzo.sh downloads from github.com/hanzoai/cli releases.
-      # Crossing that boundary is the one thing this step needs a credential for.
+      # Primary distribution is Factory-native via `hanzo.sh/releases` (S3
+      # mirror) and Hanzo Factory releases (`git.hanzo.ai`).
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -835,8 +832,8 @@ jobs:
   # disagree, and the formula's own `v#{version}` urls make a release ONE version
   # line and four checksums.
   #
-  # It writes github.com/hanzoai/homebrew-tap, the copy `brew tap` clones, and
-  # reads the sidecars over https from github Releases, where distribution lives.
+  # It writes Hanzo Factory's `hanzoai/homebrew-tap` and reads the `.sha256`
+  # sidecars from `https://hanzo.sh/releases` (falling back to Hanzo Factory).
   tap:
     name: homebrew tap
     needs: release
@@ -845,25 +842,25 @@ jobs:
     steps:
       - name: Point the formula at this release
         if: startsWith(github.ref, 'refs/tags/v')
-        # `brew install hanzoai/tap/hanzo` reads github.com/hanzoai/homebrew-tap,
-        # so that is the repository this writes. It wrote the Hanzo Git copy with
-        # github.token, which is minted per run for THIS repository and cannot
-        # write another; the formula stopped at 1.9.57 while releases reached
-        # 8.5.158, and brew kept installing 1.9.57. GH_PAT is the credential the
-        # build job already uploads release assets to github.com with.
+        # Pushes the bumped formula to Hanzo Factory's `hanzoai/homebrew-tap`
+        # and reads `.sha256` sidecars from `hanzo.sh/releases` (falling back to
+        # the Factory release URL).
         env:
-          TOKEN: ${{ secrets.GH_PAT }}
+          TOKEN: ${{ secrets.FACTORY_TOKEN || secrets.GH_PAT || github.token }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          FACTORY_SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
           case "$GITHUB_REF" in refs/tags/v*) ;; *) echo "::error::only a v* tag publishes, not $GITHUB_REF"; exit 1 ;; esac
           export PATH=/bin:/usr/bin
           HOME="$(mktemp -d)"; export HOME
           unset XDG_CONFIG_HOME
-          [ -n "${TOKEN:-}" ] || { echo "::error::the tap bump pushes github.com/hanzoai/homebrew-tap and needs GH_PAT"; exit 1; }
+          [ -n "${TOKEN:-}" ] || { echo "::error::the tap bump pushes hanzoai/homebrew-tap on Hanzo Factory and needs a push token"; exit 1; }
           v="${TAG#v}"
-          tap_url="https://github.com/hanzoai/homebrew-tap"
+          factory_url="${FACTORY_SERVER_URL:-https://git.hanzo.ai}"
+          factory_url="${factory_url%/}"
+          tap_url="${factory_url}/hanzoai/homebrew-tap"
           auth="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
           # Retrying is safe: a failed clone leaves nothing, and pushing the same
           # commit again changes nothing. Outages only, never a refusal.
@@ -875,13 +872,13 @@ jobs:
           test -f "$f"
 
           sed -i "s/^  version \".*\"$/  version \"$v\"/" "$f"
-          # A release's download URLs answer 504 for a few minutes after it leaves
-          # draft (v8.5.919: published 08:11:04, 504 until ~08:14:30), and this job
-          # starts the moment it does. Retrying through that window is the fix;
-          # failing on the first 504 left the formula a release behind.
           for t in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
-            sha="$(curl -q -fsSL --retry 40 --retry-delay 15 --retry-all-errors --retry-connrefused --connect-timeout 20 \
-              "https://github.com/$REPO/releases/download/$TAG/hanzo-$t.tar.gz.sha256" | cut -d' ' -f1)"
+            sha="$(curl -q -fsSL --retry 20 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 \
+              "https://hanzo.sh/releases/$REPO/$TAG/hanzo-$t.tar.gz.sha256" 2>/dev/null | cut -d' ' -f1 || true)"
+            if [ "${#sha}" -ne 64 ]; then
+              sha="$(curl -q -fsSL --retry 20 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 \
+                "${factory_url}/$REPO/releases/download/$TAG/hanzo-$t.tar.gz.sha256" | cut -d' ' -f1)"
+            fi
             [ ${#sha} -eq 64 ] || { echo "::error::no sha256 sidecar for hanzo-$t at $TAG"; exit 1; }
             # Anchored on the asset name, so each checksum lands under its own url.
             perl -0pi -e "s{(hanzo-$t\.tar\.gz\"\s+sha256 \")[0-9a-f]{64}}{\${1}$sha}" "$f"

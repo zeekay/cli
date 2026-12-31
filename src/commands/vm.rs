@@ -366,7 +366,7 @@ async fn install() -> Result<PathBuf> {
         )
     })?;
     let asset = format!("hanzo-vm-v{VM_VERSION}-{platform}.tar.gz");
-    let url = format!("https://github.com/hanzoai/vm/releases/download/v{VM_VERSION}/{asset}");
+    let url = format!("https://hanzo.sh/releases/hanzoai/vm/v{VM_VERSION}/{asset}");
     eprintln!("installing hanzo-vm v{VM_VERSION} ({platform}) → ~/.local/bin/hanzo-vm …");
 
     let http = hanzo_client::shared_http_client();

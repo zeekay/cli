@@ -56,6 +56,34 @@ pub const ALLOWED_RLVR_DOMAINS: &[&str] = &["math", "code", "tool", "reasoning"]
 /// Environment variable used strictly to pass contributor auth to `hanzod public-rlvr`.
 pub const HANZO_RLVR_TOKEN_ENV: &str = "HANZO_RLVR_TOKEN";
 
+/// Environment variable carrying the trusted base64-encoded FIPS 204 ML-DSA-65
+/// verifying key that anchors `GET /v1/rlvr/credits` attestations.
+pub const HANZO_RLVR_LEDGER_PUBKEY_ENV: &str = "HANZO_RLVR_LEDGER_PUBKEY";
+
+/// Optional compiled-in canonical Hanzo production RLVR ledger verifying key (base64).
+/// Remains `None` until the production ML-DSA-65 verifying key is published and pinned;
+/// without an explicit `--ledger-pubkey` or `HANZO_RLVR_LEDGER_PUBKEY`, verification
+/// fails closed so self-attested response keys can never be trusted.
+pub const CANONICAL_RLVR_LEDGER_PUBKEY_B64: Option<&str> = None;
+
+/// Resolves the trusted ML-DSA-65 ledger verifying key anchor from an explicit CLI
+/// flag, `HANZO_RLVR_LEDGER_PUBKEY`, or the compiled-in canonical key.
+pub fn resolve_trusted_ledger_pubkey(explicit: Option<&str>) -> Option<String> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(raw.to_string());
+    }
+    if let Ok(env_val) = std::env::var(HANZO_RLVR_LEDGER_PUBKEY_ENV) {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    CANONICAL_RLVR_LEDGER_PUBKEY_B64
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Hard upper bound on local `~/.hanzo/contribute/policy.json` file size.
 const MAX_POLICY_BYTES: usize = 256 * 1024;
 
@@ -260,6 +288,7 @@ pub struct LocalContributePolicy {
 pub struct CreditsOptions {
     pub epoch: Option<u64>,
     pub recipient: Option<String>,
+    pub ledger_pubkey: Option<String>,
     pub proof: bool,
     pub json: bool,
 }
@@ -327,6 +356,39 @@ pub fn validate_evm_address(raw: &str, flag_name: &str) -> Result<String> {
         bail!("{flag_name} cannot be the zero address (0x0000000000000000000000000000000000000000)");
     }
     Ok(format!("0x{}", hex_part.to_ascii_lowercase()))
+}
+
+/// Validates an RLVR model identifier against `^[A-Za-z0-9._/-]{1,128}$`,
+/// rejecting leading `-` (CLI flag injection), `..`, whitespace, and control chars.
+pub fn validate_model_id(raw: &str) -> Result<String> {
+    if raw.is_empty() {
+        bail!("--model-id cannot be empty");
+    }
+    if raw
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        bail!("--model-id must not contain whitespace or control characters (got {raw:?})");
+    }
+    if raw.len() > 128 {
+        bail!(
+            "--model-id exceeds maximum length of 128 characters (got {} bytes)",
+            raw.len()
+        );
+    }
+    if raw.starts_with('-') {
+        bail!("--model-id must not start with `-` (got {raw:?})");
+    }
+    if raw.contains("..") {
+        bail!("--model-id must not contain `..` (got {raw:?})");
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        bail!("--model-id must match ^[A-Za-z0-9._/-]{{1,128}}$ (got {raw:?})");
+    }
+    Ok(raw.to_string())
 }
 
 /// Validates a pinned 64-hex SHA-256 checkpoint digest.
@@ -558,8 +620,28 @@ pub fn canonical_credit_payload(out: &RlvrCreditsResponse) -> Vec<u8> {
     buf
 }
 
-/// Verifies the FIPS 204 ML-DSA-65 ledger attestation signature on `RlvrCreditsResponse`.
-pub fn verify_credit_attestation(credits: &RlvrCreditsResponse) -> LedgerAttestationStatus {
+/// Constant-time byte-slice equality check for comparing verifying keys.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Verifies the FIPS 204 ML-DSA-65 ledger attestation signature on `RlvrCreditsResponse`
+/// against a trusted verifying key anchor (`expected_pubkey_b64`).
+///
+/// Fail-closed: if no trusted verifying key anchor is provided, or if the response's
+/// `ledger_public_key_b64` does not match the anchored verifying key byte-for-byte,
+/// verification ALWAYS fails (`verified: false`) so an untrusted server cannot self-attest.
+pub fn verify_credit_attestation(
+    credits: &RlvrCreditsResponse,
+    expected_pubkey_b64: Option<&str>,
+) -> LedgerAttestationStatus {
     let alg = credits.signature_alg.trim().to_string();
     let raw_domain = credits.signature_domain.trim();
     if !raw_domain.is_empty() && raw_domain != CREDIT_ATTESTATION_DOMAIN {
@@ -598,6 +680,43 @@ pub fn verify_credit_attestation(credits: &RlvrCreditsResponse) -> LedgerAttesta
         };
     }
 
+    let Some(anchor_b64) = expected_pubkey_b64.map(str::trim).filter(|s| !s.is_empty()) else {
+        return LedgerAttestationStatus {
+            verified: false,
+            algorithm: alg,
+            domain,
+            detail: format!(
+                "UNANCHORED / UNVERIFIED: trusted ML-DSA-65 ledger verifying key anchor required (pass `--ledger-pubkey <BASE64>` or set `{HANZO_RLVR_LEDGER_PUBKEY_ENV}`)"
+            ),
+        };
+    };
+
+    let expected_raw = match B64.decode(anchor_b64) {
+        Ok(b) => b,
+        Err(e) => {
+            return LedgerAttestationStatus {
+                verified: false,
+                algorithm: alg,
+                domain,
+                detail: format!("invalid trusted --ledger-pubkey base64: {e}"),
+            };
+        }
+    };
+    let expected_pk_enc = match EncodedVerifyingKey::<MlDsa65>::try_from(expected_raw.as_slice()) {
+        Ok(k) => k,
+        Err(_) => {
+            return LedgerAttestationStatus {
+                verified: false,
+                algorithm: alg,
+                domain,
+                detail: format!(
+                    "invalid trusted ML-DSA-65 public key length ({} bytes)",
+                    expected_raw.len()
+                ),
+            };
+        }
+    };
+
     let pub_raw = match B64.decode(credits.ledger_public_key_b64.trim()) {
         Ok(b) => b,
         Err(e) => {
@@ -609,6 +728,15 @@ pub fn verify_credit_attestation(credits: &RlvrCreditsResponse) -> LedgerAttesta
             };
         }
     };
+    if !ct_eq(&pub_raw, &expected_raw) {
+        return LedgerAttestationStatus {
+            verified: false,
+            algorithm: alg,
+            domain,
+            detail: "UNTRUSTED ledger public key: response ledger_public_key_b64 does not match trusted --ledger-pubkey anchor".to_string(),
+        };
+    }
+
     let sig_raw = match B64.decode(credits.ledger_signature_b64.trim()) {
         Ok(b) => b,
         Err(e) => {
@@ -617,18 +745,6 @@ pub fn verify_credit_attestation(credits: &RlvrCreditsResponse) -> LedgerAttesta
                 algorithm: alg,
                 domain,
                 detail: format!("invalid ledger_signature_b64: {e}"),
-            };
-        }
-    };
-
-    let pk_enc = match EncodedVerifyingKey::<MlDsa65>::try_from(pub_raw.as_slice()) {
-        Ok(k) => k,
-        Err(_) => {
-            return LedgerAttestationStatus {
-                verified: false,
-                algorithm: alg,
-                domain,
-                detail: format!("invalid ML-DSA-65 public key length ({} bytes)", pub_raw.len()),
             };
         }
     };
@@ -644,7 +760,7 @@ pub fn verify_credit_attestation(credits: &RlvrCreditsResponse) -> LedgerAttesta
         }
     };
 
-    let vk = VerifyingKey::<MlDsa65>::decode(&pk_enc);
+    let vk = VerifyingKey::<MlDsa65>::decode(&expected_pk_enc);
     let Some(sig) = Signature::<MlDsa65>::decode(&sig_enc) else {
         return LedgerAttestationStatus {
             verified: false,
@@ -660,7 +776,7 @@ pub fn verify_credit_attestation(credits: &RlvrCreditsResponse) -> LedgerAttesta
             verified: true,
             algorithm: alg,
             domain,
-            detail: "verified (FIPS 204 ML-DSA-65)".to_string(),
+            detail: "verified (FIPS 204 ML-DSA-65) [anchored]".to_string(),
         }
     } else {
         LedgerAttestationStatus {
@@ -758,7 +874,29 @@ fn hex_encode_lower(bytes: &[u8]) -> String {
 
 /// Builds exact `PoAIMerkleDistributorV1.claim(epochId, recipient, amountWei, proof[])`
 /// ABI-encoded calldata and structured parameters from an `RlvrEpochProofResponse`.
-pub fn build_claim_calldata(proof: &RlvrEpochProofResponse) -> Result<PoAiClaimCalldata> {
+///
+/// Validates both `proof.contract_placeholder` and `proof.recipient_address` as strict
+/// non-zero 20-byte EVM addresses, and when `expected_settlement_contract` (e.g. from
+/// `status.verifier_policy.settlement_contract`) is present, requires exact
+/// case-insensitive EVM address match fail-closed.
+pub fn build_claim_calldata(
+    proof: &RlvrEpochProofResponse,
+    expected_settlement_contract: Option<&str>,
+) -> Result<PoAiClaimCalldata> {
+    let contract_norm =
+        validate_evm_address(&proof.contract_placeholder, "proof.contract_placeholder")?;
+    if let Some(raw_expected) = expected_settlement_contract
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expected_norm =
+            validate_evm_address(raw_expected, "status.verifier_policy.settlement_contract")?;
+        if contract_norm != expected_norm {
+            bail!(
+                "proof.contract_placeholder ({contract_norm}) does not match status.verifier_policy.settlement_contract ({expected_norm})"
+            );
+        }
+    }
     let recipient_norm = validate_evm_address(&proof.recipient_address, "proof.recipient_address")?;
     let recipient_bytes = decode_hex_fixed::<20>(&recipient_norm, "proof.recipient_address")?;
     let amount_word = decimal_to_u256_be(&proof.amount_wei)?;
@@ -808,7 +946,7 @@ pub fn build_claim_calldata(proof: &RlvrEpochProofResponse) -> Result<PoAiClaimC
 
     Ok(PoAiClaimCalldata {
         function: format!("PoAIMerkleDistributorV1.{POAI_CLAIM_FUNCTION}"),
-        contract: proof.contract_placeholder.clone(),
+        contract: contract_norm,
         chain_id: proof.chain_id,
         epoch_id: proof.epoch_id,
         recipient: recipient_norm,
@@ -1104,7 +1242,13 @@ pub async fn fetch_credits_report(
     )
     .await?;
 
-    let attestation = verify_credit_attestation(&credits);
+    let trusted_pubkey = opts
+        .ledger_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(CANONICAL_RLVR_LEDGER_PUBKEY_B64);
+    let attestation = verify_credit_attestation(&credits, trusted_pubkey);
 
     // Refuse emitting `--proof` claim calldata when ML-DSA-65 ledger attestation fails.
     let (proof, claim_calldata) = if opts.proof && attestation.verified {
@@ -1144,7 +1288,20 @@ pub async fn fetch_credits_report(
             org_id,
         )
         .await?;
-        let calldata = build_claim_calldata(&proof_resp)?;
+        let policy_contract = status
+            .as_ref()
+            .map(|s| s.verifier_policy.settlement_contract.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let calldata = build_claim_calldata(&proof_resp, policy_contract)?;
+        if let Some(expected_recipient) = validated_recipient.as_deref() {
+            if calldata.recipient != expected_recipient {
+                bail!(
+                    "proof.recipient_address ({}) does not match requested --recipient ({expected_recipient})",
+                    calldata.recipient
+                );
+            }
+        }
         (Some(proof_resp), Some(calldata))
     } else {
         (None, None)
@@ -1269,10 +1426,19 @@ pub fn format_credits_table(report: &CreditsReport) -> String {
 }
 
 /// Entrypoint for `hanzo contribute credits`.
-pub async fn credits(cfg: &mut Config, opts: CreditsOptions) -> Result<()> {
+pub async fn credits(cfg: &mut Config, mut opts: CreditsOptions) -> Result<()> {
     // Fail fast on malformed `--recipient` or insecure `api_base` before resolving tokens or hitting network.
     if let Some(ref raw) = opts.recipient {
         validate_evm_address(raw, "--recipient")?;
+    }
+    if opts
+        .ledger_pubkey
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        opts.ledger_pubkey = resolve_trusted_ledger_pubkey(None);
     }
     let api_base = validate_rlvr_api_base(&resolve_api_base(cfg))?;
     let token = resolve_contributor_token(cfg).await?;
@@ -1296,13 +1462,15 @@ pub fn select_pinned_model_sha(
     preferred_model_id: Option<&str>,
 ) -> Result<(String, String)> {
     if let Some(pref) = preferred_model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let pref_valid = validate_model_id(pref)?;
         if let Some(cp) = status
             .pinned_checkpoints
             .iter()
-            .find(|c| c.model_id.eq_ignore_ascii_case(pref))
+            .find(|c| c.model_id.eq_ignore_ascii_case(&pref_valid))
         {
+            let mid = validate_model_id(&cp.model_id)?;
             let sha = validate_model_sha(&cp.model_sha)?;
-            return Ok((cp.model_id.clone(), sha));
+            return Ok((mid, sha));
         }
         let available: Vec<&str> = status
             .pinned_checkpoints
@@ -1321,8 +1489,9 @@ pub fn select_pinned_model_sha(
         .find(|c| c.model_id.eq_ignore_ascii_case(DEFAULT_RLVR_MODEL_ID))
         .or_else(|| status.pinned_checkpoints.first())
     {
+        let mid = validate_model_id(&cp.model_id)?;
         let sha = validate_model_sha(&cp.model_sha)?;
-        return Ok((cp.model_id.clone(), sha));
+        return Ok((mid, sha));
     }
 
     bail!("no pinned checkpoints advertised by /v1/rlvr/status; pass `--model-sha <64-hex>` explicitly")
@@ -1338,14 +1507,7 @@ pub fn build_hanzod_mine_spec(
     bearer_token: String,
 ) -> Result<HanzodMineSpec> {
     let model_sha = validate_model_sha(&resolved_model_sha)?;
-    let model_id = {
-        let trimmed = resolved_model_id.trim();
-        if trimmed.is_empty() {
-            DEFAULT_RLVR_MODEL_ID.to_string()
-        } else {
-            trimmed.to_string()
-        }
-    };
+    let model_id = validate_model_id(&resolved_model_id)?;
     let engine_url = match opts.engine_url.as_deref() {
         Some(raw) => Some(validate_loopback_engine_url(raw)?),
         None => None,
@@ -1490,6 +1652,9 @@ pub async fn mine(cfg: &mut Config, opts: MineOptions) -> Result<()> {
     let _policy = check_contribute_policy(&policy_path)?;
 
     // 2. Validate explicit user flags before network/auth work.
+    if let Some(ref raw) = opts.model_id {
+        validate_model_id(raw)?;
+    }
     if let Some(ref raw) = opts.wallet {
         validate_evm_address(raw, "--wallet")?;
     }
@@ -1592,10 +1757,10 @@ mod tests {
     const VALID_WALLET_LOWER: &str = "0xabcdef0123456789abcdef0123456789abcdef01";
     const VALID_SHA: &str = "8a4f2c91d7e0b53a6c19f4d8e2b7a05c3f1d8e9a4b6c2d7e5f0a1b3c4d5e6f70";
 
-    fn sign_credits_mldsa65(credits: &mut RlvrCreditsResponse) {
+    fn sign_credits_mldsa65_with_seed(credits: &mut RlvrCreditsResponse, seed_mul: u8, seed_add: u8) -> String {
         let mut seed_bytes = [0u8; 32];
         for (i, b) in seed_bytes.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(17).wrapping_add(5);
+            *b = (i as u8).wrapping_mul(seed_mul).wrapping_add(seed_add);
         }
         let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(seed_bytes));
         credits.signature_alg = SIGNATURE_ALG_MLDSA65.to_string();
@@ -1605,8 +1770,14 @@ mod tests {
             .expanded_key()
             .sign_deterministic(&payload, CREDIT_ATTESTATION_DOMAIN.as_bytes())
             .expect("deterministic ML-DSA-65 sign");
-        credits.ledger_public_key_b64 = B64.encode(sk.expanded_key().verifying_key().encode());
+        let pk_b64 = B64.encode(sk.expanded_key().verifying_key().encode());
+        credits.ledger_public_key_b64 = pk_b64.clone();
         credits.ledger_signature_b64 = B64.encode(sig.encode());
+        pk_b64
+    }
+
+    fn sign_credits_mldsa65(credits: &mut RlvrCreditsResponse) -> String {
+        sign_credits_mldsa65_with_seed(credits, 17, 5)
     }
 
     #[derive(Debug, Clone)]
@@ -1698,6 +1869,8 @@ mod tests {
             "1",
             "--recipient",
             VALID_WALLET,
+            "--ledger-pubkey",
+            "dGVzdC1wdWJrZXk=",
             "--proof",
             "--json",
         ])
@@ -1709,6 +1882,7 @@ mod tests {
                     Some(ContributeCommands::Credits {
                         epoch,
                         recipient,
+                        ledger_pubkey,
                         proof,
                         json,
                     }),
@@ -1716,6 +1890,7 @@ mod tests {
             }) => {
                 assert_eq!(epoch, Some(1));
                 assert_eq!(recipient.as_deref(), Some(VALID_WALLET));
+                assert_eq!(ledger_pubkey.as_deref(), Some("dGVzdC1wdWJrZXk="));
                 assert!(proof);
                 assert!(json);
             }
@@ -2034,7 +2209,7 @@ mod tests {
             signed_at: "2026-12-30T09:00:00Z".to_string(),
             ..Default::default()
         };
-        sign_credits_mldsa65(&mut credits);
+        let trusted_pk = sign_credits_mldsa65(&mut credits);
 
         let sibling_a = format!("0x{}", "11".repeat(32));
         let sibling_b = format!("0x{}", "22".repeat(32));
@@ -2064,6 +2239,7 @@ mod tests {
             &CreditsOptions {
                 epoch: Some(1),
                 recipient: Some(VALID_WALLET.to_string()),
+                ledger_pubkey: Some(trusted_pk.clone()),
                 proof: true,
                 json: false,
             },
@@ -2127,7 +2303,7 @@ mod tests {
         // Tampering with credit balance invalidates ML-DSA-65 attestation!
         let mut tampered = credits.clone();
         tampered.finalized_credit_wei = "999999999999999999999".to_string();
-        let bad_att = verify_credit_attestation(&tampered);
+        let bad_att = verify_credit_attestation(&tampered, Some(&trusted_pk));
         assert!(
             !bad_att.verified,
             "tampered credit payload must fail ML-DSA-65 attestation"
@@ -2184,6 +2360,7 @@ mod tests {
             &CreditsOptions {
                 epoch: Some(1),
                 recipient: Some("0x0000000000000000000000000000000000000000".to_string()),
+                ledger_pubkey: None,
                 proof: true,
                 json: false,
             },
@@ -2335,7 +2512,7 @@ mod tests {
             signed_at: "2026-12-30T09:00:00Z".to_string(),
             ..Default::default()
         };
-        sign_credits_mldsa65(&mut credits);
+        let trusted_pk = sign_credits_mldsa65(&mut credits);
         // Tamper balance after signing so ML-DSA-65 verification MUST fail.
         credits.finalized_credit_wei = "999999999999999999999".to_string();
 
@@ -2365,6 +2542,7 @@ mod tests {
             &CreditsOptions {
                 epoch: Some(1),
                 recipient: Some(VALID_WALLET.to_string()),
+                ledger_pubkey: Some(trusted_pk),
                 proof: true,
                 json: false,
             },
@@ -2405,7 +2583,7 @@ mod tests {
             root: format!("0x{}", "aa".repeat(32)),
         };
         assert!(
-            build_claim_calldata(&zero_proof).is_err(),
+            build_claim_calldata(&zero_proof, None).is_err(),
             "amount_wei == 0 must be rejected"
         );
 
@@ -2420,11 +2598,279 @@ mod tests {
             signed_at: "2026-12-30T09:00:00Z".to_string(),
             ..Default::default()
         };
-        sign_credits_mldsa65(&mut credits);
+        let trusted_pk = sign_credits_mldsa65(&mut credits);
         credits.signature_domain = "hanzo:rlvr:wrong-domain:v9".to_string();
-        let att = verify_credit_attestation(&credits);
+        let att = verify_credit_attestation(&credits, Some(&trusted_pk));
         assert!(!att.verified);
         assert!(att.detail.contains("unexpected signature_domain"));
+    }
+
+    #[tokio::test]
+    async fn contribute_fail_closed_without_anchor_or_with_attacker_self_attested_keypair() {
+        let mut credits = RlvrCreditsResponse {
+            contributor_id: "alice".to_string(),
+            org_id: "hanzo".to_string(),
+            recipient_address: VALID_WALLET_LOWER.to_string(),
+            total_credit_wei: "2500000000000000000".to_string(),
+            pending_credit_wei: "0".to_string(),
+            finalized_credit_wei: "2500000000000000000".to_string(),
+            verified_rollout_count: 2,
+            epochs: vec![EpochCreditBreakdown {
+                epoch_id: 1,
+                status: "sealed".to_string(),
+                recipient_address: VALID_WALLET_LOWER.to_string(),
+                verified_rollouts: 2,
+                credit_wei: "2500000000000000000".to_string(),
+                merkle_root: format!("0x{}", "aa".repeat(32)),
+            }],
+            signed_at: "2026-12-30T09:00:00Z".to_string(),
+            ..Default::default()
+        };
+        let trusted_pk = sign_credits_mldsa65(&mut credits);
+
+        // 1. Matching anchored key + valid ML-DSA-65 signature -> PASS.
+        let ok_att = verify_credit_attestation(&credits, Some(&trusted_pk));
+        assert!(ok_att.verified, "expected pass with matching anchor: {ok_att:?}");
+        assert!(ok_att.detail.contains("verified (FIPS 204 ML-DSA-65)"));
+
+        // 2. Valid signature with NO trusted anchor -> FAIL CLOSED (never verified).
+        let no_anchor_att = verify_credit_attestation(&credits, None);
+        assert!(!no_anchor_att.verified, "unanchored key must fail closed");
+        assert!(
+            no_anchor_att.detail.contains("UNANCHORED / UNVERIFIED"),
+            "detail: {}",
+            no_anchor_att.detail
+        );
+        assert!(
+            !no_anchor_att.detail.contains("verified (FIPS 204 ML-DSA-65)"),
+            "unanchored response must never claim verified"
+        );
+
+        // 3. Attacker self-attests with their own valid ML-DSA-65 keypair -> FAIL CLOSED
+        //    against both the trusted anchor AND when no anchor is supplied.
+        let mut attacker_credits = credits.clone();
+        let attacker_pk = sign_credits_mldsa65_with_seed(&mut attacker_credits, 31, 99);
+        assert_ne!(attacker_pk, trusted_pk);
+
+        let mismatch_att = verify_credit_attestation(&attacker_credits, Some(&trusted_pk));
+        assert!(!mismatch_att.verified, "attacker key must fail against anchor");
+        assert!(
+            mismatch_att.detail.contains("UNTRUSTED ledger public key"),
+            "detail: {}",
+            mismatch_att.detail
+        );
+
+        let unanchored_attacker = verify_credit_attestation(&attacker_credits, None);
+        assert!(!unanchored_attacker.verified, "attacker key must fail without anchor");
+
+        // 4. End-to-end mock server: --proof with NO anchor or mismatching anchor MUST
+        //    suppress /proof fetch, suppress calldata, and fail enforce_credits_attestation.
+        let status = RlvrStatusResponse {
+            ok: true,
+            active_epoch_id: 2,
+            sealed_epochs: 1,
+            verifier_policy: VerifierPolicy {
+                settlement_contract: "0xc591b82e48bfecc1c649925fcd11ae90018fd66f".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let proof = RlvrEpochProofResponse {
+            epoch_id: 1,
+            chain_id: 36963,
+            contract_placeholder: "0xc591b82e48bfecc1c649925fcd11ae90018fd66f".to_string(),
+            recipient_address: VALID_WALLET_LOWER.to_string(),
+            amount_wei: "2500000000000000000".to_string(),
+            leaf_index: 0,
+            leaf: format!("0x{}", "bb".repeat(32)),
+            proof: vec![format!("0x{}", "11".repeat(32))],
+            root: format!("0x{}", "aa".repeat(32)),
+        };
+        let (base_url, captured) = spawn_mock_rlvr_server(
+            serde_json::to_string(&status).unwrap(),
+            serde_json::to_string(&attacker_credits).unwrap(),
+            serde_json::to_string(&proof).unwrap(),
+        )
+        .await;
+
+        for anchor in [None, Some(trusted_pk)] {
+            let report = fetch_credits_report(
+                &base_url,
+                "tok",
+                None,
+                &CreditsOptions {
+                    epoch: Some(1),
+                    recipient: Some(VALID_WALLET.to_string()),
+                    ledger_pubkey: anchor,
+                    proof: true,
+                    json: false,
+                },
+            )
+            .await
+            .expect("fetch report");
+            assert!(!report.attestation.verified);
+            assert!(report.proof.is_none() && report.claim_calldata.is_none());
+            assert!(enforce_credits_attestation(&report).is_err());
+        }
+        let reqs = captured.lock().unwrap().clone();
+        assert!(
+            reqs.iter().all(|r| !r.path_and_query.contains("/proof")),
+            "must never query /proof when attestation is unanchored or untrusted"
+        );
+    }
+
+    #[tokio::test]
+    async fn contribute_validates_proof_contract_placeholder_and_policy_match_fail_closed() {
+        let base_proof = RlvrEpochProofResponse {
+            epoch_id: 1,
+            chain_id: 36963,
+            contract_placeholder: "0xC591B82E48BFECC1C649925FCD11AE90018FD66F".to_string(),
+            recipient_address: VALID_WALLET_LOWER.to_string(),
+            amount_wei: "2500000000000000000".to_string(),
+            leaf_index: 0,
+            leaf: format!("0x{}", "bb".repeat(32)),
+            proof: vec![format!("0x{}", "11".repeat(32))],
+            root: format!("0x{}", "aa".repeat(32)),
+        };
+
+        // Case-insensitive match against settlement_contract succeeds and normalizes lowercase.
+        let ok = build_claim_calldata(
+            &base_proof,
+            Some("0xc591b82e48bfecc1c649925fcd11ae90018fd66f"),
+        )
+        .expect("case-insensitive EVM address match must succeed");
+        assert_eq!(ok.contract, "0xc591b82e48bfecc1c649925fcd11ae90018fd66f");
+
+        // Invalid / empty / zero proof.contract_placeholder -> FAIL CLOSED.
+        for bad_contract in [
+            "",
+            "not-an-address",
+            "0x1234",
+            "0x0000000000000000000000000000000000000000",
+        ] {
+            let mut bad = base_proof.clone();
+            bad.contract_placeholder = bad_contract.to_string();
+            assert!(
+                build_claim_calldata(&bad, None).is_err(),
+                "expected reject for proof.contract_placeholder={bad_contract:?}"
+            );
+        }
+
+        // Mismatch between proof.contract_placeholder and status.verifier_policy.settlement_contract -> FAIL CLOSED.
+        let err = build_claim_calldata(
+            &base_proof,
+            Some("0x1111111111111111111111111111111111111111"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("does not match status.verifier_policy.settlement_contract"),
+            "unexpected mismatch error: {err}"
+        );
+
+        // End-to-end fetch_credits_report fails closed when /proof returns a mismatched contract.
+        let status = RlvrStatusResponse {
+            ok: true,
+            active_epoch_id: 2,
+            sealed_epochs: 1,
+            verifier_policy: VerifierPolicy {
+                settlement_contract: "0x1111111111111111111111111111111111111111".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut credits = RlvrCreditsResponse {
+            contributor_id: "alice".to_string(),
+            org_id: "hanzo".to_string(),
+            recipient_address: VALID_WALLET_LOWER.to_string(),
+            total_credit_wei: "2500000000000000000".to_string(),
+            pending_credit_wei: "0".to_string(),
+            finalized_credit_wei: "2500000000000000000".to_string(),
+            verified_rollout_count: 2,
+            epochs: vec![EpochCreditBreakdown {
+                epoch_id: 1,
+                status: "sealed".to_string(),
+                recipient_address: VALID_WALLET_LOWER.to_string(),
+                verified_rollouts: 2,
+                credit_wei: "2500000000000000000".to_string(),
+                merkle_root: format!("0x{}", "aa".repeat(32)),
+            }],
+            signed_at: "2026-12-30T09:00:00Z".to_string(),
+            ..Default::default()
+        };
+        let trusted_pk = sign_credits_mldsa65(&mut credits);
+        let (base_url, _) = spawn_mock_rlvr_server(
+            serde_json::to_string(&status).unwrap(),
+            serde_json::to_string(&credits).unwrap(),
+            serde_json::to_string(&base_proof).unwrap(),
+        )
+        .await;
+        let fetch_err = fetch_credits_report(
+            &base_url,
+            "tok",
+            None,
+            &CreditsOptions {
+                epoch: Some(1),
+                recipient: Some(VALID_WALLET.to_string()),
+                ledger_pubkey: Some(trusted_pk),
+                proof: true,
+                json: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            fetch_err.contains("does not match status.verifier_policy.settlement_contract"),
+            "unexpected fetch error: {fetch_err}"
+        );
+    }
+
+    #[test]
+    fn contribute_validates_model_id_strictly_in_mine_spec() {
+        for ok in ["zenlm/zen8", "zenlm/zen8-mlx-4bit_v1.2", "model_0.1/test"] {
+            assert_eq!(validate_model_id(ok).unwrap(), ok);
+            let spec = build_hanzod_mine_spec(
+                &MineOptions::default(),
+                ok.to_string(),
+                VALID_SHA.to_string(),
+                Some("https://api.hanzo.ai"),
+                "tok".to_string(),
+            )
+            .expect("valid model_id must succeed");
+            assert_eq!(spec.model_id, ok);
+        }
+
+        let too_long = "a".repeat(129);
+        for bad in [
+            "",
+            "--evil-flag",
+            "-v",
+            "zenlm/zen8\n--inject",
+            "zenlm/zen8\0null",
+            "zenlm/zen8\r",
+            "zenlm/zen8 --extra",
+            "../etc/passwd",
+            "zenlm/../evil",
+            "zenlm/zen8;id",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_model_id(bad).is_err(),
+                "expected validate_model_id to reject {bad:?}"
+            );
+            assert!(
+                build_hanzod_mine_spec(
+                    &MineOptions::default(),
+                    bad.to_string(),
+                    VALID_SHA.to_string(),
+                    Some("https://api.hanzo.ai"),
+                    "tok".to_string(),
+                )
+                .is_err(),
+                "expected build_hanzod_mine_spec to reject model_id={bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -78,7 +78,7 @@ pub fn downloads(bp: &Blueprint, platform: &Platform) -> Vec<String> {
     let mut out = Vec::new();
     if needs_vm && !vm::installed_current() {
         out.push(format!(
-            "hanzo-vm v{} from github.com/hanzoai/vm releases (sha256-verified) → ~/.local/bin",
+            "hanzo-vm v{} from https://hanzo.sh/releases/hanzoai/vm (sha256-verified) → ~/.local/bin",
             bp.vm
         ));
     }

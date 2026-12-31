@@ -1,4 +1,4 @@
-//! Zero-Trust service hosting, dialing, supervision, and status (`hanzo link host|dial|status|rm`).
+//! Zero-Trust service hosting, dialing, supervision, and status (`hanzo link`).
 
 use crate::config::Config;
 use crate::iam::paths::DEFAULT_BRAND;
@@ -660,7 +660,7 @@ pub async fn publish(caller: &Caller, name: &str, target: &str) -> Result<String
         if me.platform() && caller.selected().is_none() {
             bail!(
                 "{} is the platform's identity, and its roles are universe's link-fabric.sh to set: \
-                 host what it is bound to with `hanzo link host` alone, or publish as an org's identity",
+                 host what it is bound to with `hanzo link` alone, or publish under an org's identity with `--as <org>`",
                 me.name
             );
         }

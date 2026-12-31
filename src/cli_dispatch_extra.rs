@@ -139,6 +139,7 @@ pub(crate) async fn dispatch_contribute(
         Some(ContributeCommands::Credits {
             epoch,
             recipient,
+            ledger_pubkey,
             proof,
             json,
         }) => {
@@ -147,6 +148,7 @@ pub(crate) async fn dispatch_contribute(
                 commands::contribute::CreditsOptions {
                     epoch,
                     recipient,
+                    ledger_pubkey,
                     proof,
                     json: json || parent_json,
                 },

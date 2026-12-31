@@ -358,7 +358,7 @@ enum Commands {
         /// Read-only audit: compare installed Hanzo binaries against latest published versions with zero mutations
         #[arg(long)]
         check: bool,
-        /// Override the Factory-native release base URL (`https://...` or `none` to skip directly to GitHub)
+        /// Override the Factory-native release base URL (`https://...`, defaults to `https://hanzo.sh/releases`)
         #[arg(long, env = "HANZO_RELEASE_BASE_URL", value_name = "URL")]
         release_url: Option<String>,
         /// Re-download and reinstall even when already at the latest version

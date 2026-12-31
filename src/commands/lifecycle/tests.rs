@@ -141,7 +141,7 @@ services:
     std::fs::create_dir_all(&cloud_checkout).unwrap();
     std::fs::write(
         cloud_checkout.join("go.mod"),
-        "module github.com/hanzoai/cloud\n\ngo 1.24\n",
+        "module hanzo.ai/cloud\n\ngo 1.24\n",
     )
     .unwrap();
     assert_eq!(detect_project(&cloud_checkout).unwrap(), None);

@@ -2084,8 +2084,8 @@ mod tests {
         assert!(validate_pre_push_url("git@git.hanzo.zt:hanzoai/cli.git").is_ok());
         assert!(validate_pre_push_url("ssh://git@ssh.hanzo.zt:2222/hanzo-inc/universe.git").is_ok());
         assert!(validate_pre_push_url("git@git.zt:hanzoai/cli.git").is_ok());
-        assert!(validate_pre_push_url("git@github.com:hanzoai/cli.git").is_err());
-        assert!(validate_pre_push_url("https://github.com/hanzoai/cli.git").is_err());
+        assert!(validate_pre_push_url("git@github.com:example/repo.git").is_err());
+        assert!(validate_pre_push_url("https://github.com/example/repo.git").is_err());
         assert!(validate_pre_push_url("http://git.hanzo.zt/hanzoai/cli.git").is_err());
         assert!(validate_pre_push_url("git://git.hanzo.zt/hanzoai/cli.git").is_err());
     }

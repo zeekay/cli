@@ -1045,8 +1045,8 @@ mod tests {
     fn a_remote_becomes_its_https_clone_url_without_credentials() {
         for (remote, want) in [
             (
-                "git@github.com:hanzoai/cli.git",
-                "https://github.com/hanzoai/cli",
+                "git@github.com:example/repo.git",
+                "https://github.com/example/repo",
             ),
             (
                 "ssh://git@git.hanzo.ai/hanzoai/cloud.git",

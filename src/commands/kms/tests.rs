@@ -355,7 +355,7 @@ async fn oidc_exchange_kms_sign_offline_and_online_verify_and_pubkey_mismatch() 
             manifest: Some(manifest.clone()),
             version: Some("1.2.10".to_string()),
             base_url: Some(
-                "https://github.com/hanzoai/desktop/releases/download/v1.2.10".to_string(),
+                "https://hanzo.sh/releases/hanzoai/desktop/v1.2.10".to_string(),
             ),
             repo_id: Some("hanzoai/desktop".to_string()),
             commit_sha: Some(commit),

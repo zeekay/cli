@@ -827,6 +827,9 @@ pub(crate) enum ContributeCommands {
         /// Optional non-zero 20-byte 0x EVM recipient address for Merkle proof lookup
         #[arg(long, value_name = "0xADDR")]
         recipient: Option<String>,
+        /// Trusted base64-encoded FIPS 204 ML-DSA-65 ledger verifying key anchor
+        #[arg(long, env = "HANZO_RLVR_LEDGER_PUBKEY", value_name = "BASE64")]
+        ledger_pubkey: Option<String>,
         /// Fetch and display `PoAIMerkleDistributorV1.claim(...)` Merkle proof calldata parameters
         #[arg(long)]
         proof: bool,

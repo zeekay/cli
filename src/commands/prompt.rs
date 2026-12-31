@@ -1,5 +1,5 @@
 //! `hanzo prompt` — canonical unified system prompt (`# Hanzo Rules`),
-//! backed by `https://github.com/hanzoai/prompt`, with Hanzo MCP and
+//! backed by `https://factory.hanzo.ai/hanzoai/prompt`, with Hanzo MCP and
 //! progressive skill discovery via `https://hanzoskills.com/llms.txt`.
 
 use anyhow::{Context, Result};
@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub const HANZO_PROMPT: &str = include_str!("../../PROMPT.md");
-pub const HANZO_PROMPT_REPO: &str = "https://github.com/hanzoai/prompt";
+pub const HANZO_PROMPT_REPO: &str = "https://factory.hanzo.ai/hanzoai/prompt";
 pub const HANZO_PROMPT_RAW_URL: &str =
-    "https://raw.githubusercontent.com/hanzoai/prompt/main/PROMPT.md";
+    "https://factory.hanzo.ai/hanzoai/prompt/raw/branch/main/PROMPT.md";
 pub const HANZO_SKILLS_INDEX_URL: &str = "https://hanzoskills.com/llms.txt";
 pub const HANZO_MCP_URL: &str = "https://api.hanzo.ai/v1/mcp";
 
@@ -36,7 +36,7 @@ pub enum PromptCommand {
     },
     /// Install the canonical prompt to `~/.hanzo/PROMPT.md`
     Install {
-        /// Fetch the latest PROMPT.md from github.com/hanzoai/prompt before writing
+        /// Fetch the latest PROMPT.md from factory.hanzo.ai/hanzoai/prompt before writing
         #[arg(long)]
         refresh: bool,
     },

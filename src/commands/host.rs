@@ -694,7 +694,7 @@ fn classify_version_output(stdout: &str, stderr: &str, success: bool) -> Option<
             format!("`--version` printed `{first_line}`, not the unified `hanzod` daemon")
         });
     }
-    // `hanzod` releases <= 0.2.5 (e.g. Nov-11 GitHub Release v0.2.5) were the
+    // `hanzod` releases <= 0.2.5 were the
     // standalone L1 validator binary before `hanzoai/node` split `chain/` and `daemon/`.
     if !lower.contains("dev=") && !lower.contains("daemon") {
         if let Some(ver) = parse_hanzod_semver(first_line) {
@@ -728,7 +728,7 @@ fn legacy_chain_error(bin: &Path, detail: &str) -> anyhow::Error {
          Install the unified `hanzod` daemon with:\n  \
            hanzo upgrade hanzod\n\
          Or build and install it from source (hanzoai/node `daemon/`):\n  \
-           cargo install --git https://github.com/hanzoai/node --locked hanzod --root ~/.hanzo",
+           cargo install --git https://factory.hanzo.ai/hanzoai/node --locked hanzod --root ~/.hanzo",
         bin.display()
     )
 }
