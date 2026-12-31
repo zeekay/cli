@@ -1,4 +1,4 @@
-//! The wire, and the one shipped way to ride it.
+//! [`Transport`] and [`Http`].
 //!
 //! [`Transport`] is the whole surface a request travels over: one request in,
 //! one `(status, body)` out. The status is HANDED BACK, never flattened — the
@@ -140,6 +140,17 @@ fn add_pem_bundle(
     builder
 }
 
+fn native_root_certs() -> &'static [reqwest::Certificate] {
+    static CERTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
+    CERTS.get_or_init(|| {
+        rustls_native_certs::load_native_certs()
+            .certs
+            .into_iter()
+            .filter_map(|cert| reqwest::Certificate::from_der(cert.as_ref()).ok())
+            .collect()
+    })
+}
+
 /// An HTTPS client that trusts the web's roots, Hanzo's local dev Root CA, AND
 /// this machine's own.
 ///
@@ -155,10 +166,8 @@ fn add_pem_bundle(
 /// Added roots are trusted in addition to, never instead of, the built-ins.
 pub fn tls_builder() -> reqwest::ClientBuilder {
     let mut builder = reqwest::Client::builder();
-    for cert in rustls_native_certs::load_native_certs().certs {
-        if let Ok(root) = reqwest::Certificate::from_der(cert.as_ref()) {
-            builder = builder.add_root_certificate(root);
-        }
+    for root in native_root_certs() {
+        builder = builder.add_root_certificate(root.clone());
     }
     if let Some(local_ca) = local_ca_path() {
         builder = add_pem_bundle(builder, &local_ca);
@@ -214,13 +223,13 @@ impl Http {
 
     /// One fetch of a body that is not text: the status and the exact bytes the server sent.
     pub async fn bytes(&self, request: &Request) -> Result<(u16, Vec<u8>), Error> {
-        let wire = |e: reqwest::Error| Error::Wire {
+        let fault = |e: reqwest::Error| Error::Transport {
             url: request.url.clone(),
             cause: e.to_string(),
         };
-        let answer = self.prepared(request).send().await.map_err(wire)?;
+        let answer = self.prepared(request).send().await.map_err(fault)?;
         let status = answer.status().as_u16();
-        let body = answer.bytes().await.map_err(wire)?;
+        let body = answer.bytes().await.map_err(fault)?;
         Ok((status, body.to_vec()))
     }
 
@@ -229,7 +238,7 @@ impl Http {
         let call = self.prepared(request);
         let fault = |e: reqwest::Error| {
             (
-                Error::Wire {
+                Error::Transport {
                     url: request.url.clone(),
                     cause: e.to_string(),
                 },

@@ -2,7 +2,7 @@
 //! custodies, ZERO plaintext secrets.
 //!
 //! - Cloud custody (`kms`/`mpc`): the PQ identity. Keys are derived + held
-//!   server-side (luxfi/keys, `cloud/clients/wallets`, KMS/MPC) and NEVER leave
+//!   server-side (`lux.network/keys`, `cloud/clients/wallets`, KMS/MPC) and NEVER leave
 //!   it — the CLI only ever sees the address. This is the default when signed in.
 //! - Local custody: an offline secp256k1 economic key for dev. The private key /
 //!   mnemonic lives in the OS keychain (`keyring`), never on disk, never printed.

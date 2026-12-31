@@ -3,7 +3,7 @@ name = "hanzo-identity"
 version = "0.1.0"
 edition = "2021"
 description = "The identity shared by the Hanzo CLI and hanzod"
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/hanzoai/cli"
 
 [dependencies]

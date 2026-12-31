@@ -2,8 +2,6 @@
 //! daemon bootstrap and seamless fallback when `hanzod` is absent or older.
 
 use anyhow::{bail, Result};
-#[cfg(not(unix))]
-use hanzo_client::{Http, Request, Transport};
 use hanzo_client::{Method, Reply};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -197,14 +195,15 @@ pub async fn call_lifecycle(
     }
     #[cfg(not(unix))]
     {
-        let url = format!("http://{HANZOD_HTTP_ADDR}{path}");
-        let mut req = Request::new(method, url).token(&token);
-        if let Some(b) = body {
-            req = req.body(b);
-        }
-        let Ok(Ok(reply)) =
-            tokio::time::timeout(Duration::from_secs(10), Http::default().send(req)).await
-        else {
+        let fut = crate::zap::send_ws_addr(
+            HANZOD_HTTP_ADDR,
+            &method,
+            &path,
+            &token,
+            None,
+            body.as_ref(),
+        );
+        let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(10), fut).await else {
             return Ok(HanzodOutcome::Unsupported);
         };
         classify_reply(reply, &path)

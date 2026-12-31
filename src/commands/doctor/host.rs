@@ -99,11 +99,11 @@ pub(crate) async fn run_local_host_diagnostics() -> Vec<DiagLine> {
 
 fn default_kubeconfig_paths() -> Vec<PathBuf> {
     let mut raw = Vec::new();
-    if let Some(home) = crate::commands::up::home_root() {
-        raw.push(home.join(".kube").join("hanzo.yaml"));
-    }
     if let Ok(kc) = crate::commands::up::kubeconfig_path() {
         raw.push(kc);
+    }
+    if let Some(legacy) = crate::commands::up::legacy_kubeconfig_path() {
+        raw.push(legacy);
     }
     let mut seen = BTreeSet::new();
     let mut unique = Vec::new();

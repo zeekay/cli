@@ -74,7 +74,6 @@ pub struct CensusSnapshot {
     pub standalone_legacy_plugins: Vec<String>,
     pub postgres_backends: usize,
     pub quasar_port_2380_open: bool,
-    pub kine_port_2379_open: bool,
     pub cloud_version: Option<String>,
     pub cloud_revision: Option<String>,
     pub anomalies: Vec<Anomaly>,
@@ -425,7 +424,6 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
     }
 
     let quasar_port_2380_open = tcp_open(2380);
-    let kine_port_2379_open = tcp_open(2379);
 
     // 5. Correlated Incident & Anomaly Detection
     let mut anomalies = Vec::new();
@@ -480,12 +478,12 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
                     .to_string(),
         });
     }
-    if kine_port_2379_open && !quasar_port_2380_open {
+    if !quasar_port_2380_open && !cloud_pids.is_empty() {
         anomalies.push(Anomaly {
             severity: "CRIT",
             code: "QUASAR_PEER_PORT_DOWN",
-            title: "Kine (:2379) is up but Quasar consensus peer port (:2380) is closed".to_string(),
-            evidence: format!("{hostname}:2380 unreachable — risk of quorum loss & k3s retry storm"),
+            title: "Quasar consensus peer port (:2380) is closed".to_string(),
+            evidence: format!("{hostname}:2380 unreachable — risk of quorum loss"),
             remediation:
                 "Inspect hanzod :2380 ownership, verify 2/3 Quasar quorum, and ensure hanzoai/node#39 async close fix is deployed"
                     .to_string(),
@@ -521,7 +519,6 @@ pub fn collect_census(k8s_pods: &[ResourceRow]) -> CensusSnapshot {
         standalone_legacy_plugins,
         postgres_backends,
         quasar_port_2380_open,
-        kine_port_2379_open,
         cloud_version,
         cloud_revision,
         anomalies,

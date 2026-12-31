@@ -7,12 +7,16 @@
 
 use crate::commands::{launch, vm};
 use anyhow::{anyhow, bail, Context, Result};
-use hanzo_client::tls_client;
+use hanzo_client::shared_http_client;
 use serde_json::Value;
 use std::path::PathBuf;
 
 /// The Hanzo ZT controller every tunnel signs in to.
 pub const CONTROLLER: &str = "https://api.hanzo.ai/v1/zt";
+
+/// Default loopback SOCKS5 port exposed by the unified `hanzo link` ZT tunnel
+/// for `*.zt` dialing (`ssh dgx.zt`, `hanzo ssh dgx`, `hanzo link dial-stdio`).
+pub const DEFAULT_SOCKS_PORT: u16 = 1085;
 
 /// The hanzozt/zt release this CLI installs when no `zt` is on the machine.
 pub const VERSION: &str = "1.7.4";
@@ -46,6 +50,14 @@ pub enum Mode {
     Host,
     /// Listen on `port` and carry each connection to `service`.
     Proxy { service: String, port: u16 },
+    /// Single unified tunnel: fixed `service:port` proxies (e.g. `git.hanzo:2224`),
+    /// optional loopback SOCKS5 listener for `*.zt` dialing, and bound service
+    /// hosting (unless `dial_only`).
+    Unified {
+        proxies: Vec<(String, u16)>,
+        socks_port: Option<u16>,
+        dial_only: bool,
+    },
 }
 
 /// Optional flags supported by this machine's `zt tunnel proxy`.
@@ -53,6 +65,7 @@ pub enum Mode {
 pub struct ProxyCaps {
     pub bind: bool,
     pub dial_only: bool,
+    pub socks: bool,
 }
 
 impl ProxyCaps {
@@ -61,17 +74,45 @@ impl ProxyCaps {
         Self {
             bind: has("--bind "),
             dial_only: has("--dial-only"),
+            socks: has("--socks"),
         }
     }
 }
 
-/// Probe `zt tunnel proxy --help` for `--bind` and `--dial-only`.
+/// Probe `zt tunnel proxy --help` for `--bind`, `--dial-only`, and `--socks`.
 pub fn proxy_caps(bin: &std::path::Path) -> Result<ProxyCaps> {
     let out = std::process::Command::new(bin)
         .args(["tunnel", "proxy", "--help"])
         .output()
         .with_context(|| format!("running {} tunnel proxy --help", bin.display()))?;
     Ok(ProxyCaps::from_help(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Build the argv (after the `zt` binary) for a single unified tunnel carrying
+/// static `service:port` proxies, an optional loopback SOCKS5 listener, and
+/// bound service hosting (unless `dial_only`).
+pub fn unified_args(
+    proxies: &[(String, u16)],
+    socks_port: Option<u16>,
+    dial_only: bool,
+    token_command: &str,
+    caps: ProxyCaps,
+) -> Vec<String> {
+    let mut a = vec!["tunnel".to_string(), "proxy".to_string()];
+    if caps.bind {
+        a.extend(["--bind".to_string(), "127.0.0.1".to_string()]);
+    }
+    if dial_only && caps.dial_only {
+        a.push("--dial-only".to_string());
+    }
+    if let Some(port) = socks_port.filter(|_| caps.socks) {
+        a.extend(["--socks".to_string(), format!("127.0.0.1:{port}")]);
+    }
+    a.extend(["--controller", CONTROLLER, "--token-command", token_command].map(String::from));
+    for (service, port) in proxies {
+        a.push(format!("{service}:{port}"));
+    }
+    a
 }
 
 /// Append supported loopback-bind and dial-only flags to a `zt tunnel proxy` argv.
@@ -101,6 +142,23 @@ pub fn args(mode: &Mode, token_command: &str) -> Vec<String> {
             a.push("proxy".into());
             a.push(format!("{service}:{port}"));
             a.extend(["--bind", "127.0.0.1"].map(String::from));
+        }
+        Mode::Unified {
+            proxies,
+            socks_port,
+            dial_only,
+        } => {
+            return unified_args(
+                proxies,
+                *socks_port,
+                *dial_only,
+                token_command,
+                ProxyCaps {
+                    bind: true,
+                    dial_only: *dial_only,
+                    socks: socks_port.is_some(),
+                },
+            );
         }
     }
     a.extend(["--controller", CONTROLLER, "--token-command", token_command].map(String::from));
@@ -139,7 +197,7 @@ impl Session {
     /// Sign in with an IAM access token (ext-jwt). `None` when the controller
     /// answers 401: no identity on the fabric has the token's subject yet.
     pub async fn open(iam_token: &str) -> Result<Option<Session>> {
-        let http = tls_client();
+        let http = shared_http_client();
         let api = format!("{CONTROLLER}/edge/client/v1");
         let answer = http
             .post(format!("{api}/authenticate?method=ext-jwt"))
@@ -359,14 +417,14 @@ fn local_bin() -> Result<PathBuf> {
 async fn install(dest: &std::path::Path) -> Result<PathBuf> {
     let platform = platform(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
         anyhow!(
-            "no zt build for {}-{}. Get one from https://github.com/hanzozt/zt/releases \
-             and put it on PATH",
+            "no zt build for {}-{}. Get one from https://hanzo.sh/releases/hanzozt/zt \
+             (or build from git@git.hanzo.zt:hanzozt/zt.git) and put it on PATH",
             std::env::consts::OS,
             std::env::consts::ARCH
         )
     })?;
     let asset = format!("zt-{platform}.tar.gz");
-    let url = format!("https://github.com/hanzozt/zt/releases/download/v{VERSION}/{asset}");
+    let url = format!("https://hanzo.sh/releases/hanzozt/zt/v{VERSION}/{asset}");
     eprintln!(
         "installing zt v{VERSION} ({platform}) → {} …",
         dest.display()
@@ -508,22 +566,24 @@ mod tests {
     }
 
     #[test]
-    fn proxy_caps_detects_bind_and_dial_only_flags() {
+    fn proxy_caps_detects_bind_dial_only_and_socks_flags() {
         let legacy = "Flags:\n  -h, --help   help for proxy\n";
         assert_eq!(
             ProxyCaps::from_help(legacy),
             ProxyCaps {
                 bind: false,
                 dial_only: false,
+                socks: false,
             }
         );
-        let modern = "Flags:\n      --bind string   IPv4 address\n      --dial-only     Do not host\n";
+        let modern = "Flags:\n      --bind string   IPv4 address\n      --dial-only     Do not host\n      --socks string  SOCKS5 listen address\n";
         let caps = ProxyCaps::from_help(modern);
         assert_eq!(
             caps,
             ProxyCaps {
                 bind: true,
                 dial_only: true,
+                socks: true,
             }
         );
         let a = proxy_args("ssh.evo.hanzo", 40022, "hanzo auth token", caps);

@@ -22,7 +22,7 @@
 //! was meant to prevent.
 
 use anyhow::{anyhow, bail, Context, Result};
-use hanzo_client::{tls_builder, tls_client};
+use hanzo_client::shared_http_client;
 use reqwest::Url;
 use serde::Deserialize;
 use std::io::IsTerminal;
@@ -35,7 +35,9 @@ use super::device::DEVICE_GRANT_TYPE;
 use super::identity::{self, Identity};
 use super::paths::{self, APPLICATION, AUTHORIZE, LOGOUT, REVOKE, TOKEN, USERINFO};
 use super::pkce;
+use super::store::now_unix;
 use super::token::TokenSet;
+use super::ttl::{Longer, Ttl};
 
 /// OIDC scopes — identity only.
 pub const SCOPE: &str = "openid profile email";
@@ -67,7 +69,7 @@ pub async fn served(origin: &str, org: Option<&str>) -> Result<bool> {
         grants: Vec<String>,
     }
     let id = client(org);
-    let resp = tls_client()
+    let resp = shared_http_client()
         .get(paths::iam_url(origin, APPLICATION))
         .query(&[("clientId", id.as_str()), ("responseType", "code")])
         .send()
@@ -249,6 +251,8 @@ pub(crate) enum Done {
 #[derive(Debug, Default)]
 pub struct Ask {
     pub hint: Option<String>,
+    /// How long the sign-in lasts, when shorter than IAM's own lifetimes.
+    pub ttl: Option<Ttl>,
 }
 
 /// Run the full interactive login flow for `brand` and return the tokens.
@@ -311,6 +315,7 @@ pub async fn login(brand: &str, org: Option<&str>, open: bool, ask: &Ask) -> Res
         org,
         &redirect_uri,
         &pkce.verifier,
+        ask.ttl,
         &mut keyboard,
     )
     .await?;
@@ -327,7 +332,14 @@ pub async fn login(brand: &str, org: Option<&str>, open: bool, ask: &Ask) -> Res
     // the first one and then closing the port is the "Can't connect to the
     // server" page.
     let mut waiting = vec![stream];
-    let mut exchange = std::pin::pin!(exchange_code(origin, org, &code, &redirect_uri, &verifier));
+    let mut exchange = std::pin::pin!(exchange_code(
+        origin,
+        org,
+        &code,
+        &redirect_uri,
+        &verifier,
+        ask.ttl
+    ));
     let tokens = loop {
         tokio::select! {
             result = &mut exchange => {
@@ -477,11 +489,9 @@ pub async fn userinfo(brand: &str, access_token: &str) -> Result<UserInfo> {
 }
 
 pub(crate) async fn userinfo_at(origin: &str, access_token: &str) -> Result<UserInfo> {
-    let resp = tls_builder()
-        .timeout(USERINFO_TIMEOUT)
-        .build()
-        .context("building the IAM client")?
+    let resp = shared_http_client()
         .get(paths::endpoint(origin, USERINFO))
+        .timeout(USERINFO_TIMEOUT)
         .bearer_auth(access_token)
         .send()
         .await
@@ -546,16 +556,20 @@ async fn exchange_code(
     code: &str,
     redirect_uri: &str,
     verifier: &str,
+    ttl: Option<Ttl>,
 ) -> Result<TokenSet> {
-    let resp = tls_client()
+    let (client, lifetime) = (client(org), ttl.map(Ttl::seconds));
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("client_id", client.as_str()),
+        ("code_verifier", verifier),
+    ];
+    form.extend(lifetime.as_deref().map(|l| ("lifetime", l)));
+    let resp = shared_http_client()
         .post(paths::endpoint(origin, TOKEN))
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", redirect_uri),
-            ("client_id", client(org).as_str()),
-            ("code_verifier", verifier),
-        ])
+        .form(&form)
         .send()
         .await
         .context("calling IAM token endpoint")?;
@@ -566,7 +580,17 @@ async fn exchange_code(
     }
     let tokens = serde_json::from_str::<TokenSet>(&body).context("parsing token response")?;
     owned(&tokens, org)?;
+    kept(origin, &tokens, ttl).await?;
     Ok(tokens)
+}
+
+/// Refuse a sign-in that outlives the `--ttl` it was asked for, and end it at IAM.
+pub(crate) async fn kept(origin: &str, tokens: &TokenSet, ttl: Option<Ttl>) -> Result<()> {
+    let Some(Err(longer)) = ttl.map(|t| t.holds(&tokens.access_token, now_unix())) else {
+        return Ok(());
+    };
+    revoke(origin, tokens).await?;
+    Err(longer)
 }
 
 /// How long one refresh may take. A connection that stalls fails here, with its
@@ -576,26 +600,28 @@ const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Exchange a refresh token for a fresh access token (RFC 6749 §6), as the
 /// client the credential was issued to.
 ///
-/// The access token IAM mints lives one hour. Without this the CLI holds a
-/// refresh token it never spends, so every command an hour after login fails —
-/// and fails CONFUSINGLY, because a stale token reads downstream as "X-Org-Id
-/// required" or "a validated principal is required" rather than "log in again".
-pub async fn refresh(origin: &str, held: &TokenSet) -> Result<TokenSet> {
+/// Without this the CLI holds a refresh token it never spends, so every command
+/// after the access token ends fails — and fails CONFUSINGLY, because a stale
+/// token reads downstream as "X-Org-Id required" or "a validated principal is
+/// required" rather than "log in again". `ttl` shortens the one access token this
+/// returns; the next refresh is back to IAM's own lifetime.
+pub async fn refresh(origin: &str, held: &TokenSet, ttl: Option<Ttl>) -> Result<TokenSet> {
     let refresh_token = held
         .refresh_token
         .as_deref()
         .context("the stored credential holds no refresh token")?;
     let client = issued(held).map_err(|e| Spent(e.to_string()))?;
-    let resp = tls_builder()
-        .timeout(REFRESH_TIMEOUT)
-        .build()
-        .context("building the IAM client")?
+    let lifetime = ttl.map(Ttl::seconds);
+    let mut form = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("client_id", client.as_str()),
+    ];
+    form.extend(lifetime.as_deref().map(|l| ("lifetime", l)));
+    let resp = shared_http_client()
         .post(paths::endpoint(origin, TOKEN))
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token),
-            ("client_id", client.as_str()),
-        ])
+        .timeout(REFRESH_TIMEOUT)
+        .form(&form)
         .send()
         .await
         .map_err(|e| {
@@ -632,22 +658,23 @@ pub async fn refresh(origin: &str, held: &TokenSet) -> Result<TokenSet> {
 /// [`refresh`] with short jittered backoff (`250ms`, `750ms`, `1500ms`) on
 /// transient gateway/transport failures (`502`/`503`/`504`, `429`, connect
 /// errors, connection reset). Never retries `Spent` (`400`/`401`/`403`) or `500`.
-pub async fn spend(origin: &str, held: &TokenSet) -> Result<TokenSet> {
+pub async fn spend(origin: &str, held: &TokenSet, ttl: Option<Ttl>) -> Result<TokenSet> {
     let delays: Vec<std::time::Duration> = RETRY_BACKOFF_MS
         .iter()
         .map(|&ms| jittered_backoff(ms))
         .collect();
-    spend_with_delays(origin, held, &delays).await
+    spend_with_delays(origin, held, ttl, &delays).await
 }
 
 async fn spend_with_delays(
     origin: &str,
     held: &TokenSet,
+    ttl: Option<Ttl>,
     delays: &[std::time::Duration],
 ) -> Result<TokenSet> {
     let mut attempt = 0usize;
     loop {
-        match refresh(origin, held).await {
+        match refresh(origin, held, ttl).await {
             Ok(fresh) => return Ok(fresh),
             Err(e) if (e.is::<Unsent>() || e.is::<Transient>()) && attempt < delays.len() => {
                 tokio::time::sleep(delays[attempt]).await;
@@ -674,7 +701,7 @@ pub async fn revoke(origin: &str, held: &TokenSet) -> Result<()> {
         return Ok(());
     };
     let client = issued(held)?;
-    let resp = tls_client()
+    let resp = shared_http_client()
         .post(paths::endpoint(origin, REVOKE))
         .form(&[
             ("token", refresh_token),
@@ -750,6 +777,7 @@ enum Arrived {
 /// closed the port the browser was about to return to — Safari's "Can't connect
 /// to the server" while the real code sat in its address bar. No refusal spends
 /// the verifier, so the race simply goes on.
+#[allow(clippy::too_many_arguments)]
 async fn arrive(
     listener: &TcpListener,
     state: &str,
@@ -757,6 +785,7 @@ async fn arrive(
     org: Option<&str>,
     redirect_uri: &str,
     verifier: &str,
+    ttl: Option<Ttl>,
     keyboard: &mut Keyboard,
 ) -> Result<Arrived> {
     let mut browser = std::pin::pin!(capture_callback(listener, state, origin));
@@ -773,8 +802,9 @@ async fn arrive(
                 let code = r?
                     .code
                     .ok_or_else(|| anyhow!("no authorization code in callback"))?;
-                match exchange_code(origin, org, &code, redirect_uri, verifier).await {
+                match exchange_code(origin, org, &code, redirect_uri, verifier, ttl).await {
                     Ok(tokens) => return Ok(Arrived::Pasted(tokens)),
+                    Err(err) if err.is::<Longer>() => return Err(err),
                     Err(err) => println!(
                         "That code was refused ({err:#}). Paste the URL the browser \
                          lands on, or finish signing in there."
@@ -1510,6 +1540,53 @@ mod tests {
         );
     }
 
+    /// `--ttl` reaches IAM with the code, and a sign-in that comes back longer is
+    /// ended there rather than returned for filing.
+    #[tokio::test]
+    async fn wire_a_sign_in_asks_for_its_length_and_refuses_a_longer_one() {
+        let (origin, seen) = stand(|req| {
+            let life = if req.contains("code=short") {
+                900
+            } else {
+                604_800
+            };
+            let token = claims_jwt(&format!(
+                r#"{{"owner":"hanzo","name":"z","azp":"hanzo-cli","exp":{}}}"#,
+                now_unix() + life
+            ));
+            (
+                "200 OK",
+                format!(
+                    r#"{{"access_token":"{token}","token_type":"Bearer","refresh_token":"rt-1"}}"#
+                ),
+            )
+        })
+        .await;
+        let redirect = "http://127.0.0.1:1/callback";
+        let ttl = "15m".parse().ok();
+
+        exchange_code(&origin, None, "short", redirect, "v", ttl)
+            .await
+            .unwrap();
+        let err = exchange_code(&origin, None, "long", redirect, "v", ttl)
+            .await
+            .unwrap_err();
+        assert!(err.is::<Longer>(), "{err}");
+        exchange_code(&origin, None, "long", redirect, "v", None)
+            .await
+            .unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen[0].contains("lifetime=900") && seen[1].contains("lifetime=900"));
+        assert!(
+            seen[2].contains(REVOKE) && seen[2].contains("token=rt-1"),
+            "{}",
+            seen[2]
+        );
+        assert!(!seen[3].contains("lifetime="), "{}", seen[3]);
+    }
+
     /// The code is exchanged through `--as`'s client, and a token for another
     /// org is refused rather than returned for filing.
     #[tokio::test]
@@ -1531,7 +1608,7 @@ mod tests {
         .await;
         let redirect = "http://127.0.0.1:1/callback";
 
-        let tokens = exchange_code(&origin, Some("admin"), "right", redirect, "v")
+        let tokens = exchange_code(&origin, Some("admin"), "right", redirect, "v", None)
             .await
             .unwrap();
         assert_eq!(
@@ -1540,7 +1617,7 @@ mod tests {
                 .to_string(),
             "admin/z"
         );
-        let err = exchange_code(&origin, Some("admin"), "wrong", redirect, "v")
+        let err = exchange_code(&origin, Some("admin"), "wrong", redirect, "v", None)
             .await
             .unwrap_err()
             .to_string();
@@ -1576,7 +1653,7 @@ mod tests {
         })
         .await;
 
-        refresh(&origin, &issued_to("admin-cli", "rt-1"))
+        refresh(&origin, &issued_to("admin-cli", "rt-1"), None)
             .await
             .unwrap();
         revoke(&origin, &issued_to("admin-cli", "rt-1"))
@@ -1586,7 +1663,7 @@ mod tests {
             access_token: claims_jwt(r#"{"owner":"lux","name":"z","aud":["lux-cli"]}"#),
             ..issued_to("", "rt-lux")
         };
-        refresh(&origin, &aud).await.unwrap();
+        refresh(&origin, &aud, None).await.unwrap();
         {
             let seen = seen.lock().unwrap();
             assert_eq!(seen.len(), 3);
@@ -1610,7 +1687,10 @@ mod tests {
             access_token: jwt("admin", "z"),
             ..issued_to("", "rt-x")
         };
-        let err = refresh(&origin, &nameless).await.unwrap_err().to_string();
+        let err = refresh(&origin, &nameless, None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("names no client"), "{err}");
         let err = revoke(&origin, &nameless).await.unwrap_err().to_string();
         assert!(err.contains("names no client"), "{err}");
@@ -1652,7 +1732,7 @@ mod tests {
             }
         })
         .await;
-        let refused = refresh(&origin, &issued_to("admin-cli", "rt-old"))
+        let refused = refresh(&origin, &issued_to("admin-cli", "rt-old"), None)
             .await
             .unwrap_err();
         assert!(refused.is::<Spent>(), "{refused}");
@@ -1664,13 +1744,16 @@ mod tests {
             access_token: jwt("admin", "z"),
             ..issued_to("", "rt-x")
         };
-        assert!(refresh(&origin, &nameless).await.unwrap_err().is::<Spent>());
-        let denied = refresh(&origin, &issued_to("admin-cli", "rt-denied"))
+        assert!(refresh(&origin, &nameless, None)
+            .await
+            .unwrap_err()
+            .is::<Spent>());
+        let denied = refresh(&origin, &issued_to("admin-cli", "rt-denied"), None)
             .await
             .unwrap_err();
         assert!(denied.is::<Spent>(), "{denied}");
         for transient in ["rt-down", "rt-busy", "rt-slow"] {
-            let err = refresh(&origin, &issued_to("admin-cli", transient))
+            let err = refresh(&origin, &issued_to("admin-cli", transient), None)
                 .await
                 .unwrap_err();
             assert!(!err.is::<Spent>(), "{transient}: {err}");
@@ -1678,7 +1761,7 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gone = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
-        assert!(!refresh(&gone, &issued_to("admin-cli", "rt"))
+        assert!(!refresh(&gone, &issued_to("admin-cli", "rt"), None)
             .await
             .unwrap_err()
             .is::<Spent>());
@@ -1709,7 +1792,7 @@ mod tests {
                 _ => |_| ("500 Internal Server Error", String::new()),
             })
             .await;
-            let err = spend_with_delays(&origin, &issued_to("admin-cli", "rt-once"), &fast)
+            let err = spend_with_delays(&origin, &issued_to("admin-cli", "rt-once"), None, &fast)
                 .await
                 .unwrap_err();
             assert!(!err.is::<Spent>(), "{status}: {err}");
@@ -1764,7 +1847,7 @@ mod tests {
             std::time::Duration::from_millis(2),
             std::time::Duration::from_millis(3),
         ];
-        let fresh = spend_with_delays(&origin, &issued_to("hanzo-cli", "rt-1"), &fast)
+        let fresh = spend_with_delays(&origin, &issued_to("hanzo-cli", "rt-1"), None, &fast)
             .await
             .unwrap();
         assert_eq!(fresh.refresh_token.as_deref(), Some("rt-2"));
@@ -1823,10 +1906,17 @@ mod tests {
         .unwrap();
         let q: HashMap<_, _> = url.query_pairs().into_owned().collect();
         assert_eq!(q["client_id"], "admin-cli");
-        let tokens = exchange_code(&origin, org, "pasted", "http://127.0.0.1:1/callback", "V")
-            .await
-            .unwrap();
-        let fresh = refresh(&origin, &tokens).await.unwrap();
+        let tokens = exchange_code(
+            &origin,
+            org,
+            "pasted",
+            "http://127.0.0.1:1/callback",
+            "V",
+            None,
+        )
+        .await
+        .unwrap();
+        let fresh = refresh(&origin, &tokens, None).await.unwrap();
         revoke(&origin, &fresh).await.unwrap();
 
         let seen = seen.lock().unwrap();
@@ -1878,7 +1968,7 @@ mod tests {
     async fn wire_a_client_granted_the_device_code_signs_in_by_it_as_itself() {
         let (origin, seen) = stand(lux).await;
         assert!(served(&origin, Some("lux")).await.unwrap());
-        let tokens = crate::iam::device::login(&origin, "hanzo", Some("lux"), None)
+        let tokens = crate::iam::device::login(&origin, "hanzo", Some("lux"), None, None)
             .await
             .unwrap();
         owned(&tokens, Some("lux")).unwrap();
@@ -1968,6 +2058,7 @@ mod tests {
             "S",
             &Ask {
                 hint: Some("z@hanzo.ai".into()),
+                ttl: None,
             },
         )
         .unwrap();
@@ -2465,6 +2556,7 @@ mod tests {
             None,
             "http://127.0.0.1:1/callback",
             "V",
+            None,
             &mut keyboard,
         )
         .await
@@ -2503,6 +2595,7 @@ mod tests {
             None,
             "http://127.0.0.1:1/callback",
             "V",
+            None,
             &mut keyboard,
         )
         .await
@@ -2580,17 +2673,31 @@ mod tests {
             }
         });
 
-        let denied = exchange_code(&origin, None, "nope", "http://127.0.0.1/callback", "ver")
-            .await
-            .unwrap_err()
-            .to_string();
+        let denied = exchange_code(
+            &origin,
+            None,
+            "nope",
+            "http://127.0.0.1/callback",
+            "ver",
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(denied.contains("token exchange failed"), "{denied}");
         assert!(denied.contains("invalid_grant"), "{denied}");
 
-        let garbled = exchange_code(&origin, None, "garbled", "http://127.0.0.1/callback", "ver")
-            .await
-            .unwrap_err()
-            .to_string();
+        let garbled = exchange_code(
+            &origin,
+            None,
+            "garbled",
+            "http://127.0.0.1/callback",
+            "ver",
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(garbled.contains("parsing token response"), "{garbled}");
 
         let tokens = exchange_code(
@@ -2599,19 +2706,20 @@ mod tests {
             "the-code",
             "http://127.0.0.1/callback",
             "the-verifier",
+            None,
         )
         .await
         .unwrap();
         assert!(tokens.access_token.contains('.'), "{}", tokens.access_token);
         assert_eq!(tokens.refresh_token.as_deref(), Some("rt-next"));
 
-        let spent = refresh(&origin, &issued_to("hanzo-cli", "nope"))
+        let spent = refresh(&origin, &issued_to("hanzo-cli", "nope"), None)
             .await
             .unwrap_err()
             .to_string();
         assert!(spent.contains("token refresh refused"), "{spent}");
 
-        let fresh = refresh(&origin, &issued_to("hanzo-cli", "rt-1"))
+        let fresh = refresh(&origin, &issued_to("hanzo-cli", "rt-1"), None)
             .await
             .unwrap();
         assert_eq!(fresh.refresh_token.as_deref(), Some("rt-2"));
@@ -2636,11 +2744,11 @@ mod tests {
         drop(listener);
 
         for err in [
-            exchange_code(&origin, None, "c", "http://127.0.0.1/callback", "v")
+            exchange_code(&origin, None, "c", "http://127.0.0.1/callback", "v", None)
                 .await
                 .unwrap_err()
                 .to_string(),
-            refresh(&origin, &issued_to("hanzo-cli", "rt"))
+            refresh(&origin, &issued_to("hanzo-cli", "rt"), None)
                 .await
                 .unwrap_err()
                 .to_string(),

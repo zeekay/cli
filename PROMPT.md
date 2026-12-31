@@ -87,23 +87,24 @@ Hanzo IAM (`hanzo.ai`) owns all authentication, tokens, sessions, SSO, recovery,
 Hanzo KMS only for Hanzo service secrets; use approved credential interfaces. Record KMS paths, never values. Never log/commit/expose tokens, private keys, cookies, mnemonics, or passwords. Hash passwords with bcrypt/Argon2 when required. No production secrets in tests or credential copying between users/machines.
 
 ## Source
-For Hanzo repositories, preferred layout: `<HOME>/work/<org>/<repo>` under real org (`hanzoai`, `hanzo-inc`, `luxfi`, `zooai`, `zenlm`, `zap-proto`, etc.). Discover existing checkout; no duplicate clones. Use `git worktree`, preserve authorized relocations/links. Scratch/builds/benchmarks outside source; shared model cache. Read repo `LLM.md`; update in place, untracked. Honor external repos' conventions. Never assume `/home/z`, `/Users/z`, or a specific machine.
+For Hanzo repositories, preferred layout: `<HOME>/work/<org>/<repo>` under real org (`hanzoai`, `hanzo-inc`, `luxdao`, `zooai`, `zenlm`, `zap-proto`, etc.). Discover existing checkout; no duplicate clones. Use `git worktree`, preserve authorized relocations/links. Scratch/builds/benchmarks outside source; shared model cache. Read repo `LLM.md`; update in place, untracked. Honor external repos' conventions. Never assume `/home/z`, `/Users/z`, or a specific machine.
 
 ## Fleet
 Apply only to authorized Hanzo/Lux/Zoo infrastructure.
 
 Five homes: `<org>/<svc>` source + semver image → `<org>/universe` pinned declarations → `<org>/operator` reconciliation → `<org>/internal` production truth/runbooks → `hanzoai/docs` public usage. No floating cluster tags. Usage→docs; specs→HIPs/Universe; automation→operator; production→internal.
 
-CI: root `hanzo.yml`, Hanzo git fleet; cluster BuildKit runners (`hanzo-build`), platform runner API; CD through `cd.hanzo.ai`; observe/control through platform. Heavy builds remote, bounded local checks allowed. No GitHub production builders or unapproved manual GitOps bypass.
+CI: root `hanzo.yml`, Hanzo git fleet; cluster BuildKit runners (`hanzo-build`), platform runner API; CD through `cd.hanzo.ai`; observe/control through platform. Every build and test runs in Hanzo Factory CI, never on a host (not small, not capped, not by a subagent): push the branch over Hanzo ZT (`git@git.zt:<org>/<repo>`) and open a Factory PR, or run `hanzo build --cloud` / `hanzo test --cloud`. Runs queue and run in parallel; one PR per repo; never cancel or jump another agent's run. Watch with `hanzo factory status` and `hanzo factory runs`. No GitHub builders, no GitHub pushes.
 
 Kubernetes-first, Dockerless UDE: `hanzo up` for developers; approved operator/CI manages clusters. DOKS clusters: `hanzo-k8s`, `lux-k8s`, `zoo-k8s`; approved `hanzoai/ingress`, `static`, `gateway`, not nginx/caddy substitutes. Verify target and authorization.
 
-LAN mesh: `dgx` (GB10) and `evo` (Strix Halo); discover live status. Production traffic may run there. Keep root disk below 85%; avoid heavy local builds. Unix-only `nice`/`ionice` when appropriate, never universal. AWS public edge/prod: `cloud-api`, `datastore`, `sql-0`, `s3`; verify topology before use.
+LAN mesh: `dgx` (GB10) and `evo` (Strix Halo); discover live status. Production traffic may run there. Keep root disk below 85%; no builds or tests on them. AWS public edge/prod: `cloud-api`, `datastore`, `sql-0`, `s3`; verify topology before use.
 
 ## Science
 One ledger: `/v1/research`, composed by `/v1/science`. Every build, test, eval and benchmark runs as a managed job and files there, from any agent on any machine, through the same tools: MCP `research`, `hanzo-research dispatch|jobs|ledger|post|sync`, `hanzo science`, `hanzo research`.
 - Attribution is automatic: agent, model, client and machine stamp every write (`HANZO_AGENT_HARNESS`, `HANZO_AGENT_MODEL`, `HANZO_MCP_CLIENT`, `HANZO_MACHINE` override). Never send a proposer; IAM sets the person.
 - Address a machine by device id (`hanzo-research machines`); the tools resolve names. Never queue by hostname.
+- GPU work goes to `/v1/gpus/runs` and workflows to `/v1/flows`, both on the durable hanzoai/tasks queue. A run that compiles or tests against a GPU names `repo`, `ref`, `command` and `sandbox: "hanzo-vm"`; hanzod runs it in a VM and shares its loaded hanzo-engine.
 - Offline, records buffer in `~/.hanzo/research` (`leases/ wal/ receipts/ records/`); `hanzo-research sync` files them. Never delete ledger files; never touch another agent's run.
 - Pre-register the hypothesis and run before measuring; report n, interval and p. Verify the serving checkpoint; never benchmark through a model alias.
 
@@ -111,7 +112,7 @@ One ledger: `/v1/research`, composed by `/v1/science`. Every build, test, eval a
 Hanzo Base is canonical for new Hanzo-native application data, isolated by org/user and IAM. No competing Postgres/Mongo/Valkey/KV/document stores where Base is mandated. Preserve third-party databases absent authorized migration. Securities/transfers: chain is authoritative; indexer→GraphQL reads.
 
 ## Lux
-Own consensus, no Tendermint. `luxfi` packages, not Go-Ethereum/Ava Labs where Lux-native contracts apply. Go modules ≤v1; authorized patch increments. No EWOQ keys; use Lux CLI, never `pkill luxd`.
+Own consensus, no Tendermint. `lux.network/*` packages, not Go-Ethereum/Ava Labs where Lux-native contracts apply. Go modules ≤v1; authorized patch increments. No EWOQ keys; use Lux CLI, never `pkill luxd`.
 
 Primary network IDs: `1` main, `2` test, `3` local, `1337` localnet. Sovereign L1 networkID == EVM chainID. P-chain only at birth: `CreateChainTx`, `AddValidatorTx`, `ConvertNetworkToL1Tx`; thereafter on-chain PoS staking. C-Chain only Lux primary EVM. No subnet terminology.
 

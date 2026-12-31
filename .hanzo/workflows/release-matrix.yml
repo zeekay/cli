@@ -4,15 +4,14 @@ name: Release Matrix (CLI)
 # `.hanzo/workflows/` rather than `.github/workflows/`. Moved there Nov 21,
 # 2026: while it sat under `.github/`, GitHub queued a dead copy against a
 # label nothing offers on every tag (six runs sat queued Nov 21 alone), beside
-# the one real build on the forge.
+# the one real build on the Factory.
 #
-# `runs-on: linux-amd64` was always a GIT.HANZO.AI label. It is one of 28
-# advertised by the git-runner pool (hanzo/git-runner-0..9, registered to
-# http://hanzo-git.hanzo.svc), every one mapping to
-# docker://catthehacker/ubuntu:act-24.04. github.com has never had a runner
-# carrying it — the org has zero runners at any level, because the ARC scale set
-# that once served this label is gone (no `autoscalingrunnersets` CRD remains in
-# the cluster).
+# The runners are git.hanzo.ai's. A job runs in the fleet's Nix-built runner
+# image (oci.hanzo.ai/hanzoai/runner), as a user who cannot become root. That
+# image has no FHS library set: a downloaded rustc or Node does not start on it
+# (libz.so.1, libstdc++.so.6), so Rust comes from hanzoai/ci's
+# bin/rust-toolchain and Node from the image itself. github.com has no runner
+# carrying these labels at all.
 #
 # While this file sat in `.github/workflows/`, BOTH hosts ran it: Hanzo Git
 # reads `.hanzo/workflows` AND `.github/workflows`, so every tag started two
@@ -23,13 +22,18 @@ name: Release Matrix (CLI)
 #
 # NEVER set `runs-on: ubuntu-latest` here. That label was removed from the pool
 # deliberately after an upstream workflow wedged all 10 runners; a job asking for
-# it queues for its full 24h timeout and reports NO error. Use the fleet labels.
+# it queues for its full 24h timeout and reports NO error. Use the fleet labels:
+# `heavy-linux-amd64` (about 8 GiB) for all five build legs, `linux-amd64`
+# (about 4 GiB) for the jobs that only publish. Each leg compiles the 1.9 MB
+# `generated.rs` in release mode, its peak memory is unmeasured, and an
+# out-of-memory kill costs a whole queued attempt. There is one amd64 slot, so a
+# label changes the memory a job gets, not how many run.
 #
 # Every `hanzo` platform binary is cross-built from that ONE Linux pool — no
 # macOS or Windows runner exists, or is needed. `cargo-zigbuild` uses Zig as the
 # cross-linker, so a single amd64 host emits linux-{amd64,arm64}, windows-amd64
-# and macos-{amd64,arm64}. That is what makes a docker-only, linux-only runner
-# pool sufficient to ship all five targets.
+# and macos-{amd64,arm64}. That is what makes a linux-only runner pool
+# sufficient to ship all five targets.
 #
 # What made the matrix build "everywhere" finally possible:
 #   - reqwest on rustls (OpenSSL gone) — no per-arch OpenSSL headers.
@@ -42,31 +46,75 @@ name: Release Matrix (CLI)
 # A target that cannot build must be ABSENT, not listed-and-failing: a red release
 # is indistinguishable from a broken one, and a pending target wedged the matrix
 # before v1.2.0. Every target here produces a real binary from this pool.
+#
+# REHEARSAL. Run this workflow by hand on a BRANCH and it builds, tests and
+# packages all five targets and prints their checksums, and publishes nothing:
+# every step that publishes, or reads a publishing secret, requires
+# `refs/tags/v*` in its `if:`, and its script refuses any other ref again. An
+# attempt costs hours in the queue; do this before the tag, not with it.
+#
+# A STEP THAT HOLDS A PUBLISHING SECRET takes its programs from the image only
+# (`PATH=/bin:/usr/bin`), runs with an empty HOME, and calls `curl -q` so no rc
+# file is read. Dependency code runs earlier in a build leg and could otherwise
+# leave a `curl` on PATH or a `.curlrc` for that step to find. This is not a
+# boundary: the same user can still write $GITHUB_ENV or read the runner.
 
 on:
   workflow_dispatch:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
+# The Factory's job token only reads: every write goes to github.com with
+# GH_PAT or to npm with a KMS credential.
 permissions:
-  contents: write
+  contents: read
 
 env:
   ZIG_VERSION: '0.13.0'
   ZIG_SHA256: 'd45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea'
   ZIGBUILD_VERSION: '0.23.0'
-  ZIGBUILD_SHA256: 'c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373'
+  ZIGBUILD_SHA256: 'f0aa9cc8220a84788c6e4a9b6d80422f041659227b680fdef982d5a8ddffddb4'
+  # hanzoai/ci programs, each pinned by commit and content.
+  CI_RUST_PIN: '70160a6990b52342b3e3675d8b3f3286f386c204'
+  CI_RUST_SHA256: '3efcd26cc5ad1d219c5348039ecf89df200790835d8854605b1fd198fd823d00'
+  CI_KMS_PIN: '36c6937a47d66d04116d64354f800dd6560a38d5'
+  CI_KMS_SHA256: 'ff4578c149a95be420ccfd6975853ac29a385302c40bb84a129ef1b556d8e545'
+  # The Factory and the API drop for a minute at a time, and a leg lost to one such
+  # answer costs hours of queue. `retry LABEL COMMAND...` tries 12 times, 10 s
+  # apart, only while the error looks like an outage. The Factory also answers 401
+  # when IAM is away, so `flaky` retries that; a real refusal is still a refusal
+  # on the twelfth try. Defined once, and only evaluated before any dependency
+  # code has run in the job.
+  RETRY: |
+    transport='returned error: (429|5[0-9]{2})|HTTP 5[0-9]{2}|Could not resolve|Failed to connect|Couldn.t connect|Connection (refused|reset|timed out|died)|timed out|early EOF|RPC failed|hung up|Empty reply|unexpected disconnect|SSL_ERROR|SSL connection|TLS connect error|spurious network|failed to download|did not answer'
+    flaky="$transport|returned error: 401|Authentication failed|could not read Username|IAM unavailable"
+    retry() {
+      local label=$1 n rc err; shift
+      err="$(mktemp)"
+      for ((n = 1; n <= 12; n++)); do
+        if "$@" 2>"$err"; then
+          cat "$err" >&2; rm -f "$err"
+          echo "$label: try $n of 12 succeeded" >&2; return 0
+        else
+          rc=$?
+        fi
+        cat "$err" >&2
+        if [ "$n" = 12 ] || ! grep -qE "$flaky" "$err"; then rm -f "$err"; return "$rc"; fi
+        echo "$label: try $n of 12 failed, again in 10 s" >&2
+        sleep 10
+      done
+    }
   MACOS_SDK_URL: 'https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz'
   MACOS_SDK_SHA256: 'cd4f08a75577145b8f05245a2975f7c81401d75e9535dcffbb879ee1deefcbf4'
 
 jobs:
   build:
     name: ${{ matrix.target.id }}
-    runs-on: [linux-amd64]
+    runs-on: [heavy-linux-amd64]
     strategy:
       fail-fast: false
-      # ONE TARGET AT A TIME. Five cross-builds are five rustup downloads, five
-      # `cargo install cargo-zigbuild` compiles and five release links landing
+      # ONE TARGET AT A TIME. Five cross-builds are five toolchain downloads,
+      # five dependency fetches and five release links landing
       # on one runner host's disk at once. On 2026-09-15 that host was already
       # at ~50% iowait and 86% full, and the fleet's edge went down with it. A
       # release that takes five times as long is worth a fleet that stays up;
@@ -75,17 +123,20 @@ jobs:
       matrix:
         target:
           - { id: linux-amd64,   rust: x86_64-unknown-linux-gnu,  bin: hanzo,     host: true }
-          - { id: linux-arm64,   rust: aarch64-unknown-linux-gnu, bin: hanzo }
-          - { id: windows-amd64, rust: x86_64-pc-windows-gnu,      bin: hanzo.exe }
+          - { id: linux-arm64,   rust: aarch64-unknown-linux-gnu, bin: hanzo,     }
+          - { id: windows-amd64, rust: x86_64-pc-windows-gnu,      bin: hanzo.exe, }
           - { id: darwin-amd64,  rust: x86_64-apple-darwin,        bin: hanzo,     apple: true }
           - { id: darwin-arm64,  rust: aarch64-apple-darwin,       bin: hanzo,     apple: true }
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # A tag is a claim about what the binary IS. v1.3.0 once shipped a 1.2.0
       # binary because nothing checked the tag against the crate. Refuse to
       # publish a mislabeled release.
       - name: Tag matches the crate
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
           v="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')"
@@ -95,11 +146,38 @@ jobs:
           }
           echo "tag matches crate: v$v"
 
+      # A release is created on github.com at the built commit, and GitHub
+      # answers 422 for a commit it does not have. Ask in the first minute, not
+      # after the build. The upload step reads the commit from here, taken before
+      # any dependency code has run.
+      - name: The mirror has this commit
+        id: mirror
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TOKEN: ${{ secrets.GH_PAT }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in refs/tags/v*) ;; *) echo "::error::only a v* tag publishes, not $GITHUB_REF"; exit 1 ;; esac
+          export PATH=/bin:/usr/bin
+          HOME="$(mktemp -d)"; export HOME
+          unset XDG_CONFIG_HOME
+          [ -n "${TOKEN:-}" ] || { echo "::error::a release needs the org secret GH_PAT"; exit 1; }
+          sha="$(git rev-parse 'HEAD^{commit}')"
+          code="$(curl -q -sS --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/commits/$sha")"
+          case "$code" in
+            200) echo "sha=$sha" >> "$GITHUB_OUTPUT" ;;
+            404|422) echo "::error::the mirror github.com/$REPO does not have $sha: merge to main and wait for the mirror"; exit 1 ;;
+            *) echo "::error::GitHub answered $code asking for $sha (is GH_PAT still valid?)"; exit 1 ;;
+          esac
+
       # Zig IS the C toolchain now. `build-essential` is only for the host link
-      # (`cargo install`, the host test); OpenSSL and dbus dev packages are GONE
+      # (the toolchain's own check, build scripts, the host test); OpenSSL and dbus dev packages are GONE
       # because nothing links them anymore. curl+jq publish; xz extracts Zig+SDK.
       #
-      # ASK WHETHER THEY ARE THERE FIRST. The runner image carries all five, and
+      # ASK WHETHER THEY ARE THERE FIRST. The runner image carries them, and
       # the job runs as a user who cannot become root: under the sandbox `sudo`
       # is on a nosuid filesystem and answers "effective uid is not 0", which
       # failed v8.5.158 on every target in twenty seconds with the toolchain it
@@ -109,55 +187,48 @@ jobs:
         run: |
           set -euo pipefail
           missing=""
-          for t in cc curl jq tar xz; do command -v "$t" >/dev/null || missing="$missing $t"; done
-          [ -n "$missing" ] || { echo "the toolchain is here: cc curl jq tar xz"; exit 0; }
+          for t in cc gcc make git curl jq tar xz; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          [ -n "$missing" ] || { echo "the toolchain is here: cc gcc make git curl jq tar xz"; exit 0; }
           apt=apt-get; [ "$(id -u)" = 0 ] || apt="sudo apt-get"
-          $apt update
-          $apt install -y --no-install-recommends build-essential curl jq tar xz-utils
+          $apt -o Acquire::Retries=12 update
+          $apt -o Acquire::Retries=12 install -y --no-install-recommends build-essential git curl jq tar xz-utils
 
-      # `toolchain: stable` is STATED, not inferred from the `@stable` ref.
-      # dtolnay/rust-toolchain reads the branch name out of `github.action_ref`
-      # to decide the toolchain — that is GitHub-runner behaviour, and act_runner
-      # on our own Hanzo Git does not reproduce it, so the action received an empty
-      # input and failed with "'toolchain' is a required input".
-      #
-      # It only ever broke ONE target, which is why it looked like a linux-amd64
-      # problem: linux-amd64 is the sole `host: true` entry, so it alone runs
-      # `make test` -> the drift gate, and the gate's own workflow carried the
-      # same step. Four targets shipped, the fifth did not, and the release
-      # looked healthy while missing the only binary our own amd64 sandbox can
-      # run.
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target.rust }}
+      # The publishing steps only run on a tag, with PATH cut to the image's
+      # directories. Ask for every tool they use on that same PATH here, where a
+      # rehearsal reaches it.
+      - name: Tools the publishing jobs need
+        if: matrix.target.host
+        run: |
+          set -euo pipefail
+          export PATH=/bin:/usr/bin
+          missing=""
+          for t in bash node npm git perl sed awk base64 sha256sum jq curl mktemp cut grep head tr basename cp rm cat sleep; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          [ -z "$missing" ] || { echo "::error::the runner lacks:$missing"; exit 1; }
+          echo "node $(node --version), npm $(npm --version)"
 
       - name: Zig (the cross-linker)
         run: |
           set -euo pipefail
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          curl -fsSL --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
           echo "${ZIG_SHA256}  zig.tar.xz" | sha256sum -c -
           mkdir -p "$HOME/zig"
           tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
           echo "$HOME/zig" >> "$GITHUB_PATH"
 
-      # The upstream release binary, checksum-pinned, instead of a `cargo install`
-      # compile that each of the five legs repeated from nothing. The compile is
-      # kept as the fallback so a missing asset slows a release and does not stop
-      # it. The sha256 is that of the x86_64-unknown-linux-gnu tarball at
-      # ZIGBUILD_VERSION; bump the two together.
+      # The upstream release binary, checksum-pinned. The musl build: it is
+      # static, so it asks the runner image for no libraries. The sha256 is that
+      # of the x86_64-unknown-linux-musl tarball at ZIGBUILD_VERSION; bump the
+      # two together.
       - name: cargo-zigbuild
         run: |
           set -euo pipefail
           BIN="$HOME/.cargo/bin"; mkdir -p "$BIN"
-          if curl -fsSL "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${ZIGBUILD_VERSION}/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" -o zigbuild.tar.xz \
-             && echo "${ZIGBUILD_SHA256}  zigbuild.tar.xz" | sha256sum -c - \
-             && tar -xf zigbuild.tar.xz -C "$BIN" --strip-components=1 cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild; then
-            echo "cargo-zigbuild $("$BIN/cargo-zigbuild" --version) from the release binary"
-          else
-            echo "::warning::release binary unusable; compiling cargo-zigbuild ${ZIGBUILD_VERSION}"
-            cargo install cargo-zigbuild --version "${ZIGBUILD_VERSION}" --locked
-          fi
+          n=cargo-zigbuild-x86_64-unknown-linux-musl
+          curl -fsSL --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 "https://github.com/rust-cross/cargo-zigbuild/releases/download/v${ZIGBUILD_VERSION}/$n.tar.xz" -o zigbuild.tar.xz
+          echo "${ZIGBUILD_SHA256}  zigbuild.tar.xz" | sha256sum -c -
+          tar -xf zigbuild.tar.xz -C "$BIN" --strip-components=1 "$n/cargo-zigbuild"
+          "$BIN/cargo-zigbuild" --version
+          echo "$BIN" >> "$GITHUB_PATH"
 
       # Zig ships no macOS frameworks (Security/CoreServices/CoreFoundation, which
       # the native keychain links). Vendor a pinned SDK and point SDKROOT at it.
@@ -165,11 +236,35 @@ jobs:
         if: matrix.target.apple
         run: |
           set -euo pipefail
-          curl -fsSL "${MACOS_SDK_URL}" -o macsdk.tar.xz
+          curl -fsSL --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 "${MACOS_SDK_URL}" -o macsdk.tar.xz
           echo "${MACOS_SDK_SHA256}  macsdk.tar.xz" | sha256sum -c -
           tar -xf macsdk.tar.xz -C "$HOME"
           echo "SDKROOT=$HOME/MacOSX11.3.sdk" >> "$GITHUB_ENV"
 
+      - name: The job token, for the dependency fetch
+        env:
+          JOB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$JOB_TOKEN" > "$RUNNER_TEMP/job-token"
+
+      # THE COMPILER is hanzoai/ci's bin/rust-toolchain: a pinned Rust release,
+      # verified by checksum and run through the image's own loader. rustup's
+      # binaries do not start here (`libz.so.1`). It is read by commit from the
+      # Factory and checked by content. It exists only while its command runs, so
+      # scripts/release-build.sh is that command: fetch, test, build.
+      #
+      # THE DEPENDENCIES: Cargo.lock names git repositories on the Factory and
+      # one of them, hanzoai/rsi, is private. The script reads them with this
+      # job's own token, sent as a header, for the fetch and nothing else.
+      #
+      # The token arrives in a 0600 file written by a step of its own, so no
+      # shell above cargo ever had it in its environment (`unset` does not clear
+      # /proc/<pid>/environ). The script deletes the file before anything
+      # compiles. This prevents accidents and casual reads, NOT a determined
+      # dependency: steps share a user with the runner, which holds the token.
+      #
       # Tests GATE the artifact, and THE DRIFT GATE IS ONE OF THEM. The command
       # tree is a CLAIM about what the server serves, and a release is the moment
       # that claim reaches users — so `tests/spec_drift.rs` puts it to the evidence
@@ -199,12 +294,30 @@ jobs:
       # on its subject at all. The Makefile owns the one invocation that builds the
       # tools first and runs the whole workspace; a second spelling here is a
       # second thing to keep true, and this is the copy that guards the artifact.
-      - name: Test — including the drift gate, in both directions
-        if: matrix.target.host
-        run: make test
+      - name: Test (linux-amd64, drift gate included) and build
+        env:
+          # Left alone, cargo follows the host's cores, not the pod's memory.
+          CARGO_BUILD_JOBS: '4'
+          RUSTC_WRAPPER: ''
+          CARGO_BUILD_RUSTC_WRAPPER: ''
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          factory="$(mktemp -d)"
+          git init -q "$factory"
+          eval "$RETRY"
+          GIT_TERMINAL_PROMPT=0 retry "hanzoai/ci" git -C "$factory" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_RUST_PIN"
+          git -C "$factory" cat-file blob "$CI_RUST_PIN:bin/rust-toolchain" > "$RUNNER_TEMP/rust-toolchain"
+          echo "$CI_RUST_SHA256  $RUNNER_TEMP/rust-toolchain" | sha256sum -c -
+          # exec and -u: whatever the runner exports by itself stops here too.
+          exec env -u JOB_TOKEN -u GITHUB_TOKEN -u ACTIONS_RUNTIME_TOKEN JOB_TOKEN_FILE="$RUNNER_TEMP/job-token" \
+            bash "$RUNNER_TEMP/rust-toolchain" 1.100.1 -- \
+            bash scripts/release-build.sh "${{ matrix.target.rust }}" "${{ matrix.target.host && 'test' || 'build' }}"
 
-      - name: Build
-        run: cargo zigbuild --release --bin hanzo --locked --target ${{ matrix.target.rust }}
+      # The script removes it; this covers a failure before the script started.
+      - name: Remove the job token file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/job-token"
 
       - name: Package
         run: |
@@ -214,8 +327,35 @@ jobs:
           asset="hanzo-${{ matrix.target.id }}.tar.gz"
           tar -czf "$asset" -C "$(dirname "$out")" "${{ matrix.target.bin }}"
           sha256sum "$asset" > "$asset.sha256"
+          tar -tzf "$asset"
+          ls -l "$asset"
+          cat "$asset.sha256"
           echo "packaged $asset"
 
+      # Hand the built archive and checksum straight to the `release` job so the
+      # Factory-native hanzo.sh/releases S3 mirror reads this run's own outputs
+      # with zero GitHub download dependency. `continue-on-error` keeps an
+      # unavailable artifact store from failing the build leg.
+      - name: Upload built target artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: hanzo-${{ matrix.target.id }}
+          path: |
+            hanzo-${{ matrix.target.id }}.tar.gz
+            hanzo-${{ matrix.target.id }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+      # THE LIMIT OF THE PUBLISHING STEPS, known and not fixed. On a tag run the
+      # shell of the upload step below is found on a PATH that starts with
+      # ~/.cargo/bin, and $GITHUB_ENV can carry BASH_ENV or LD_PRELOAD. So
+      # dependency code that ran earlier in this job can take GH_PAT; the
+      # hardening inside the step stops accidents only. The fix is to build and
+      # publish in separate jobs, which needs files passed between jobs, and no
+      # run on record shows upload-artifact working on this Factory.
+      #
       # Publish STRAIGHT from the build job, over the REST API.
       #
       # No artifact round-trip: the org's artifact storage quota is exhausted and
@@ -235,18 +375,26 @@ jobs:
       # v1.9.15 and v1.9.16 all failed exactly here, which is why users are
       # still on v1.9.12.
       #
-      # GH_PAT is an org secret at git.hanzo.ai/hanzoai (repo-level secrets are
-      # empty; org secrets inherit) — the same one cloud publishes with. BUILD
-      # happens on Hanzo Git; DISTRIBUTION stays on GitHub Releases because
-      # hanzo.sh downloads from github.com/hanzoai/cli releases.
-      # Crossing that boundary is the one thing this step needs a credential for.
+      # Primary distribution is Factory-native via `hanzo.sh/releases` (S3
+      # mirror) and Hanzo Factory releases (`git.hanzo.ai`).
       - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           TOKEN: ${{ secrets.GH_PAT }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          SHA: ${{ steps.mirror.outputs.sha }}
         run: |
           set -euo pipefail
+          case "$GITHUB_REF" in refs/tags/v*) ;; *) echo "::error::only a v* tag publishes, not $GITHUB_REF"; exit 1 ;; esac
+          export PATH=/bin:/usr/bin
+          HOME="$(mktemp -d)"; export HOME
+          unset XDG_CONFIG_HOME
+          [ -n "${TOKEN:-}" ] || { echo "::error::the draft upload needs the org secret GH_PAT"; exit 1; }
+          # The commit that was built. Without it the mirror creates the tag on
+          # whatever its main is at that moment.
+          sha="${SHA:?the mirror step did not name the commit}"
+          absent="the mirror github.com/$REPO does not have $sha: merge to main and wait for the mirror"
           api="https://api.github.com/repos/$REPO"
           uploads="https://uploads.github.com/repos/$REPO"
           auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
@@ -258,31 +406,105 @@ jobs:
           # v8.5.158 went out with no linux-amd64 and v8.5.160 with darwin only.
           # `release` below publishes the draft once every leg has uploaded.
           # /releases/tags/<tag> does not answer for a draft, so read the list.
-          release_id() {
-            curl -s "${auth[@]}" "$api/releases?per_page=100" \
-              | jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty'
+          # Retrying is safe: the release is found before it is created, an asset
+          # is deleted before it is uploaded, and the PATCHes repeat harmlessly.
+          # No -f: so curl retries transport and transient answers (5xx, 408,
+          # 429) and hands any other 4xx straight to the check of the code.
+          retries=(--retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20)
+          # call WANTED_CODE FILE CURL_ARGS...
+          call() {
+            local want=$1 out=$2 code; shift 2
+            code="$(curl -q -sS "${retries[@]}" -o "$out" -w '%{http_code}' "${auth[@]}" "$@")"
+            [[ $code =~ ^($want)$ ]] || { echo "::error::GitHub answered $code to ${*: -1}: $(head -c 300 "$out")" >&2; return 1; }
           }
-          id="$(release_id)"
-          if [ -z "$id" ]; then
-            id="$(curl -s -X POST "${auth[@]}" \
-              -d "$(jq -nc --arg t "$TAG" '{tag_name:$t,name:$t,draft:true,generate_release_notes:true}')" \
-              "$api/releases" | jq -r '.id // empty')"
-          fi
-          # A concurrent job may have created it between our GET and POST; re-read.
-          [ -n "$id" ] || id="$(release_id)"
-          [ -n "$id" ] || { echo "could not create or find release $TAG"; exit 1; }
-
-          for f in "hanzo-${{ matrix.target.id }}.tar.gz" "hanzo-${{ matrix.target.id }}.tar.gz.sha256"; do
-            test -f "$f"
-            # Same name twice would 422; drop the old asset first so re-runs work.
-            old="$(curl -s "${auth[@]}" "$api/releases/$id/assets" | jq -r --arg n "$f" '.[] | select(.name==$n) | .id')"
-            [ -n "$old" ] && curl -s -X DELETE "${auth[@]}" "$api/releases/assets/$old" >/dev/null
-            code="$(curl -s -o /tmp/up.json -w '%{http_code}' -X POST "${auth[@]}" \
-              -H "Content-Type: application/octet-stream" \
-              --data-binary @"$f" "$uploads/releases/$id/assets?name=$f")"
-            [ "$code" = "201" ] || { echo "upload $f failed ($code)"; cat /tmp/up.json; exit 1; }
-            echo "uploaded $f"
+          release_id() {
+            call 200 "$HOME/list.json" "$api/releases?per_page=100"
+            jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty' "$HOME/list.json"
+          }
+          # The POST is sent once per try and the list read again before the
+          # next, so a lost answer does not leave a second draft.
+          id=
+          for ((n = 1; n <= 12; n++)); do
+            id="$(release_id)"
+            [ -z "$id" ] || break
+            code="$(curl -q -sS --connect-timeout 20 -o "$HOME/made.json" -w '%{http_code}' -X POST "${auth[@]}" \
+              -d "$(jq -nc --arg t "$TAG" --arg c "$sha" '{tag_name:$t,target_commitish:$c,name:$t,draft:true,generate_release_notes:true}')" \
+              "$api/releases")" || code=000
+            case "$code" in
+              201) id="$(jq -r '.id // empty' "$HOME/made.json")"; break ;;
+              000|429|5??) echo "create release: try $n of 12 answered $code"; sleep 10 ;;
+              422)
+                jq -r '"github answered: \(.message) \(.errors // [] | tojson)"' "$HOME/made.json"
+                id="$(release_id)"
+                [ -n "$id" ] || { echo "::error::$absent"; exit 1; }
+                break ;;
+              *) echo "::error::GitHub answered $code creating $TAG: $(head -c 300 "$HOME/made.json")"; exit 1 ;;
+            esac
           done
+          [ -n "$id" ] || { echo "::error::could not create or find release $TAG at $sha"; exit 1; }
+          # A draft left by an earlier attempt may name another commit.
+          call 200 "$HOME/one.json" "$api/releases/$id"
+          if [ "$(jq -r .draft "$HOME/one.json")" = true ]; then
+            code="$(curl -q -sS "${retries[@]}" -o "$HOME/patch.json" -w '%{http_code}' -X PATCH "${auth[@]}" \
+              -d "$(jq -nc --arg t "$TAG" --arg c "$sha" '{tag_name:$t,target_commitish:$c,draft:true}')" \
+              "$api/releases/$id")"
+            [ "$code" != 422 ] || { echo "::error::$absent"; exit 1; }
+            [ "$code" = 200 ] || { echo "::error::could not point the draft at $sha ($code)"; exit 1; }
+          fi
+
+          # What this release says about itself comes from what was committed at the
+          # built commit: its release-notes file and, if the gate was waived for this
+          # version, the waiver. Nothing the build wrote is read. The marked block is
+          # replaced whole, so a re-run adds it once and a pasted one does not last.
+          committed() { git --no-replace-objects show "$sha:$1"; }
+          entries="$(committed release-waivers.txt)" || { echo "::error::cannot read release-waivers.txt at $sha"; exit 1; }
+          rows="$(awk -F ' [|] ' -v v="${TAG#v}" '/^[[:space:]]*(#|$)/ { next } NF == 5 && ($2 "") == (v "") { printf "- `%s` fails and is waived for %s. Approved by %s on %s. Reason: %s\n", $1, $2, $3, $4, $5 }' <<<"$entries")"
+          notes=
+          if git --no-replace-objects cat-file -e "$sha:release-notes/${TAG#v}.md" 2>/dev/null; then
+            notes="$(committed "release-notes/${TAG#v}.md")"
+          fi
+          call 200 "$HOME/one.json" "$api/releases/$id"
+          jq --arg t "$TAG" --arg w "$rows" --arg n "$notes" '(.body // "") as $old
+            | ($old | gsub("\n*<!-- committed-notes -->[\\s\\S]*?<!-- /committed-notes -->"; "")) as $kept
+            | ([$n, (if $w == "" then "" else "## This release ships with a known red gate\n\n" + $w end)] | map(select(. != "")) | join("\n\n")) as $said
+            | (if $said == "" then $kept else [$kept, "<!-- committed-notes -->\n" + $said + "\n<!-- /committed-notes -->"] | map(select(. != "")) | join("\n\n") end) as $new
+            | {tag_name:$t, draft:.draft, body:$new, changed: ($new != $old)}' "$HOME/one.json" > "$HOME/notes.json"
+          if [ "$(jq -r .changed "$HOME/notes.json")" = true ]; then
+            jq 'del(.changed)' "$HOME/notes.json" > "$HOME/patch-notes.json"
+            call 200 "$HOME/noted.json" -X PATCH -d @"$HOME/patch-notes.json" "$api/releases/$id"
+          fi
+
+          # upload:begin
+          # A release people can already install from is not taken apart: deleting
+          # an asset to upload another is a 404, or a checksum that does not match,
+          # for whoever installs in between, and a failed upload leaves it gone.
+          call 200 "$HOME/one.json" "$api/releases/$id"
+          if jq -e --arg a "hanzo-${{ matrix.target.id }}.tar.gz" \
+            '[.assets[]?.name] as $n | .draft == false and ($n | index($a)) != null and ($n | index($a + ".sha256")) != null' \
+            "$HOME/one.json" >/dev/null; then
+            echo "kept the published ${{ matrix.target.id }} asset; this run's build is not uploaded"
+          else
+            for f in "hanzo-${{ matrix.target.id }}.tar.gz" "hanzo-${{ matrix.target.id }}.tar.gz.sha256"; do
+              test -f "$f"
+              for ((n = 1; n <= 12; n++)); do
+                # Same name twice would 422; drop the old asset first so re-runs
+                # and retries work.
+                call 200 "$HOME/assets.json" "$api/releases/$id/assets"
+                old="$(jq -r --arg n "$f" '.[] | select(.name==$n) | .id' "$HOME/assets.json")"
+                [ -z "$old" ] || call '204|404' "$HOME/del.json" -X DELETE "$api/releases/assets/$old"
+                code="$(curl -q -sS --connect-timeout 20 -o "$HOME/up.json" -w '%{http_code}' -X POST "${auth[@]}" \
+                  -H "Content-Type: application/octet-stream" \
+                  --data-binary @"$f" "$uploads/releases/$id/assets?name=$f")" || code=000
+                case "$code" in
+                  201) echo "uploaded $f (try $n of 12)"; break ;;
+                  000|429|5??) [ "$n" -lt 12 ] || { echo "::error::upload $f failed ($code) 12 times"; exit 1; }
+                    echo "upload $f: try $n of 12 answered $code"; sleep 10 ;;
+                  *) echo "::error::upload $f failed ($code)"; cat "$HOME/up.json"; exit 1 ;;
+                esac
+              done
+            done
+          fi
+          # upload:end
 
   # PUBLISH THE RELEASE, once every target is on it. The legs upload into a
   # draft and `needs: build` holds this until all five succeeded, so a release is
@@ -295,19 +517,203 @@ jobs:
     runs-on: [linux-amd64]
     steps:
       - name: Publish the draft
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           TOKEN: ${{ secrets.GH_PAT }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          case "$GITHUB_REF" in refs/tags/v*) ;; *) echo "::error::only a v* tag publishes, not $GITHUB_REF"; exit 1 ;; esac
+          export PATH=/bin:/usr/bin
+          HOME="$(mktemp -d)"; export HOME
+          unset XDG_CONFIG_HOME
+          [ -n "${TOKEN:-}" ] || { echo "::error::publishing the draft needs the org secret GH_PAT"; exit 1; }
           api="https://api.github.com/repos/$REPO"
           auth=(-H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json")
-          id="$(curl -s "${auth[@]}" "$api/releases?per_page=100" \
-            | jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty')"
+          # Retrying is safe: one read, and a PATCH that repeats harmlessly. No
+          # -f, so a 4xx other than 408/429 is not retried.
+          retries=(--retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20)
+          code="$(curl -q -sS "${retries[@]}" -o "$HOME/list.json" -w '%{http_code}' "${auth[@]}" "$api/releases?per_page=100")"
+          [ "$code" = 200 ] || { echo "::error::GitHub answered $code listing releases"; exit 1; }
+          id="$(jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .id) // empty' "$HOME/list.json")"
           [ -n "$id" ] || { echo "::error::no release for $TAG; the build legs create it"; exit 1; }
-          curl -fsS -X PATCH "${auth[@]}" -d '{"draft":false}' "$api/releases/$id" \
-            | jq -r '"published \(.tag_name): \(.html_url)"'
+          if [ "$(jq -r --arg t "$TAG" 'first(.[] | select(.tag_name == $t) | .draft)' "$HOME/list.json")" = false ]; then
+            echo "$TAG is already public: nothing to publish"
+            exit 0
+          fi
+          code="$(curl -q -sS "${retries[@]}" -o "$HOME/pub.json" -w '%{http_code}' -X PATCH "${auth[@]}" -d '{"draft":false}' "$api/releases/$id")"
+          [ "$code" = 200 ] || { echo "::error::publishing $TAG answered $code: $(head -c 300 "$HOME/pub.json")"; exit 1; }
+          jq -r '"published \(.tag_name): \(.html_url)"' "$HOME/pub.json"
+
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: install.sh
+
+      - name: Download built target artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hanzo-*
+          path: dist
+          merge-multiple: true
+
+      # The release is already public here and the mirror is a convenience copy,
+      # so nothing in this step may fail the job and hold back npm and the tap:
+      # `continue-on-error`, and a warning that names what was not mirrored.
+      #
+      # Reads directly from this workflow's built artifacts (`dist/`), falling
+      # back to the Factory release URL (`github.server_url`) with zero GitHub
+      # download dependency.
+      #
+      # `latest.txt` and `install.sh` sit outside the per-tag directory, so they
+      # are written only when this tag is not older than the mirror's, decided
+      # once before any upload.
+      - name: Mirror release to Factory-native hanzo.sh/releases (S3)
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          FACTORY_SERVER_URL: ${{ github.server_url }}
+          S3_ENDPOINT: ${{ vars.HANZO_SITES_S3_ENDPOINT || 'https://s3.hanzo.ai' }}
+          S3_BUCKET: ${{ vars.HANZO_SITES_S3_BUCKET || '' }}
+          S3_PREFIX: ${{ vars.HANZO_SITES_S3_PREFIX || 'hanzoai/sh' }}
+          S3_REGION: ${{ vars.HANZO_SITES_S3_REGION || 'us-east-1' }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.HANZO_SITES_S3_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.HANZO_SITES_S3_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in refs/tags/v*) ;; *) echo "::error::only a v* tag publishes, not $GITHUB_REF"; exit 1 ;; esac
+          export PATH=/bin:/usr/bin
+          HOME="$(mktemp -d)"; export HOME
+          unset XDG_CONFIG_HOME
+          # What is still to be mirrored; whatever is left on a failure is named.
+          pending=
+          for t in linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64; do
+            pending="$pending hanzo-$t.tar.gz hanzo-$t.tar.gz.sha256"
+          done
+          pending="$pending SHA256SUMS install.sh latest.txt"
+          stage=
+          finish() {
+            local rc=$?
+            [ -z "$stage" ] || rm -rf "$stage"
+            [ "$rc" = 0 ] || echo "::warning::hanzo.sh/releases mirror FAILED for $TAG. NOT mirrored:$pending. The release is public and unaffected; mirror these by hand."
+          }
+          trap finish EXIT
+          [ -n "${S3_BUCKET:-}" ] && [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || {
+            echo "::warning::not mirrored to hanzo.sh/releases: set vars.HANZO_SITES_S3_BUCKET and secrets HANZO_SITES_S3_ACCESS_KEY, HANZO_SITES_S3_SECRET_KEY"
+            exit 0
+          }
+          stage="$(mktemp -d)"
+          S3_EP="${S3_ENDPOINT%/}"
+          S3_KEY_PREFIX="${S3_PREFIX#/}"
+          S3_KEY_PREFIX="${S3_KEY_PREFIX%/}/releases/${REPO}"
+          # Native curl --aws-sigv4 fallback so hanzoai/runner images without awscli2 mirror cleanly.
+          if command -v aws >/dev/null 2>&1; then
+            export AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=12
+            s3_put() {
+              local src="$1" key="$2" ct="${3:-}" cc="${4:-}"
+              local args=(--endpoint-url "$S3_EP" s3 cp "$src" "s3://${S3_BUCKET}/${key}" --only-show-errors)
+              [ -n "$ct" ] && args+=(--content-type "$ct")
+              [ -n "$cc" ] && args+=(--cache-control "$cc")
+              aws "${args[@]}"
+            }
+            # 0: printed, or absent. 1: could not tell.
+            s3_get() {
+              if aws --endpoint-url "$S3_EP" s3 cp "s3://${S3_BUCKET}/$1" "$stage/s3.get" --only-show-errors 2>"$stage/s3.err"; then
+                cat "$stage/s3.get"
+              else
+                grep -qE '\(404\)|NoSuchKey' "$stage/s3.err" || { cat "$stage/s3.err" >&2; return 1; }
+              fi
+            }
+          else
+            # Not a pipe into grep -q: under pipefail its early exit reads as "absent".
+            [[ "$(curl -q --help all)" == *--aws-sigv4* ]] || {
+              echo "::warning::not mirrored to hanzo.sh/releases: neither aws cli nor curl --aws-sigv4 is available"
+              exit 0
+            }
+            umask 077
+            # curl reads this file as options: a newline would start a new one.
+            user="$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY"
+            [[ $user != *[$'\r\n']* ]] || { echo "::warning::not mirrored to hanzo.sh/releases: an S3 credential holds a line break"; exit 0; }
+            user=${user//\\/\\\\}
+            printf 'user = "%s"\n' "${user//\"/\\\"}" > "$stage/curl-s3.cfg"
+            s3_put() {
+              local src="$1" key="$2" ct="${3:-application/octet-stream}" cc="${4:-}"
+              local sha
+              sha="$(sha256sum "$src" | awk '{print $1}')"
+              local args=(-sS --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 --config "$stage/curl-s3.cfg"
+                --aws-sigv4 "aws:amz:${S3_REGION}:s3"
+                -H "x-amz-content-sha256: ${sha}"
+                -H "Content-Type: ${ct}"
+                -T "$src")
+              [ -n "$cc" ] && args+=(-H "Cache-Control: ${cc}")
+              # No -f: a refusal (4xx) is not retried, and fails on its code.
+              local code
+              code="$(curl -q "${args[@]}" -o "$stage/s3.out" -w '%{http_code}' "${S3_EP}/${S3_BUCKET}/${key}")"
+              [[ $code == 2* ]] || { echo "::error::S3 answered $code to PUT ${key}: $(head -c 300 "$stage/s3.out")"; return 1; }
+            }
+            # 0: printed, or absent. 1: could not tell. No -f, so only outages
+            # are retried and the code says which case this is.
+            s3_get() {
+              local code
+              code="$(curl -q -sS --retry 12 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 \
+                --config "$stage/curl-s3.cfg" --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
+                -H "x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" \
+                -o "$stage/s3.get" -w '%{http_code}' "${S3_EP}/${S3_BUCKET}/$1")" || return 1
+              case "$code" in
+                200) cat "$stage/s3.get" ;;
+                404) ;;
+                *) echo "S3 answered $code to GET $1" >&2; return 1 ;;
+              esac
+            }
+          fi
+          for t in linux-amd64 linux-arm64 windows-amd64 darwin-amd64 darwin-arm64; do
+            for ext in ".tar.gz" ".tar.gz.sha256"; do
+              f="hanzo-${t}${ext}"
+              if [ -s "dist/$f" ]; then
+                cp "dist/$f" "$stage/$f"
+              else
+                curl -q -fsSL --retry 20 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 \
+                  "${FACTORY_SERVER_URL%/}/$REPO/releases/download/$TAG/$f" -o "$stage/$f"
+              fi
+            done
+            (cd "$stage" && sha256sum -c "hanzo-${t}.tar.gz.sha256")
+          done
+          (cd "$stage" && LC_ALL=C sha256sum hanzo-*.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
+          # Never backwards: decided here, once, for every shared object. An
+          # unread latest.txt leaves them as they are.
+          advance=0 cur=
+          if latest="$(s3_get "${S3_KEY_PREFIX}/latest.txt")"; then
+            cur="$(head -1 <<<"$latest" | tr -d '\r\n ')"
+            advance=1
+            if [ -n "$cur" ]; then
+              cur_v="${cur#v}"; new_v="${TAG#v}"
+              cmp="$(awk -v a="$new_v" -v b="$cur_v" 'BEGIN{split(a,pa,".");split(b,pb,".");for(i=1;i<=3;i++){va=pa[i]+0;vb=pb[i]+0;if(va>vb){print 1;exit}if(va<vb){print -1;exit}}print 0}')"
+              [ "$cmp" -ge 0 ] || advance=0
+            fi
+            [ "$advance" = 1 ] || echo "the mirror holds $cur, newer than $TAG: install.sh and latest.txt stay"
+          else
+            echo "::warning::latest.txt on the mirror could not be read: install.sh and latest.txt are NOT updated for $TAG; set them by hand"
+          fi
+
+          for f in "$stage"/hanzo-*.tar.gz "$stage"/hanzo-*.tar.gz.sha256 "$stage/SHA256SUMS"; do
+            s3_put "$f" "${S3_KEY_PREFIX}/$TAG/$(basename "$f")"
+            pending=${pending/ $(basename "$f")/}
+          done
+          if [ "$advance" = 1 ]; then
+            if [ -f install.sh ]; then
+              s3_put install.sh "${S3_KEY_PREFIX}/install.sh" "application/x-sh" "no-store, no-transform"
+            fi
+            pending=${pending/ install.sh/}
+            printf '%s\n' "$TAG" > "$stage/latest.txt"
+            s3_put "$stage/latest.txt" "${S3_KEY_PREFIX}/latest.txt" "text/plain" "no-store, no-transform"
+            echo "mirrored $REPO $TAG -> s3://${S3_BUCKET}/${S3_KEY_PREFIX}/$TAG and advanced latest.txt (prev=${cur:-none})"
+          else
+            echo "mirrored $REPO $TAG -> s3://${S3_BUCKET}/${S3_KEY_PREFIX}/$TAG (shared objects unchanged)"
+          fi
 
   # PUBLISH TO NPM, and only after the release is out.
   #
@@ -329,13 +735,13 @@ jobs:
     runs-on: [linux-amd64]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+      # Node is the image's own. setup-node downloads one that cannot load here
+      # (libstdc++.so.6).
       - name: Version from the tag, never from the file
         run: |
           set -euo pipefail
+          node --version
+          npm --version
           v="${GITHUB_REF_NAME#v}"
           # The tag is the authority. package.json carrying a different number is
           # how a release publishes bytes under a version nobody built.
@@ -350,6 +756,7 @@ jobs:
       # piped into JSON parsing, it preserves HTTP 401/403/404 diagnostics and
       # retries transient failures, without treating a denial as a missing secret.
       - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
         working-directory: npm
         env:
           KMS_CLIENT_ID: ${{ secrets.KMS_CLIENT_ID }}
@@ -357,16 +764,53 @@ jobs:
           KMS_ENDPOINT: ${{ vars.KMS_ENDPOINT || 'https://kms.hanzo.ai' }}
         run: |
           set -euo pipefail
-          curl -fsSL https://raw.githubusercontent.com/hanzoai/ci/1983074a463e15d3c21efd7925babbddedd5daaf/bin/kms -o "$RUNNER_TEMP/kms"
-          NODE_AUTH_TOKEN=$(bash "$RUNNER_TEMP/kms" NPM_TOKEN prod)
+          case "$GITHUB_REF" in refs/tags/v*) ;; *) echo "::error::only a v* tag publishes, not $GITHUB_REF"; exit 1 ;; esac
+          export PATH=/bin:/usr/bin
+          HOME="$(mktemp -d)"; export HOME
+          unset XDG_CONFIG_HOME
+          [ -n "${KMS_CLIENT_ID:-}" ] && [ -n "${KMS_CLIENT_SECRET:-}" ] || { echo "::error::npm needs the secrets KMS_CLIENT_ID and KMS_CLIENT_SECRET"; exit 1; }
+          factory="$(mktemp -d)"
+          git init -q "$factory"
+          eval "$RETRY"
+          GIT_TERMINAL_PROMPT=0 retry "hanzoai/ci" git -C "$factory" fetch -q --depth 1 https://git.hanzo.ai/hanzoai/ci.git "$CI_KMS_PIN"
+          git -C "$factory" cat-file blob "$CI_KMS_PIN:bin/kms" > "$RUNNER_TEMP/kms"
+          echo "$CI_KMS_SHA256  $RUNNER_TEMP/kms" | sha256sum -c -
+          NODE_AUTH_TOKEN=$(retry "NPM_TOKEN" bash "$RUNNER_TEMP/kms" NPM_TOKEN prod)
           [ -n "$NODE_AUTH_TOKEN" ] || { echo "::error::KMS returned an empty NPM_TOKEN"; exit 1; }
           echo "::add-mask::$NODE_AUTH_TOKEN"
           export NODE_AUTH_TOKEN
+          # The file holds the variable's NAME; npm reads the value from the
+          # environment, so the token is never written down.
+          printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$RUNNER_TEMP/.npmrc"
+          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/.npmrc"
           # --ignore-scripts: postinstall fetches a binary, and it must run on the
           # INSTALLING machine, not on this runner where it would bake one
           # platform's binary into the tarball.
-          # --no-provenance: a token publish on Forge 422s without it (same as publish-npm.yml).
-          npm publish --access public --ignore-scripts --no-provenance
+          # --no-provenance: a token publish on Factory 422s without it (same as publish-npm.yml).
+          # Retrying is safe: a version publishes once. After a lost answer the
+          # registry is asked whether it has it; a refusal (4xx) fails at once.
+          name="$(node -p 'require("./package.json").name')"
+          v="${GITHUB_REF_NAME#v}"
+          # npm:begin
+          published() { [ "$(npm view "$name@$v" version --registry https://registry.npmjs.org 2>/dev/null)" = "$v" ]; }
+          for ((n = 1; n <= 12; n++)); do
+            if published; then
+              echo "npm publish: the registry already has $name@$v, nothing to publish"; break
+            fi
+            if npm publish --access public --ignore-scripts --no-provenance --registry https://registry.npmjs.org 2>"$HOME/npm.err"; then
+              cat "$HOME/npm.err" >&2; echo "npm publish: try $n of 12 succeeded"; break
+            else
+              rc=$?
+            fi
+            cat "$HOME/npm.err" >&2
+            if published; then
+              echo "npm publish: the registry has $name@$v (try $n)"; break
+            fi
+            grep -qE 'E5[0-9]{2}|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ERR_SOCKET_TIMEOUT|socket hang up' "$HOME/npm.err" || exit "$rc"
+            [ "$n" -lt 12 ] || exit "$rc"
+            sleep 10
+          done
+          # npm:end
 
   # BUMP THE HOMEBREW TAP, because nothing ever did.
   #
@@ -388,8 +832,8 @@ jobs:
   # disagree, and the formula's own `v#{version}` urls make a release ONE version
   # line and four checksums.
   #
-  # It writes github.com/hanzoai/homebrew-tap, the copy `brew tap` clones, and
-  # reads the sidecars over https from github Releases, where distribution lives.
+  # It writes Hanzo Factory's `hanzoai/homebrew-tap` and reads the `.sha256`
+  # sidecars from `https://hanzo.sh/releases` (falling back to Hanzo Factory).
   tap:
     name: homebrew tap
     needs: release
@@ -397,35 +841,44 @@ jobs:
     runs-on: [linux-amd64]
     steps:
       - name: Point the formula at this release
-        # `brew install hanzoai/tap/hanzo` reads github.com/hanzoai/homebrew-tap,
-        # so that is the repository this writes. It wrote the Hanzo Git copy with
-        # github.token, which is minted per run for THIS repository and cannot
-        # write another; the formula stopped at 1.9.57 while releases reached
-        # 8.5.158, and brew kept installing 1.9.57. GH_PAT is the credential the
-        # build job already uploads release assets to github.com with.
+        if: startsWith(github.ref, 'refs/tags/v')
+        # Pushes the bumped formula to Hanzo Factory's `hanzoai/homebrew-tap`
+        # and reads `.sha256` sidecars from `hanzo.sh/releases` (falling back to
+        # the Factory release URL).
         env:
-          TOKEN: ${{ secrets.GH_PAT }}
+          TOKEN: ${{ secrets.FACTORY_TOKEN || secrets.GH_PAT || github.token }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          FACTORY_SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
-          [ -n "${TOKEN:-}" ] || { echo "::error::the tap bump pushes github.com/hanzoai/homebrew-tap and needs GH_PAT"; exit 1; }
+          case "$GITHUB_REF" in refs/tags/v*) ;; *) echo "::error::only a v* tag publishes, not $GITHUB_REF"; exit 1 ;; esac
+          export PATH=/bin:/usr/bin
+          HOME="$(mktemp -d)"; export HOME
+          unset XDG_CONFIG_HOME
+          [ -n "${TOKEN:-}" ] || { echo "::error::the tap bump pushes hanzoai/homebrew-tap on Hanzo Factory and needs a push token"; exit 1; }
           v="${TAG#v}"
-          tap_url="https://github.com/hanzoai/homebrew-tap"
+          factory_url="${FACTORY_SERVER_URL:-https://git.hanzo.ai}"
+          factory_url="${factory_url%/}"
+          tap_url="${factory_url}/hanzoai/homebrew-tap"
           auth="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          git -c http.extraheader="$auth" clone --depth 1 "$tap_url" tap
+          # Retrying is safe: a failed clone leaves nothing, and pushing the same
+          # commit again changes nothing. Outages only, never a refusal.
+          eval "$RETRY"
+          flaky="$transport"
+          retry "tap clone" git -c http.extraheader="$auth" clone --depth 1 "$tap_url" tap
           git -C tap config --local http.extraheader "$auth"
           f=tap/Formula/hanzo.rb
           test -f "$f"
 
           sed -i "s/^  version \".*\"$/  version \"$v\"/" "$f"
-          # A release's download URLs answer 504 for a few minutes after it leaves
-          # draft (v8.5.919: published 08:11:04, 504 until ~08:14:30), and this job
-          # starts the moment it does. Retrying through that window is the fix;
-          # failing on the first 504 left the formula a release behind.
           for t in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
-            sha="$(curl -fsSL --retry 40 --retry-delay 15 --retry-all-errors \
-              "https://github.com/$REPO/releases/download/$TAG/hanzo-$t.tar.gz.sha256" | cut -d' ' -f1)"
+            sha="$(curl -q -fsSL --retry 20 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 \
+              "https://hanzo.sh/releases/$REPO/$TAG/hanzo-$t.tar.gz.sha256" 2>/dev/null | cut -d' ' -f1 || true)"
+            if [ "${#sha}" -ne 64 ]; then
+              sha="$(curl -q -fsSL --retry 20 --retry-delay 10 --retry-all-errors --retry-connrefused --connect-timeout 20 \
+                "${factory_url}/$REPO/releases/download/$TAG/hanzo-$t.tar.gz.sha256" | cut -d' ' -f1)"
+            fi
             [ ${#sha} -eq 64 ] || { echo "::error::no sha256 sidecar for hanzo-$t at $TAG"; exit 1; }
             # Anchored on the asset name, so each checksum lands under its own url.
             perl -0pi -e "s{(hanzo-$t\.tar\.gz\"\s+sha256 \")[0-9a-f]{64}}{\${1}$sha}" "$f"
@@ -441,5 +894,5 @@ jobs:
           cd tap
           if git diff --quiet; then echo "formula is already at $v"; exit 0; fi
           git -c user.name="Zach Kelling" -c user.email=z@zeekay.io commit --trailer "Co-authored-by: Hanzo Dev <dev@hanzo.ai>" -qam "hanzo $v"
-          git push -q "$tap_url" HEAD:main
+          retry "tap push" git push -q "$tap_url" HEAD:main
           echo "tap now at $v"

@@ -10,6 +10,8 @@ flagship = `hanzoai/python-sdk`, Node `@hanzo/ai`). This repo is the canonical i
 the CLI; discovery/marketing repos link here, never copy it. `LLM.md` is the canonical
 AI instruction file; `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` are tracked symlinks to `LLM.md`.
 
+When Linux runs systemd and the system `hanzo.service` unit is installed, it owns daemon startup. An unavailable private socket never triggers a second user daemon on that host.
+
 **Install / run**:
 - `curl -fsSL https://hanzo.sh | sh` — the ONE published install line, on every surface.
   hanzo.sh drives THIS repo's `install.sh` once per tool (`hanzo`, `hanzo-mcp`, `dev`, `gen`, `zt`);
@@ -136,28 +138,28 @@ The remaining gaps are elsewhere:
   the build already uploaded rather than a second reading of the bytes, and each
   rewrite READ BACK, because an anchor that stops matching would leave the
   previous release's checksum under the new url and say nothing. Four targets:
-  Homebrew has no windows. It pushes the FORGE with `FORGE_TOKEN` and the push
+  Homebrew has no windows. It pushes the Factory with `FACTORY_TOKEN` and the push
   mirror carries it to github, where `brew tap` clones — the first run wrote
   github directly and left git.hanzo.ai a commit behind, with the mirror aimed at
   a github main it no longer contained.
 
-**CI runs on the FORGE. This is the whole story, and both halves bit us.**
+**CI runs on the Factory. This is the whole story, and both halves bit us.**
 - `runs-on: hanzo-build-linux-amd64` is a **git.hanzo.ai** label, advertised by
   the `git-runner-0..9` pool (28 labels, every one mapping to
   `docker://catthehacker/ubuntu:act-24.04`). **github.com has zero runners** at
   org or repo level — the ARC scale set that once served this label is gone,
   down to the `autoscalingrunnersets` CRD.
-- The forge reads BOTH `.hanzo/workflows` and `.github/workflows`; GitHub reads
+- The Factory reads BOTH `.hanzo/workflows` and `.github/workflows`; GitHub reads
   only `.github/workflows`. So a pipeline left under `.github/` runs **twice** —
-  once on the forge, and once on GitHub where nothing can pick it up and the job
+  once on the Factory, and once on GitHub where nothing can pick it up and the job
   queues in silence (v1.9.13's GitHub copy sat 17 hours). Everything CI lives in
   `.hanzo/workflows/` so there is exactly one build per tag.
-- **`github.token` is a FORGE token.** Publishing a GitHub Release with it fails,
+- **`github.token` is a Factory token.** Publishing a GitHub Release with it fails,
   and fails LAST — after checkout, the tag check, Zig, cargo-zigbuild, the macOS
   SDK, the test gate and all five cross-builds have passed. The only symptom is
   `could not create or find release <tag>`. Use `secrets.GH_PAT` (org secret at
   git.hanzo.ai/hanzoai; repo-level secrets are empty and org secrets inherit).
-- The split to keep straight: **BUILD is the forge's, DISTRIBUTION is GitHub's.**
+- The split to keep straight: **BUILD is the Factory's, DISTRIBUTION is GitHub's.**
   hanzo.sh resolves `api.github.com/repos/hanzoai/cli/releases/latest`, so assets
   must land on GitHub Releases no matter where they were compiled. That crossing
   is the one place this pipeline needs a credential.
@@ -206,6 +208,12 @@ Codex fork driven by `dev.rs`), or any agent in `gen:src/agents/`. None is an
 alias of another — naming one runs THAT agent, or fails saying it is not installed. The
 tool is a flag (`--claude`, `--qwen`, `--backend NAME`); bare `hanzo` (no command) and
 `hanzo code` with no index verb are `hanzo dev`.
+
+**The interface is `dev`** (hanzoai/codex, a second binary installed beside `hanzo`).
+In a terminal, our own agent runs inside `hanzo` (`gen:src/app_server/`) and `dev
+--remote unix://…` draws it: one protocol, codex's app server, over a socket only this
+user can open. A task on the command line needs no interface and does not start it.
+Without `dev`, an interactive session stops and names `hanzo upgrade dev`.
 
 ```
 hanzo                      sign in if needed, then the reader's configured agent
@@ -368,7 +376,8 @@ rows greyed with their age, and a sibling the cloud has no reading of is read of
 hanzod (`GET /v1/events/snapshot` at its mesh address, 1.5 s, in parallel, with no
 bearer: hanzod answers it without one, and the address is an unsigned card's): memory and
 loaded models only, the rest `—` with the reason (`not reachable`, `signed out`, `no
-heartbeat`). The mouse is on from before the first frame to every exit (`commands/raw.rs`,
+heartbeat`). Both dashboards use Crossterm's Unix TTY reader so a closed terminal
+cannot trap the input thread in a zero-byte read. The mouse is on from before the first frame to every exit (`commands/raw.rs`,
 also a panic hook): tabs (the whole label, digit included), header items, every list row,
 right-click for the actions menu, the wheel for the list under the pointer, a double-click
 opens the row. Every border is a drag
@@ -546,18 +555,36 @@ carries a `requestId`, which a cloud session start and every operation that decl
 
 **`hanzo link` is the one way to link a computer** (`commands/link.rs`, `link/`).
 **Git to the Factory** (`link git`, `git-ssh`, `auth ssh-cert`):
-`hanzo auth login` then `hanzo link git` (leave it running) is all a push needs:
-`git push git@git.hanzo.zt:<org>/<repo>.git`. `link git` sets git's global
-`core.sshCommand` to `hanzo git-ssh` (it refuses to replace a command that is not
-`git-ssh`; `doctor --fix` sets the same one) and carries `127.0.0.1:2224` to the
-Factory.
+`hanzo auth login` then `hanzo link git` (leave it running) is all a clone or push
+needs: `git@git.zt:<org>/<repo>.git`, or the same under `factory.zt`. `link git`
+sets git's global `core.sshCommand` to `hanzo git-ssh` (it refuses to replace a
+command that is not `git-ssh`; `doctor --fix` sets the same one), writes the
+`Host git.zt factory.zt ...` stanza, records the Factory's host key if the tunnel has
+none, joins the fabric on a first run and carries `127.0.0.1:2224` to the Factory.
+Its supervisor starts zt again when the port stops giving an SSH banner.
+
+Every `git-ssh` run holds `~/.hanzo/run/git-tunnel-<port>.lock` shared for its
+life; ending that tunnel, by a run or by the supervisor, takes it alone for the
+moment of deciding and ending, at most once per 105 s. Known limits:
+
+- A run hung on a dead circuit has no read timeout and keeps its share, so nobody
+  may restart that tunnel until it is ended by hand.
+- The ssh config reader honours `Host` patterns, not `Include` or `Match`.
+- CLI 8.6.6 and plain `ssh` through the same port hold no share, so a restart can
+  still cut them (after two missed 15 s banners).
+- `install.sh` skips its downgrade guard when the installed version is a
+  prerelease or cannot be read, unlike what the README says.
 
 `git-ssh` is a pure-Rust SSH client for Factory hosts, because gitd offers only
 `mlkem768x25519-sha256` and the system OpenSSH may not have it. Its one identity
 is what `auth ssh-cert` writes (`~/.ssh/hanzo_ed25519`, `-cert.pub` beside it),
 minted again when within 5 minutes of expiry; a failed mint fails the push with
-IAM's error. The host key must be in `~/.ssh/known_hosts`. Other hosts go to the
-system `ssh` unchanged; a push to GitHub is refused.
+IAM's error. It mends two failures once each and runs again
+(`git_ssh/recover.rs`): no banner from the tunnel `link git` supervises (that zt
+process is ended and started again; a `HANZO_GIT_ZT_ADDR` tunnel is never
+touched), and "Hanzo IAM does not vouch for this certificate" (a new one is
+minted). Other hosts go to the system `ssh` unchanged; a push to GitHub is
+refused.
 
 `auth git-credential` answers HTTPS git for `factory.hanzo.ai` and
 `git.hanzo.ai` with the IAM access token.
@@ -1039,7 +1066,7 @@ and why.
   It used to be described as a PUSH — cloud's release sending `repository_dispatch:
   spec-update` with `(version, sha, spec_sha256)`. That event was undeliverable in
   both directions: this repo has no `.github/workflows` for GitHub to run, the
-  forge has no repository_dispatch endpoint, and on a push hanzoai/ci's client lane
+  Factory has no repository_dispatch endpoint, and on a push hanzoai/ci's client lane
   is check-only at the LOCKED ref anyway. Across 104 runs the pin moved once, by
   hand. The trigger is deleted; the side WITH runners asks.
 
@@ -1260,13 +1287,13 @@ checkout (`$HANZO_HOST_BIN` overrides; never `$PATH`, where `host` is the DNS to
     Forgetting this is what broke the windows-amd64 release asset in v1.9.3:
     `tokio::net::UnixStream` does not exist there, and no CI caught it because the
     release matrix had been deleted the same day.
-  - Wire notes that will bite a reimplementation: the socket's 4-byte length prefix is
-    BIG-endian and everything inside the frame is LITTLE-endian; a slot's `relOffset`
-    is measured from the slot's own position; `relOffset == 0` is NULL regardless of
-    the length word; an empty field is a `{0,0}` slot, NOT a zero-length entry.
-  - Remote stays HTTPS: zaphttp has no session crypto yet (its transport reserves an
-    X-Wing PQ KEM handshake for later), so TLS still terminates at the ingress. That
-    is the EXCEPTION, and it ends when the ZAP transport carries its own.
+  - Wire notes: local and remote ZAP sessions speak pure binary zero-copy `ZAP\0` v2
+    (`FRAME_RPC_REQ = 0x10` / `FRAME_RPC_RESP = 0x11` locally, `FRAME_ROUTER = 200` on
+    `/v1/ws`) over RFC 6455 Binary WebSocket (`OP_BIN = 0x2`) with little-endian fixed
+    8-byte aligned root slots and relative `{relOffset, length}` pointers (`relOffset == 0`
+    is NULL).
+  - Remote transport uses TLS 1.3 Binary WebSocket (`wss://.../v1/ws`) with `METHOD_ZAP_AUTH`
+    and stateless `"ZPT1"` session tickets.
   - Measured, so nobody has to guess: steady state ~66µs (ZAP/unix) vs ~98µs
     (HTTP/loopback) mean over 3000 requests; isolating the WIRE alone (both over TCP)
     it is ~91µs vs ~100µs. Real but ~32µs — against ~10-20ms of CLI process startup
@@ -1740,7 +1767,7 @@ as a coded 503 instead of a 502 Cloudflare replaces. A body that is not a proble
 (Cloudflare's "error code: 502") is printed as it came; only an EMPTY 503 keeps the old line.
 
 ## spec: pinned to what production serves, and a local alias owns its spelling (2026-11-19)
-The forge `cicd` job's client lane checks `spec/cloud.json` against `https://api.hanzo.ai/v1/openapi.json`,
+The Factory `cicd` job's client lane checks `spec/cloud.json` against `https://api.hanzo.ai/v1/openapi.json`,
 not against the ref in `.spec-lock`. So every cloud deploy turns the check red until someone re-pins.
 Every `main` run from cli#56 (2026-11-16) through cli#60 failed on it ("would gain 53 operations and lose 6").
 Older runs failed too, for causes not checked here. The re-pin moved `.spec-lock`
@@ -1865,7 +1892,7 @@ is said in words: it used to be `export KUBECONFIG=` for everyone, which is a sy
 PowerShell. Windows gives no reliable PowerShell-vs-cmd signal, so it reports `unknown` there.
 
 **Proved vs not, stated where it is true:**
-- Linux x86_64 runs every test, on the forge pool. macOS arm64 and Windows are type-checked (`cargo
+- Linux x86_64 runs every test, on the Factory pool. macOS arm64 and Windows are type-checked (`cargo
   check --target`), not run: this estate has no macOS or Windows runner. `hanzo up plan` says so on
   those machines.
 - The steps' acts run live in this release only as far as this machine allows. The full VM boot is

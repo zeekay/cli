@@ -11,11 +11,12 @@
 //! | `cancel` | `POST /v1/git/runs/{id}/cancel`                         |
 //! | `rerun`  | `POST /v1/git/runs/{id}/rerun`                          |
 //! | `build`  | `POST /v1/build`, then `GET /v1/build/{id}` to its end  |
+//! | `watch`  | `GET /v1/build/{id}` until the accepted build finishes |
 //!
 //! `status` is a view, and its law is the one `hanzo status` keeps: what is
 //! broken leads, and a surface that did not answer is UNAVAILABLE, never zero. A
 //! pool with jobs queued and no runner online is named before anything else, and
-//! a forge that could not be read says so instead of reporting no runners.
+//! a Factory instance that could not be read says so instead of reporting no runners.
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Subcommand;
@@ -58,6 +59,14 @@ pub enum FactoryCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Resume tracking an accepted image build without submitting another build
+    Watch {
+        /// Build job ID printed by factory build
+        id: String,
+        /// Print the finished build as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop a run that has not finished
     Cancel {
         /// The repository, owner/name
@@ -89,7 +98,7 @@ pub enum FactoryCommands {
         /// The image to push, registry/repository:tag
         #[arg(short = 't', long = "tag", value_name = "REF")]
         tag: String,
-        /// Target platforms, e.g. linux/amd64,linux/arm64 [default: every architecture the fleet has]
+        /// Target platform such as linux/amd64. Multiple platforms require a supported Factory lane.
         #[arg(long, value_delimiter = ',')]
         platform: Vec<String>,
         /// Print the finished build as JSON
@@ -100,6 +109,10 @@ pub enum FactoryCommands {
 
 pub async fn run(cmd: FactoryCommands, cfg: &mut Config) -> Result<()> {
     match cmd {
+        FactoryCommands::Watch { id, json } => {
+            validate_build_id(&id)?;
+            watch(&open(cfg).await?, &id, None, json).await
+        }
         FactoryCommands::Status { json } => status(cfg, json).await,
         FactoryCommands::Runs { repo, limit, json } => {
             runs(cfg, repo.as_deref(), limit, json).await
@@ -127,12 +140,33 @@ async fn open(cfg: &mut Config) -> Result<Seam> {
     Ok(seam)
 }
 
+fn transient(status: u16) -> bool {
+    matches!(status, 408 | 502 | 503 | 504)
+}
+
 /// One answer, or why there is none: the status and the server's own words.
 async fn get(seam: &Seam, path: &str, query: &[String]) -> std::result::Result<Value, String> {
-    let Reply { status, body } = seam
-        .send(Method::GET, path, query, None)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    // Only reads can be replayed. A lost POST response may already have queued work.
+    let mut retries = 0;
+    let Reply { status, body } = loop {
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            seam.send(Method::GET, path, query, None),
+        )
+        .await;
+        let failure = match response {
+            Ok(Ok(reply)) if !transient(reply.status) || retries == 2 => break reply,
+            Ok(Ok(reply)) => format!("HTTP {}", reply.status),
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => "request timed out".into(),
+        };
+        if retries == 2 {
+            return Err(failure);
+        }
+        retries += 1;
+        eprintln!("Factory GET {path} failed ({failure}). Retrying {retries}/2");
+        tokio::time::sleep(Duration::from_millis(500 * retries)).await;
+    };
     if !(200..300).contains(&status) {
         return Err(reason(status, &body));
     }
@@ -143,11 +177,35 @@ async fn get(seam: &Seam, path: &str, query: &[String]) -> std::result::Result<V
 }
 
 // ---- status -----------------------------------------------------------------
+// Retain enough information to identify a stale answer without printing upstream
+// response bodies, which may include internal routing or authentication details.
+fn snapshot(body: &Value) -> Value {
+    let p = payload(body);
+    let err = p["sourceErr"].as_str().unwrap_or("");
+    let stale = p["stale"].as_bool().unwrap_or(false) || !err.is_empty();
+    json!({"stale": stale, "fetchedAt": p["fetchedAt"],
+        "refreshError": if err.is_empty(){None} else if err.contains("401 Unauthorized"){Some("Factory authentication failed (401)")}else{Some("Factory refresh failed")}})
+}
+
+fn warn_stale(meta: &Value) {
+    if meta["stale"] == true {
+        eprintln!(
+            "Warning: cached runs from {}. {}. Newer runs may be missing.",
+            meta["fetchedAt"].as_str().unwrap_or("an unknown time"),
+            meta["refreshError"].as_str().unwrap_or("Refresh pending")
+        );
+    }
+}
 
 pub(crate) async fn status(cfg: &mut Config, json: bool) -> Result<()> {
     let seam = open(cfg).await?;
     let (runners, runs) = tokio::join!(get(&seam, RUNNERS_ROUTE, &[]), get(&seam, RUNS_ROUTE, &[]));
-    let doc = compose(runners.and_then(|b| pools(&b)), runs.and_then(|b| rows(&b)));
+    let meta = runs.as_ref().ok().map(snapshot);
+    let mut doc = compose(runners.and_then(|b| pools(&b)), runs.and_then(|b| rows(&b)));
+    if let Some(meta) = meta {
+        warn_stale(&meta);
+        doc["runSnapshot"] = meta;
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
@@ -167,7 +225,7 @@ fn payload(body: &Value) -> &Value {
     }
 }
 
-/// What the forge's runners answered: each pool, and a fault when the forge
+/// What Factory's runners answered: each pool, and a fault when Factory
 /// could not be read.
 fn pools(body: &Value) -> std::result::Result<Value, String> {
     let p = payload(body);
@@ -185,7 +243,8 @@ fn pools(body: &Value) -> std::result::Result<Value, String> {
                 "online": n("online"),
                 "busy": n("busy"),
                 "queued": n("queued"),
-                // A pool with work waiting and no runner up is dead: nothing starts the work.
+                // Legacy JSON flag for a queue without an online runner.
+                // On-demand workers may still be starting.
                 "dead": n("queued") > 0 && n("online") == 0,
             })
         })
@@ -223,24 +282,34 @@ fn verdict_of(run: &Value) -> &str {
     }
 }
 
+// Start times are unset for queued runs and can be out of order after a long wait.
+fn stamp(r: &Value) -> (i64, &str) {
+    (
+        r["id"].as_i64().unwrap_or(0),
+        r["startedAt"].as_str().unwrap_or(""),
+    )
+}
+
 /// The newest run of each repository, broken ones first.
 fn latest(runs: &[Value]) -> Vec<Value> {
-    let stamp = |r: &Value| {
-        (
-            r.get("startedAt")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            r.get("id").and_then(Value::as_i64).unwrap_or(0),
-        )
-    };
-    let mut newest: Vec<(String, &Value)> = Vec::new();
+    let mut index: std::collections::HashMap<(&str, &str), usize> =
+        std::collections::HashMap::with_capacity(runs.len().min(64));
+    let mut newest: Vec<&Value> = Vec::new();
     for r in runs {
-        let repo = repo_of(r);
-        match newest.iter_mut().find(|(name, _)| *name == repo) {
-            Some((_, held)) if stamp(r) > stamp(held) => *held = r,
-            Some(_) => {}
-            None => newest.push((repo, r)),
+        let key = (
+            r.get("org").and_then(Value::as_str).unwrap_or(""),
+            r.get("repo").and_then(Value::as_str).unwrap_or(""),
+        );
+        match index.get(&key).copied() {
+            Some(pos) => {
+                if stamp(r) > stamp(newest[pos]) {
+                    newest[pos] = r;
+                }
+            }
+            None => {
+                index.insert(key, newest.len());
+                newest.push(r);
+            }
         }
     }
     let rank = |r: &Value| match verdict_of(r) {
@@ -248,8 +317,8 @@ fn latest(runs: &[Value]) -> Vec<Value> {
         "queued" | "waiting" | "in_progress" | "running" => 1,
         _ => 2,
     };
-    newest.sort_by_key(|(_, r)| rank(r));
-    newest.into_iter().map(|(_, r)| r.clone()).collect()
+    newest.sort_by_key(|r| rank(r));
+    newest.into_iter().cloned().collect()
 }
 
 /// The page: each surface's answer or why it has none. Never a zero for a
@@ -285,29 +354,29 @@ fn render(doc: &Value) -> Vec<String> {
         if let Some(fault) = r["fault"].as_str() {
             out.push(format!(
                 "  {} ({fault})",
-                "forge runners unreadable".yellow()
+                "Factory runners unreadable".yellow()
             ));
         } else if pools.is_empty() {
             out.push("  none registered, nothing queued".to_string());
         }
-        // dead pools first: work waits there and nothing will start it
+        // Show queues without an online runner first.
         let mut sorted: Vec<&Value> = pools.iter().collect();
         sorted.sort_by_key(|p| !p["dead"].as_bool().unwrap_or(false));
         for p in sorted {
             let n = |k: &str| p[k].as_i64().unwrap_or(0);
             let line = format!(
-                "{:<36} {}/{} online, {} busy, {} queued",
-                p["pool"].as_str().unwrap_or(""),
+                "{:<36} {} online, {} busy, {} queued, {} registered",
+                p["pool"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(unlabelled)"),
                 n("online"),
-                n("runners"),
                 n("busy"),
-                n("queued")
+                n("queued"),
+                n("runners")
             );
             if p["dead"].as_bool().unwrap_or(false) {
-                out.push(format!(
-                    "  {} {line} — queued work and no runner online",
-                    "✗".red()
-                ));
+                out.push(format!("  {} {line} — awaiting runner", "•".yellow()));
             } else {
                 out.push(format!("  {line}"));
             }
@@ -347,10 +416,19 @@ fn run_line(run: &Value) -> String {
         _ => verdict.yellow().to_string(),
     };
     let sha: String = s("sha").chars().take(7).collect();
-    let when = if s("endedAt").is_empty() {
+    let when = if s("endedAt").is_empty() || s("endedAt").starts_with("0001-") {
         s("startedAt")
     } else {
         s("endedAt")
+    };
+    let when = if when.is_empty() || when.starts_with("0001-") {
+        if matches!(verdict, "queued" | "waiting") {
+            "awaiting runner"
+        } else {
+            "—"
+        }
+    } else {
+        when
     };
     format!(
         "{:<32} {:<11} #{:<7} {:<10} {:<8} {}  {}",
@@ -360,7 +438,7 @@ fn run_line(run: &Value) -> String {
         s("branch"),
         sha,
         when.get(..16).unwrap_or(when).replace('T', " "),
-        s("title")
+        format_args!("{}  {}", s("workflow"), s("title"))
     )
 }
 
@@ -369,7 +447,7 @@ fn run_line(run: &Value) -> String {
 async fn runs(cfg: &mut Config, repo: Option<&str>, limit: usize, json: bool) -> Result<()> {
     let repo = repo.map(owner_name).transpose()?;
     let seam = open(cfg).await?;
-    let mut query = vec![format!("limit={limit}")];
+    let mut query = vec![format!("limit={}", limit.clamp(20, 200))];
     if let Some((owner, name)) = &repo {
         query.push(format!("repo={owner}/{name}"));
     }
@@ -382,13 +460,19 @@ async fn runs(cfg: &mut Config, repo: Option<&str>, limit: usize, json: bool) ->
         .cloned()
         .unwrap_or_default();
     if let Some((owner, name)) = &repo {
-        list.retain(|r| repo_of(r) == format!("{owner}/{name}"));
+        list.retain(|r| {
+            r.get("org").and_then(Value::as_str).unwrap_or("") == owner.as_str()
+                && r.get("repo").and_then(Value::as_str).unwrap_or("") == name.as_str()
+        });
     }
+    list.sort_by(|a, b| stamp(b).cmp(&stamp(a)));
     list.truncate(limit);
+    let meta = snapshot(&body);
+    warn_stale(&meta);
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({ "runs": list }))?
+            serde_json::to_string_pretty(&json!({ "runs": list, "runSnapshot": meta }))?
         );
     } else if list.is_empty() {
         println!("no runs");
@@ -472,11 +556,10 @@ fn standing(body: &Value) -> Result<Standing> {
     let p = payload(body);
     let status = p.get("status").and_then(Value::as_str).unwrap_or("");
     match status {
-        "succeeded" => match p
-            .get("digest")
-            .and_then(Value::as_str)
-            .filter(|d| d.starts_with("sha256:"))
-        {
+        "succeeded" => match p.get("digest").and_then(Value::as_str).filter(|d| {
+            d.strip_prefix("sha256:")
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        }) {
             Some(d) => Ok(Standing::Done(d.to_string())),
             None => bail!("the build succeeded but the door reported no digest"),
         },
@@ -576,8 +659,11 @@ pub(crate) async fn build(
         body: accepted,
     } = seam
         .send(Method::POST, BUILD_ROUTE, &[], Some(body))
-        .await?;
+        .await.with_context(||format!("Factory lost the submission response for {tag}. Check the build queue before resubmitting"))?;
     if !(200..300).contains(&status) {
+        if transient(status) || status >= 500 {
+            bail!("Factory returned HTTP {status} for {tag}. Submission is unconfirmed. Check the build queue before resubmitting");
+        }
         bail!("{BUILD_ROUTE}: {}", reason(status, &accepted));
     }
     let id = payload(&accepted)
@@ -586,37 +672,65 @@ pub(crate) async fn build(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| anyhow!("{BUILD_ROUTE} accepted the build and named no id"))?
         .to_string();
-    eprintln!("build {id} queued for {tag}");
+    validate_build_id(&id)?;
+    eprintln!("build {id} queued for {tag}. Resume with `hanzo factory watch {id}`");
+    watch(&seam, &id, Some((tag, &accepted)), json).await
+}
 
+fn validate_build_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        bail!("invalid Factory build ID")
+    }
+    Ok(())
+}
+
+async fn watch(seam: &Seam, id: &str, submitted: Option<(&str, &Value)>, json: bool) -> Result<()> {
     let mut last = String::new();
-    let digest = loop {
-        tokio::time::sleep(POLL).await;
-        let path = format!("{BUILD_ROUTE}/{id}");
-        let answer = get(&seam, &path, &[])
-            .await
-            .map_err(|e| anyhow!("{path}: {e}"))?;
+    let path = format!("{BUILD_ROUTE}/{id}");
+    let mut interval = POLL;
+    loop {
+        let answer = get(seam, &path, &[]).await.map_err(|e| {
+            anyhow!("Could not read build {id} ({e}). Resume with `hanzo factory watch {id}`")
+        })?;
         match standing(&answer).with_context(|| format!("build {id}"))? {
             Standing::Going(s) => {
                 if s != last {
                     eprintln!("build {id} {s}");
                     last = s;
+                    interval = POLL;
                 }
+                tokio::time::sleep(interval).await;
+                interval = (interval * 2).min(Duration::from_secs(15));
             }
-            Standing::Done(d) => break d,
-            Standing::Failed(why) => bail!("build {id} failed: {why}"),
+            Standing::Done(digest) => {
+                let (tag, record) = submitted
+                    .unwrap_or_else(|| (payload(&answer)["image"].as_str().unwrap_or(""), &answer));
+                if tag.is_empty() {
+                    bail!("build {id} returned no image name");
+                }
+                let repo = tag
+                    .rsplit_once(':')
+                    .filter(|(_, suffix)| !suffix.contains('/'))
+                    .map_or(tag, |(r, _)| r);
+                let pushed = format!("{repo}@{digest}");
+                if json {
+                    let mut done = payload(record).clone();
+                    done["status"] = json!("succeeded");
+                    done["digest"] = json!(digest);
+                    done["pushed"] = json!(pushed);
+                    println!("{}", serde_json::to_string_pretty(&done)?);
+                } else {
+                    println!("{pushed}");
+                }
+                return Ok(());
+            }
+            Standing::Failed(why) => bail!("build {id} failed: {why} (GET {path}/logs)"),
         }
-    };
-    let pushed = format!("{}@{digest}", tag.rsplit_once(':').map_or(tag, |(r, _)| r));
-    if json {
-        let mut done = payload(&accepted).clone();
-        done["status"] = json!("succeeded");
-        done["digest"] = json!(digest);
-        done["pushed"] = json!(pushed);
-        println!("{}", serde_json::to_string_pretty(&done)?);
-    } else {
-        println!("{pushed}");
     }
-    Ok(())
 }
 
 /// Read a Factory Git/CI JSON surface (`GET /v1/git/runners`, `/v1/git/pools`, `/v1/git/workflows`).
@@ -635,6 +749,56 @@ pub(crate) async fn fetch_surface(cfg: &mut Config, path: &str, as_json: bool) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_snapshot_retains_age_without_leaking_upstream_body() {
+        let m = snapshot(
+            &json!({"data":{"sourceErr":"internal endpoint: 401 Unauthorized","fetchedAt":"now"}}),
+        );
+        assert_eq!(m["stale"], true);
+        assert_eq!(m["fetchedAt"], "now");
+        assert!(!m.to_string().contains("internal endpoint"));
+        assert_eq!(snapshot(&json!({"stale":true}))["stale"], true);
+    }
+    #[tokio::test]
+    async fn watch_recovers_from_gateway_errors_without_resubmitting() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let seam = Seam::for_http_test(
+            format!("http://{}", socket.local_addr().unwrap()),
+            "test",
+            None,
+        );
+        let server = tokio::spawn(async move {
+            for status in ["502 Bad Gateway", "503 Service Unavailable", "200 OK"] {
+                let (stream, _) = socket.accept().await.unwrap();
+                let mut s = BufReader::new(stream);
+                let mut line = String::new();
+                s.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /v1/build/bld_test "));
+                loop {
+                    line.clear();
+                    assert_ne!(s.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = if status == "200 OK" {
+                    json!({"status":"succeeded","image":"oci.hanzo.ai/hanzoai/test:sha-1","digest":format!("sha256:{}", "a".repeat(64))}).to_string()
+                } else {
+                    "{}".to_owned()
+                };
+                s.get_mut().write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            watch(&seam, "bld_test", None, true),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+    }
     use super::*;
 
     fn run(org: &str, repo: &str, id: i64, started: &str, status: &str, conclusion: &str) -> Value {
@@ -647,6 +811,21 @@ mod tests {
     }
 
     #[test]
+    fn on_demand_queue_distinguishes_registrations_from_live_workers() {
+        let body = json!({"pools": [pool("linux-amd64", 287, 0, 0, 3)]});
+        let doc = compose(pools(&body), Ok(json!([])));
+        let text = render(&doc).join("\n");
+        assert!(
+            text.contains("0 online, 0 busy, 3 queued, 287 registered"),
+            "{text}"
+        );
+        assert!(text.contains("awaiting runner"), "{text}");
+        assert!(!text.contains("✗") && !text.contains("idle"), "{text}");
+        assert_eq!(doc["runners"]["pools"][0]["runners"], 287);
+        assert_eq!(doc["runners"]["queued"], 3);
+    }
+
+    #[test]
     fn a_pool_with_work_and_no_runner_online_is_dead() {
         let body = json!({"data": [], "pools": [pool("linux-amd64", 2, 0, 0, 3), pool("linux-arm64", 1, 1, 0, 0)]});
         let p = pools(&body).unwrap();
@@ -655,18 +834,18 @@ mod tests {
         assert!(p["fault"].is_null());
     }
 
-    /// The forge that could not be read is not a fleet of none: the fault is carried.
+    /// Factory that could not be read is not a fleet of none: the fault is carried.
     #[test]
-    fn a_forge_that_could_not_be_read_carries_its_fault_and_never_reads_as_zero_runners() {
+    fn a_factory_that_could_not_be_read_carries_its_fault_and_never_reads_as_zero_runners() {
         let body =
-            json!({"data": [], "pools": [], "fault": "the forge's runners could not be read"});
+            json!({"data": [], "pools": [], "fault": "Factory's runners could not be read"});
         let doc = compose(pools(&body), Ok(json!([])));
         assert_eq!(
             doc["runners"]["fault"],
-            json!("the forge's runners could not be read")
+            json!("Factory's runners could not be read")
         );
         let text = render(&doc).join("\n");
-        assert!(text.contains("forge runners unreadable"), "{text}");
+        assert!(text.contains("Factory runners unreadable"), "{text}");
         assert!(!text.contains("none registered"), "{text}");
         assert!(!text.contains("queue: 0"), "{text}");
     }
@@ -747,12 +926,12 @@ mod tests {
     #[test]
     fn a_surface_that_did_not_answer_is_unavailable_with_its_reason() {
         let doc = compose(
-            Err("403 the forge refused this read for you".into()),
+            Err("403 Factory refused this read for you".into()),
             Err("401 x".into()),
         );
         let text = render(&doc).join("\n");
         assert!(
-            text.contains("the forge refused this read for you"),
+            text.contains("Factory refused this read for you"),
             "{text}"
         );
         assert!(
@@ -791,7 +970,49 @@ mod tests {
     }
 
     #[test]
+    fn queued_submission_is_newer_than_late_start() {
+        let prior = run(
+            "org",
+            "repo",
+            41,
+            "2026-12-28T22:00:00Z",
+            "completed",
+            "failure",
+        );
+        let mut pending = run("org", "repo", 42, "0001-01-01T00:00:00Z", "queued", "");
+        pending["endedAt"] = json!("0001-01-01T00:00:00Z");
+        assert_eq!(latest(&[prior, pending.clone()]), vec![pending.clone()]);
+        assert!(run_line(&pending).contains("awaiting runner"));
+        assert!(!run_line(&pending).contains("0001-"));
+    }
+
+    #[test]
+    fn only_transient_read_responses_retry() {
+        for code in [408, 502, 503, 504] {
+            assert!(transient(code));
+        }
+        for code in [200, 400, 401, 403, 404, 409, 422, 429] {
+            assert!(!transient(code));
+        }
+    }
+
+    #[test]
+    fn watch_requires_one_build_id() {
+        validate_build_id("bld_AB-42").unwrap();
+        for id in ["", "../logs", "x?y", "id#", "foo/bar"] {
+            assert!(validate_build_id(id).is_err());
+        }
+    }
+
+    #[test]
     fn a_build_is_done_only_with_a_digest() {
+        for bad in [
+            "sha256:",
+            "sha256:ab",
+            &format!("sha256:{}", "z".repeat(64)),
+        ] {
+            assert!(standing(&json!({"status":"succeeded","digest":bad})).is_err());
+        }
         let digest = format!("sha256:{}", "ab".repeat(32));
         assert_eq!(
             standing(&json!({"status": "succeeded", "digest": digest})).unwrap(),
@@ -824,8 +1045,8 @@ mod tests {
     fn a_remote_becomes_its_https_clone_url_without_credentials() {
         for (remote, want) in [
             (
-                "git@github.com:hanzoai/cli.git",
-                "https://github.com/hanzoai/cli",
+                "git@github.com:example/repo.git",
+                "https://github.com/example/repo",
             ),
             (
                 "ssh://git@git.hanzo.ai/hanzoai/cloud.git",

@@ -13,19 +13,56 @@ fn root() -> hanzo_gen::Root {
 }
 
 #[test]
-fn strict_top_level_grammar_is_exactly_16_nouns_8_lifecycle_verbs_5_onboarding_verbs() {
+fn strict_top_level_grammar_is_exactly_20_nouns_13_lifecycle_verbs_5_onboarding_verbs_and_upgrade() {
     let hand = Cli::command();
     let merged = commands::product::augment(Cli::command());
 
     let expected = [
-        // 16 canonical nouns
-        "dev", "console", "factory", "git", "ci", "cd", "science", "model", "data", "memory",
-        "agent", "compute", "gpu", "cloud", "auth", "config", // 8 universal lifecycle verbs
-        "run", "ps", "logs", "watch", "stop", "resume", "retry", "inspect",
+        // 20 canonical nouns
+        "dev",
+        "console",
+        "factory",
+        "git",
+        "pr",
+        "issue",
+        "ci",
+        "cd",
+        "science",
+        "zoo",
+        "model",
+        "data",
+        "memory",
+        "agent",
+        "compute",
+        "gpu",
+        "cloud",
+        "universe",
+        "auth",
+        "config",
+        // 13 universal lifecycle verbs (including symmetric `up`/`down` and native `build`/`test`/`serve`)
+        "up",
+        "down",
+        "build",
+        "test",
+        "serve",
+        "run",
+        "ps",
+        "logs",
+        "watch",
+        "stop",
+        "resume",
+        "retry",
+        "inspect",
         // 5 onboarding & connection verbs
-        "login", "init", "link", "contribute", "doctor",
+        "login",
+        "init",
+        "link",
+        "contribute",
+        // keeping the tools current
+        "upgrade",
+        "doctor",
     ];
-    assert_eq!(expected.len(), 29);
+    assert_eq!(expected.len(), 39);
 
     let hand_names: Vec<&str> = hand
         .get_subcommands()
@@ -38,13 +75,13 @@ fn strict_top_level_grammar_is_exactly_16_nouns_8_lifecycle_verbs_5_onboarding_v
         .collect();
     assert_eq!(
         hand_names, expected,
-        "hand-written top-level commands must match exact 29"
+        "hand-written top-level commands must match exact 39"
     );
     assert_eq!(
         merged_set, expected_set,
-        "augmented top-level commands must stay strictly 29 (generated cloud products live under `hanzo cloud`)"
+        "augmented top-level commands must stay strictly 39 (generated cloud products live under `hanzo cloud`)"
     );
-    assert_eq!(merged.get_subcommands().count(), 29);
+    assert_eq!(merged.get_subcommands().count(), 39);
 
     // Zero nested `factory git` or `factory ci` duplicates (strict one-way flat grammar).
     let factory = merged.find_subcommand("factory").expect("factory");
@@ -79,19 +116,21 @@ fn strict_top_level_grammar_is_exactly_16_nouns_8_lifecycle_verbs_5_onboarding_v
             "top-level command `{}` must not be hidden",
             sub.get_name()
         );
-        // `gpus` is the one plural a top-level noun answers to.
+        // `gpus` is the one plural a top-level noun answers to, and `deploy` is
+        // what people call `cd`.
         if sub.get_name() == "gpu" {
             continue;
         }
+        let allowed = usize::from(sub.get_name() == "cd");
         assert_eq!(
             sub.get_all_aliases().count(),
-            0,
+            allowed,
             "top-level command `{}` must have zero aliases",
             sub.get_name()
         );
         assert_eq!(
             sub.get_visible_aliases().count(),
-            0,
+            allowed,
             "top-level command `{}` must have zero visible aliases",
             sub.get_name()
         );
@@ -109,8 +148,6 @@ fn strict_top_level_grammar_is_exactly_16_nouns_8_lifecycle_verbs_5_onboarding_v
         "mcp",
         "engine",
         "pull",
-        "up",
-        "down",
         "start",
         "restart",
         "reset",
@@ -264,7 +301,41 @@ fn agent_desktop_and_canonical_nouns_parse() {
     assert_eq!(code.model.as_deref(), Some("enso"));
     assert_eq!(code.positional.as_deref(), Some("browse docs"));
 
-    // All 8 universal lifecycle verbs parse cleanly.
+    // Universal lifecycle verbs parse cleanly (including local & `--cloud` `build`, `test`, `serve`).
+    assert!(Cli::try_parse_from(["hanzo", "build", "--release", "--json"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hanzo", "build", "--arch", "amd64,arm64", "--target", "go"]).is_ok()
+    );
+    assert!(
+        Cli::try_parse_from(["hanzo", "build", "--image", "-t", "ghcr.io/hanzoai/app:v1"]).is_ok()
+    );
+    assert!(Cli::try_parse_from([
+        "hanzo", "build", "./app", "--cloud", "--lang", "bun", "--kind", "web", "-t", "v1.0.0"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "test", "--strict-native", "--json"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hanzo", "test", ".", "--filter", "zooLineage", "--no-cache"]).is_ok()
+    );
+    assert!(Cli::try_parse_from([
+        "hanzo", "test", "--cloud", "--filter", "auth", "--", "--bail"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "serve"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "serve", "./app", "--port", "4000"]).is_ok());
+    assert!(Cli::try_parse_from([
+        "hanzo",
+        "serve",
+        "--cloud",
+        "--domain",
+        "app.hanzo.ai",
+        "--entrypoint",
+        "bun run start"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "cloud", "build", "-t", "app:dev"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "cloud", "serve", "--port", "3300"]).is_ok());
+    assert!(Cli::try_parse_from(["hanzo", "ci", "build", "-t", "ghcr.io/hanzoai/app:1"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "run", "zen7", "hello"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "ps", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "logs", "run-1", "--namespace", "runs"]).is_ok());
@@ -276,6 +347,37 @@ fn agent_desktop_and_canonical_nouns_parse() {
     assert!(Cli::try_parse_from(["hanzo", "resume", "job-1"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "retry", "job-1"]).is_ok());
     assert!(Cli::try_parse_from(["hanzo", "inspect", "run-1", "--json"]).is_ok());
+
+    // Top-level symmetric `hanzo up` / `hanzo down`, `hanzo universe`, and rapid `hanzo cd` verbs parse cleanly.
+    for argv in [
+        ["hanzo", "up"].as_slice(),
+        ["hanzo", "up", "status"].as_slice(),
+        ["hanzo", "up", "ca", "--json"].as_slice(),
+        ["hanzo", "down"].as_slice(),
+        ["hanzo", "down", "--vm"].as_slice(),
+        ["hanzo", "down", "--all-workloads"].as_slice(),
+        ["hanzo", "universe", "guard", "--staged", "--json"].as_slice(),
+        ["hanzo", "universe", "health", "--timeout", "10", "--json"].as_slice(),
+        ["hanzo", "universe", "models", "--models", "zen5,enso"].as_slice(),
+        ["hanzo", "universe", "up", "devnet", "--dry-run"].as_slice(),
+        ["hanzo", "universe", "down", "devnet", "--dry-run"].as_slice(),
+        ["hanzo", "universe", "status", "all", "--json"].as_slice(),
+        ["hanzo", "universe", "cd-publish", "--dry-run", "--app", "cloud"].as_slice(),
+        ["hanzo", "universe", "deploy", "cloud", "--wait", "--auto-rollback"].as_slice(),
+        ["hanzo", "universe", "upgrade", "cloud", "--canary", "--auto-rollback"].as_slice(),
+        ["hanzo", "universe", "rollback", "cloud"].as_slice(),
+        ["hanzo", "universe", "canary", "cloud", "--url", "https://api.hanzo.ai/v1/health"].as_slice(),
+        ["hanzo", "universe", "gate", "--mode", "pre", "--json"].as_slice(),
+        ["hanzo", "universe", "pin", "--verify", "--offline"].as_slice(),
+        ["hanzo", "universe", "hooks", "--check"].as_slice(),
+        ["hanzo", "universe", "review", "--tier-only"].as_slice(),
+        ["hanzo", "cd", "deploy", "cloud", "--wait", "--auto-rollback"].as_slice(),
+        ["hanzo", "cd", "upgrade", "cloud", "--canary", "--auto-rollback"].as_slice(),
+        ["hanzo", "cd", "canary", "cloud"].as_slice(),
+        ["hanzo", "cd", "gate", "--mode", "netpol"].as_slice(),
+    ] {
+        assert!(Cli::try_parse_from(argv).is_ok(), "{argv:?} failed to parse");
+    }
 
     // All 3 onboarding verbs parse cleanly.
     assert!(Cli::try_parse_from(["hanzo", "login"]).is_ok());
@@ -502,7 +604,10 @@ fn a_lone_word_that_is_one_nested_command_names_its_path() {
     // `create` matches multiple nested commands: never fall through silently to `hanzo dev`.
     let e = misspelled(&merged, &line(&["create"]))
         .expect("multiple nested matches must suggest commands rather than launch coding agent");
-    assert!(e.contains("no command `create`: did you mean `hanzo "), "{e}");
+    assert!(
+        e.contains("no command `create`: did you mean `hanzo "),
+        "{e}"
+    );
     assert!(e.contains("`hanzo dev \"create\"`"), "{e}");
     assert!(misspelled(&merged, &line(&["dev", "balance"])).is_none());
     assert!(misspelled(&merged, &line(&["nowhere-in-the-tree"])).is_none());
@@ -759,7 +864,12 @@ fn leading_globals_and_compute_vm_and_link_parse() {
         ["hanzo", "link", "ssh", "--port", "2222"].as_slice(),
         ["hanzo", "link", "git"].as_slice(),
         ["hanzo", "link", "git", "--port", "2222"].as_slice(),
+        ["hanzo", "link", "browser"].as_slice(),
+        ["hanzo", "link", "browser", "--port", "9998", "--bind", "127.0.0.1"].as_slice(),
+        ["hanzo", "link", "status"].as_slice(),
+        ["hanzo", "link", "status", "--json"].as_slice(),
         ["hanzo", "link", "ls"].as_slice(),
+        ["hanzo", "link", "ls", "--json"].as_slice(),
         ["hanzo", "link", "rm", "engine"].as_slice(),
         ["hanzo", "link", "grant", "/home/me/site"].as_slice(),
         ["hanzo", "link", "revoke", "site"].as_slice(),
@@ -776,6 +886,8 @@ fn leading_globals_and_compute_vm_and_link_parse() {
         ["hanzo", "link", "git", "--port", "2222", "--install"].as_slice(),
         ["hanzo", "link", "host", "engine", "127.0.0.1:1235"].as_slice(),
         ["hanzo", "link", "dial", "k8s.hanzo", "26443"].as_slice(),
+        ["hanzo", "link", "--contribute"].as_slice(),
+        ["hanzo", "link", "--stake", "1000"].as_slice(),
         ["hanzo", "link", "0"].as_slice(),
     ] {
         assert!(Cli::try_parse_from(bad).is_err(), "{bad:?} should fail");
@@ -916,4 +1028,112 @@ async fn weights_cli_shows_pending_status_and_blocks_promote_when_compiler_unava
     .await
     .expect_err("Pending revision MUST fail closed on promote");
     assert!(format!("{promote_err:#}").contains("pending/uncompiled"));
+}
+
+#[test]
+fn upgrade_is_a_top_level_command() {
+    for tools in [&[][..], &["hanzo"], &["mcp", "zt", "claude"]] {
+        let line = ["hanzo", "upgrade"]
+            .into_iter()
+            .chain(tools.iter().copied());
+        match Cli::try_parse_from(line).unwrap().command {
+            Some(Commands::Upgrade { tools: got, .. }) => assert_eq!(got, tools),
+            _ => panic!("not the upgrade command: {tools:?}"),
+        }
+    }
+    match Cli::try_parse_from([
+        "hanzo",
+        "upgrade",
+        "--check",
+        "--release-url",
+        "https://hanzo.sh/releases",
+        "--force",
+        "--allow-downgrade",
+        "hanzo",
+    ])
+    .unwrap()
+    .command
+    {
+        Some(Commands::Upgrade {
+            tools,
+            check,
+            release_url,
+            force,
+            allow_downgrade,
+        }) => {
+            assert_eq!(tools, vec!["hanzo"]);
+            assert!(check);
+            assert_eq!(release_url.as_deref(), Some("https://hanzo.sh/releases"));
+            assert!(force);
+            assert!(allow_downgrade);
+        }
+        _ => panic!("not the upgrade command with flags"),
+    }
+    let command = Cli::try_parse_from(["hanzo", "upgrade"])
+        .unwrap()
+        .command
+        .unwrap();
+    assert_eq!(telemetry::label(&command), "upgrade");
+    let argv: Vec<String> = ["hanzo", "cloud", "upgrade", "mcp"]
+        .map(String::from)
+        .into();
+    let e = misspelled(&Cli::command(), &argv).unwrap();
+    assert!(e.contains("did you mean `hanzo upgrade`?"), "{e}");
+}
+
+#[test]
+fn pr_and_issue_commands_parse_cleanly() {
+    for argv in [
+        ["hanzo", "pr", "list", "--state", "open", "--json"].as_slice(),
+        ["hanzo", "pr", "get", "4", "--repo", "cli"].as_slice(),
+        [
+            "hanzo", "pr", "open", "--title", "Add PR CLI", "--head", "feat/pr", "--base", "main",
+        ]
+        .as_slice(),
+        [
+            "hanzo", "pr", "update", "4", "--title", "Updated", "--state", "closed",
+        ]
+        .as_slice(),
+        ["hanzo", "pr", "close", "4"].as_slice(),
+        ["hanzo", "pr", "reopen", "4"].as_slice(),
+        ["hanzo", "pr", "merge", "4"].as_slice(),
+        ["hanzo", "pr", "diff", "4"].as_slice(),
+        ["hanzo", "pr", "comment", "4", "--body", "LGTM"].as_slice(),
+        ["hanzo", "pr", "comments", "4"].as_slice(),
+        [
+            "hanzo", "pr", "review", "4", "--state", "approved", "--body", "Ship it",
+        ]
+        .as_slice(),
+        ["hanzo", "pr", "reviews", "4"].as_slice(),
+        [
+            "hanzo",
+            "pr",
+            "ref",
+            "delete",
+            "refs/heads/feat/old",
+            "--repo",
+            "cli",
+        ]
+        .as_slice(),
+        ["hanzo", "issue", "list", "--state", "open", "--label", "bug"].as_slice(),
+        ["hanzo", "issue", "get", "1"].as_slice(),
+        [
+            "hanzo", "issue", "open", "--title", "Bug", "--body", "Repro", "--label", "bug",
+            "--label", "cli",
+        ]
+        .as_slice(),
+        [
+            "hanzo", "issue", "update", "1", "--state", "closed", "--label", "resolved",
+        ]
+        .as_slice(),
+        ["hanzo", "issue", "close", "1"].as_slice(),
+        ["hanzo", "issue", "reopen", "1"].as_slice(),
+        ["hanzo", "issue", "comment", "1", "--body", "Fixed"].as_slice(),
+        ["hanzo", "issue", "comments", "1"].as_slice(),
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        let cmd = cli.command.expect("subcommand");
+        let expected_label = argv[1];
+        assert_eq!(telemetry::label(&cmd), expected_label);
+    }
 }

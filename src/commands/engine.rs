@@ -808,7 +808,7 @@ pub async fn serve(
     let bin = engine_bin().ok_or_else(|| {
         anyhow!(
             "engine not found. Set HANZO_ENGINE_BIN=/path/to/hanzo-engine (from \
-             github.com/hanzoai/engine), or put `hanzo-engine` on PATH (we do not build the engine \
+             git@git.hanzo.zt:hanzoai/engine.git), or put `hanzo-engine` on PATH (we do not build the engine \
              here — CI/CD does)."
         )
     })?;

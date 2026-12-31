@@ -1426,7 +1426,6 @@ mod tests {
             standalone_legacy_plugins: Vec::new(),
             postgres_backends: 0,
             quasar_port_2380_open: false,
-            kine_port_2379_open: false,
             cloud_version: None,
             cloud_revision: None,
             anomalies: Vec::new(),

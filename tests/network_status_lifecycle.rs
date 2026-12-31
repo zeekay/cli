@@ -25,14 +25,15 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-// ---- Minimal real ZAP-HTTP test server --------------------------------------
+// ---- Minimal real Pure Binary ZAP v2 over Binary WebSocket test server -----
 
 const ZAP_MAGIC: &[u8; 4] = b"ZAP\0";
 const ZAP_HEADER: usize = 16;
-const ZAP_SLOTS: usize = 48;
+const ZAP_REQ_ROOT: usize = 40;
+const ZAP_RESP_ROOT: usize = 24;
 
 fn decode_zap_request_target(frame: &[u8]) -> Option<String> {
-    if frame.len() < ZAP_HEADER + ZAP_SLOTS || &frame[0..4] != ZAP_MAGIC {
+    if frame.len() < ZAP_HEADER + ZAP_REQ_ROOT || &frame[0..4] != ZAP_MAGIC {
         return None;
     }
     let root = u32::from_le_bytes(frame[8..12].try_into().ok()?) as usize;
@@ -51,43 +52,119 @@ fn decode_zap_request_target(frame: &[u8]) -> Option<String> {
 }
 
 fn encode_zap_response(version: u16, status: u16, body: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(ZAP_HEADER + ZAP_SLOTS + body.len());
+    let mut f = Vec::with_capacity(ZAP_HEADER + ZAP_RESP_ROOT + body.len() + 8);
     f.extend_from_slice(ZAP_MAGIC);
     f.extend_from_slice(&version.to_le_bytes());
-    f.extend_from_slice(&(0x02u16 << 8).to_le_bytes()); // FRAME_RESPONSE
+    f.extend_from_slice(&(0x11u16 << 8).to_le_bytes()); // FRAME_RPC_RESP
     f.extend_from_slice(&(ZAP_HEADER as u32).to_le_bytes());
-    f.extend_from_slice(&0u32.to_le_bytes()); // size placeholder
+    f.extend_from_slice(&0u32.to_le_bytes());
 
     let root = f.len();
-    f.resize(root + ZAP_SLOTS, 0);
+    f.resize(root + ZAP_RESP_ROOT, 0);
     f[root..root + 2].copy_from_slice(&status.to_le_bytes());
+    f[root + 4..root + 8].copy_from_slice(&1u32.to_le_bytes());
 
     if !body.is_empty() {
         let start = f.len();
         f.extend_from_slice(body);
-        let slot = root + 32; // RESP_BODY
+        let slot = root + 16; // RESP_PAYLOAD
         let rel = (start - slot) as u32;
         let len = body.len() as u32;
         f[slot..slot + 4].copy_from_slice(&rel.to_le_bytes());
         f[slot + 4..slot + 8].copy_from_slice(&len.to_le_bytes());
     }
 
+    let padded = (f.len() + 7) & !7;
+    f.resize(padded, 0);
     let size = f.len() as u32;
     f[12..16].copy_from_slice(&size.to_le_bytes());
     f
 }
 
 fn read_zap_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
-    let mut prefix = [0u8; 4];
-    stream.read_exact(&mut prefix)?;
-    let len = u32::from_be_bytes(prefix) as usize;
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf)?;
+    use std::io::BufRead;
+    let mut w = stream.try_clone()?;
+    let mut reader = std::io::BufReader::new(stream);
+    let mut line = String::new();
+    let mut key = None;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF in WS upgrade",
+            ));
+        }
+        let t = line.trim_end_matches(['\r', '\n']);
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                key = Some(v.trim().to_string());
+            }
+        }
+    }
+    let Some(key) = key else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "missing Sec-WebSocket-Key",
+        ));
+    };
+    let accept = ::zap::ws::accept_key(&key);
+    let hs = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Protocol: zap\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    w.write_all(hs.as_bytes())?;
+    w.flush()?;
+
+    let mut h2 = [0u8; 2];
+    reader.read_exact(&mut h2)?;
+    let masked = (h2[1] & 0x80) != 0;
+    let len7 = (h2[1] & 0x7F) as usize;
+    let plen = if len7 == 126 {
+        let mut ext = [0u8; 2];
+        reader.read_exact(&mut ext)?;
+        u16::from_be_bytes(ext) as usize
+    } else if len7 == 127 {
+        let mut ext = [0u8; 8];
+        reader.read_exact(&mut ext)?;
+        u64::from_be_bytes(ext) as usize
+    } else {
+        len7
+    };
+    let mut mask = [0u8; 4];
+    if masked {
+        reader.read_exact(&mut mask)?;
+    }
+    let mut buf = vec![0u8; plen];
+    reader.read_exact(&mut buf)?;
+    if masked {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+    }
     Ok(buf)
 }
 
 fn write_zap_frame(stream: &mut UnixStream, frame: &[u8]) -> std::io::Result<()> {
-    stream.write_all(&(frame.len() as u32).to_be_bytes())?;
+    let mut hdr = Vec::with_capacity(10);
+    hdr.push(0x82); // FIN | OP_BIN
+    if frame.len() <= 125 {
+        hdr.push(frame.len() as u8);
+    } else if frame.len() <= 65_535 {
+        hdr.push(126);
+        hdr.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+    } else {
+        hdr.push(127);
+        hdr.extend_from_slice(&(frame.len() as u64).to_be_bytes());
+    }
+    stream.write_all(&hdr)?;
     stream.write_all(frame)?;
     stream.flush()
 }
@@ -215,7 +292,7 @@ impl MockZapDaemon {
                                         ),
                                     };
                                     let bytes = serde_json::to_vec(&body).unwrap();
-                                    let resp = encode_zap_response(1, status, &bytes);
+                                    let resp = encode_zap_response(2, status, &bytes);
                                     let _ = write_zap_frame(&mut stream, &resp);
                                 }
                             }
@@ -235,7 +312,7 @@ impl MockZapDaemon {
                                         _ => (404, json!({ "error": "not found" })),
                                     };
                                     let bytes = serde_json::to_vec(&body).unwrap();
-                                    let resp = encode_zap_response(1, status, &bytes);
+                                    let resp = encode_zap_response(2, status, &bytes);
                                     let _ = write_zap_frame(&mut stream, &resp);
                                 }
                             }
@@ -441,7 +518,11 @@ fn case2_missing_daemon_reports_not_running_with_no_rogue_spawn() {
         Value::Bool(false)
     );
 
-    let out_human = env.hanzo().args(["cloud", "network", "status"]).output().unwrap();
+    let out_human = env
+        .hanzo()
+        .args(["cloud", "network", "status"])
+        .output()
+        .unwrap();
     assert!(out_human.status.success());
     let stdout = String::from_utf8_lossy(&out_human.stdout);
     assert!(stdout.contains("hanzod not running"), "{stdout}");
@@ -511,7 +592,11 @@ fn case3b_socket_refusing_connections_with_live_pid_is_not_deleted() {
     // Live PID (our test process) still recorded in hanzod.pid.
     std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
 
-    let out = env.hanzo().args(["cloud", "network", "status"]).output().unwrap();
+    let out = env
+        .hanzo()
+        .args(["cloud", "network", "status"])
+        .output()
+        .unwrap();
     assert!(
         !out.status.success(),
         "dead socket with live pid must surface error instead of silently deleting"
@@ -614,11 +699,15 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
     {
         let env = TestEnv::new();
         let _daemon = MockZapDaemon::start(&env.data_dir, MockMode::BadWireVersion(99));
-        let out = env.hanzo().args(["cloud", "network", "status"]).output().unwrap();
+        let out = env
+            .hanzo()
+            .args(["cloud", "network", "status"])
+            .output()
+            .unwrap();
         assert!(!out.status.success(), "bad wire version must fail");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("incompatible hanzod runtime"), "{stderr}");
-        assert!(stderr.contains("ZAP wire version 99"), "{stderr}");
+        assert!(stderr.contains("ZAP frame version 99"), "{stderr}");
         assert_eq!(env.spawn_count(), 0);
     }
 
@@ -626,7 +715,11 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
     {
         let env = TestEnv::new();
         let _daemon = MockZapDaemon::start(&env.data_dir, MockMode::GarbageBytes);
-        let out = env.hanzo().args(["cloud", "network", "status"]).output().unwrap();
+        let out = env
+            .hanzo()
+            .args(["cloud", "network", "status"])
+            .output()
+            .unwrap();
         assert!(!out.status.success(), "non-ZAP peer must fail");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("incompatible hanzod runtime"), "{stderr}");
@@ -644,7 +737,11 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
                 chain_running: false,
             },
         );
-        let out = env.hanzo().args(["cloud", "network", "status"]).output().unwrap();
+        let out = env
+            .hanzo()
+            .args(["cloud", "network", "status"])
+            .output()
+            .unwrap();
         assert!(!out.status.success(), "legacy v0.2.5 daemon must fail");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("0.2.5"), "{stderr}");
@@ -663,7 +760,11 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
                 chain_running: false,
             },
         );
-        let out = env.hanzo().args(["cloud", "network", "status"]).output().unwrap();
+        let out = env
+            .hanzo()
+            .args(["cloud", "network", "status"])
+            .output()
+            .unwrap();
         assert!(!out.status.success(), "major v2.0.0 daemon must fail");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("2.0.0"), "{stderr}");
@@ -682,7 +783,11 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
                 chain_running: false,
             },
         );
-        let out = env.hanzo().args(["cloud", "network", "status"]).output().unwrap();
+        let out = env
+            .hanzo()
+            .args(["cloud", "network", "status"])
+            .output()
+            .unwrap();
         assert!(!out.status.success(), "wrong service name must fail");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("other-daemon"), "{stderr}");
@@ -697,7 +802,11 @@ fn case5_incompatible_runtime_and_version_mismatch_surface_clean_errors() {
                 version: "0.6.2".into(),
             },
         );
-        let out = env.hanzo().args(["cloud", "network", "status"]).output().unwrap();
+        let out = env
+            .hanzo()
+            .args(["cloud", "network", "status"])
+            .output()
+            .unwrap();
         assert!(!out.status.success(), "missing routes table must fail");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("routes"), "{stderr}");
@@ -836,7 +945,13 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     // 6. Independent verifier (different HOME / no prover private key!) verifies receipt
     let v1 = verifier
         .hanzo()
-        .args(["cloud", "prove", "verify", receipt_path.to_str().unwrap(), "--json"])
+        .args([
+            "cloud",
+            "prove",
+            "verify",
+            receipt_path.to_str().unwrap(),
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -891,7 +1006,14 @@ fn full_node_network_lifecycle_roles_and_independent_proof_verification() {
     assert!(disable.status.success());
     let leave = operator
         .hanzo()
-        .args(["cloud", "network", "leave", "testnet", "--no-drain", "--json"])
+        .args([
+            "cloud",
+            "network",
+            "leave",
+            "testnet",
+            "--no-drain",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(leave.status.success());

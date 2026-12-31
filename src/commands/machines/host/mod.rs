@@ -88,9 +88,21 @@ pub async fn ensure_linked(cfg: &mut Config) {
             );
         }
         Some(Err(e)) => {
-            crate::warn(&format!("could not auto-link machine: {e:#}"));
+            crate::warn(&unlinked(&format!("{e:#}")));
         }
     }
+}
+
+/// What a failed auto-link means, in words: the sign-in stands.
+fn unlinked(why: &str) -> String {
+    let cause = if why.contains("no pinned digest") {
+        "the hanzod on this machine has no pinned checksum for the program it would run, so it refused"
+    } else {
+        "registering it failed"
+    };
+    format!(
+        "you are signed in. This machine was not added to your devices: {cause} ({why}). `hanzo link git` and git push do not need it."
+    )
 }
 
 /// This machine's `/v1/devices` id from a link, as `ensure_linked` makes it but
@@ -241,6 +253,44 @@ async fn set_machine_share_scope(seam: &Seam, id: &str, scope: &str) -> bool {
         }
         Err(e) => {
             tracing::warn!(machine_id = %id, share_scope = %scope, "could not set machine share_scope={scope}: {e:#}");
+            false
+        }
+    }
+}
+
+/// Best-effort cloud `/v1/devices/{id}/share` scope sync for a linked machine
+/// (used by `hanzo contribute` to elevate to `"network"` on opt-in or revoke
+/// to `"personal"` on disable). Non-fatal when offline, signed out, unlinked,
+/// or in hermetic test mode.
+pub(crate) async fn sync_device_share_scope(cfg: &Config, scope: &str) -> bool {
+    if crate::commands::lifecycle::client::hermetic_test_mode() || !is_signed_in(cfg) {
+        return false;
+    }
+    let Some(id) = cfg
+        .device
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let mut cfg_copy = cfg.clone();
+    match tokio::time::timeout(Duration::from_secs(3), async {
+        let Ok(seam) = Seam::open(&mut cfg_copy, DEFAULT_BRAND).await else {
+            return false;
+        };
+        set_machine_share_scope(&seam, id, scope).await
+    })
+    .await
+    {
+        Ok(ok) => ok,
+        Err(_) => {
+            tracing::warn!(
+                machine_id = %id,
+                share_scope = %scope,
+                "timed out syncing machine share_scope={scope}"
+            );
             false
         }
     }
@@ -503,7 +553,6 @@ pub struct HostLinkOpts {
     pub zap: Option<String>,
     pub share_providers: bool,
     pub private: bool,
-    pub contribute: bool,
     pub once: bool,
     pub json: bool,
 }
@@ -512,8 +561,6 @@ impl HostLinkOpts {
     pub(crate) fn requested_share_scope(&self) -> &'static str {
         if self.private {
             "personal"
-        } else if self.contribute {
-            "network"
         } else {
             "org"
         }
@@ -555,7 +602,6 @@ pub async fn link(cfg: &mut Config, opts: HostLinkOpts) -> Result<Option<Heartbe
                 "providers": providers,
                 "rotated_key": rotated,
                 "share_scope": share_scope,
-                "contribute": opts.contribute,
                 "hanzod_worker_synced": worker_synced,
             }))?
         );

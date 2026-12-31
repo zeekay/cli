@@ -63,8 +63,8 @@ client:
 # them themselves now (hanzoai/cli#71), and `make test` builds them first too.
 # One invocation, in the Makefile.
 #
-# THE LINT GATE HAS TO INSTALL WHAT IT LINTS WITH. `dtolnay/rust-toolchain@stable`
-# provisions rustc and cargo and no components, so `cargo clippy` answered
+# THE LINT GATE HAS TO INSTALL WHAT IT LINTS WITH. The minimal toolchain is
+# rustc and cargo and no components, so `cargo clippy` answered
 # "'cargo-clippy' is not installed for the toolchain" and every main build went
 # red on it — six in a row, while `make test` above passed every one of them. A
 # gate that cannot run is worse than no gate whichever way it lands: red, it
@@ -81,7 +81,8 @@ test:
     run: |
       set -euo pipefail
       export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" RUSTC_WRAPPER=
-      export PATH="$CARGO_HOME/bin:$PATH"
+      . scripts/rust.sh
+      rustup toolchain install stable --profile minimal
       unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
       ro=$(mktemp -d); tmp=$(mktemp -d)
       trap 'chmod u+w "$ro"; rm -rf "$ro" "$tmp"' EXIT
@@ -91,6 +92,13 @@ test:
       left=$(find "$tmp" -mindepth 1 | head -20)
       [ -z "$left" ] || { echo "::error::the test suite wrote into HOME:"; echo "$left"; exit 1; }
   - name: operation-parity
-    run: cargo test --locked --test release5_operation_parity
+    run: |
+      set -euo pipefail
+      . scripts/rust.sh
+      cargo test --locked --test release5_operation_parity
   - name: clippy
-    run: rustup component add clippy && cargo clippy --locked --all-targets -- -D warnings
+    run: |
+      set -euo pipefail
+      . scripts/rust.sh
+      rustup component add clippy
+      cargo clippy --locked --all-targets -- -D warnings

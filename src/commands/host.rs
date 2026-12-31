@@ -21,6 +21,7 @@ use hanzo_client::Method;
 use rand::RngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -68,9 +69,9 @@ pub enum Origin {
     #[cfg(not(unix))]
     Local(String),
     /// A configured Pure-PQ ZAP endpoint (`HANZO_ZAP_ENDPOINT`, `HANZO_ZAP_URL`,
-    /// or network `zap`), spoken natively over TLS 1.3 or loopback TCP/Unix.
+    /// or network `zap`), spoken natively over TLS 1.3 or loopback Binary ZAP WebSocket.
     Zap(crate::zap::ZapEndpoint),
-    /// A published `api.*` origin over HTTPS (fallback when no ZAP endpoint is configured).
+    /// A published `api.*` origin over HTTPS (or `/v1/ws` Binary ZAP WebSocket).
     Http(String),
 }
 
@@ -133,6 +134,25 @@ pub(crate) fn http_addr() -> String {
         .unwrap_or_else(|| HANZOD_HTTP_ADDR.to_string())
 }
 
+/// Effective loopback Binary ZAP WebSocket address (`host:port`) for `hanzod`
+/// on non-Unix platforms (reads `zap_ws_addr` or `http_addr` from
+/// `hanzod.json`, defaulting to `HANZOD_HTTP_ADDR`).
+#[cfg(not(unix))]
+pub(crate) fn zap_ws_addr() -> String {
+    let path = crate::paths::resolve_existing_node_file("hanzod.json");
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            v.get("zap_ws_addr")
+                .or_else(|| v.get("http_addr"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| HANZOD_HTTP_ADDR.to_string())
+}
+
 /// True when running under `HANZO_HERMETIC_TEST=1` without an explicit
 /// `HANZO_DATA_DIR` override (so unit/integration tests without a mock daemon
 /// stay isolated from the host machine's real `hanzod`).
@@ -157,6 +177,7 @@ pub(crate) enum DaemonProbe {
     },
     /// A leftover socket file exists on disk whose listener refused connections
     /// and whose recorded PID (if any) is not alive.
+    #[cfg_attr(not(unix), allow(dead_code))]
     StaleSocket {
         socket: PathBuf,
         pid_file: Option<PathBuf>,
@@ -175,6 +196,7 @@ fn read_pid_from_file(path: &Path) -> Option<i32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+#[cfg(unix)]
 fn error_has_io_kind(err: &anyhow::Error, kinds: &[ErrorKind]) -> bool {
     err.chain().any(|cause| {
         cause
@@ -322,10 +344,7 @@ pub(crate) async fn probe_daemon_in(dir: &Path, addr: &str) -> DaemonProbe {
 
     #[cfg(not(unix))]
     {
-        use hanzo_client::{Http, Request, Transport};
-        let http = Http::default();
-        let url = format!("http://{addr}/healthz");
-        let probe = http.send(Request::new(Method::GET, url));
+        let probe = crate::zap::send_ws_addr(addr, &Method::GET, "/healthz", "", None, None);
         match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
             Ok(Ok(reply)) if (200..300).contains(&reply.status) => DaemonProbe::Running {
                 pid: live_pid,
@@ -336,7 +355,7 @@ pub(crate) async fn probe_daemon_in(dir: &Path, addr: &str) -> DaemonProbe {
                 pid: live_pid,
                 socket: None,
                 reason: format!(
-                    "peer at http://{addr} answered /healthz with HTTP {}",
+                    "peer at ws://{addr}/v1/ws answered /healthz with status {}",
                     reply.status
                 ),
             },
@@ -346,7 +365,7 @@ pub(crate) async fn probe_daemon_in(dir: &Path, addr: &str) -> DaemonProbe {
                         pid: Some(pid),
                         socket: None,
                         reason: format!(
-                            "recorded hanzod pid {pid} is alive, but http://{addr}/healthz is unreachable"
+                            "recorded hanzod pid {pid} is alive, but ws://{addr}/v1/ws is unreachable"
                         ),
                     }
                 } else {
@@ -499,6 +518,19 @@ pub(crate) async fn healthy(addr: &str) -> bool {
     matches!(probe_daemon(addr).await, DaemonProbe::Running { .. })
 }
 
+/// On managed Linux hosts systemd owns startup, including during a restart.
+/// A private or temporary HOME cannot see the service user's socket.
+#[cfg(target_os = "linux")]
+fn check_startup(systemd: &Path, unit: &Path) -> Result<()> {
+    if systemd.is_dir() && unit.is_file() {
+        bail!(
+            "{} manages hanzod on this host. Its local socket is unavailable to this session.",
+            crate::commands::daemon::SYSTEMD_SERVICE_NAME
+        );
+    }
+    Ok(())
+}
+
 /// Reuse a running daemon, or start one under a cross-process single-flight
 /// lock and wait for it to answer. Never double-starts when a daemon is already
 /// serving, starting concurrently, or incompatible.
@@ -513,6 +545,12 @@ pub(crate) async fn ensure(addr: &str) -> Result<()> {
         }
         DaemonProbe::NotRunning { .. } | DaemonProbe::StaleSocket { .. } => {}
     }
+
+    #[cfg(target_os = "linux")]
+    check_startup(
+        Path::new("/run/systemd/system"),
+        Path::new(crate::commands::daemon::SYSTEMD_UNIT_PATH),
+    )?;
 
     // Serialize daemon startup across concurrent CLI invocations so two callers
     // never race to spawn duplicate `hanzod` processes.
@@ -656,7 +694,7 @@ fn classify_version_output(stdout: &str, stderr: &str, success: bool) -> Option<
             format!("`--version` printed `{first_line}`, not the unified `hanzod` daemon")
         });
     }
-    // `hanzod` releases <= 0.2.5 (e.g. Nov-11 GitHub Release v0.2.5) were the
+    // `hanzod` releases <= 0.2.5 were the
     // standalone L1 validator binary before `hanzoai/node` split `chain/` and `daemon/`.
     if !lower.contains("dev=") && !lower.contains("daemon") {
         if let Some(ver) = parse_hanzod_semver(first_line) {
@@ -690,7 +728,7 @@ fn legacy_chain_error(bin: &Path, detail: &str) -> anyhow::Error {
          Install the unified `hanzod` daemon with:\n  \
            hanzo upgrade hanzod\n\
          Or build and install it from source (hanzoai/node `daemon/`):\n  \
-           cargo install --git https://github.com/hanzoai/node --locked hanzod --root ~/.hanzo",
+           cargo install --git https://factory.hanzo.ai/hanzoai/node --locked hanzod --root ~/.hanzo",
         bin.display()
     )
 }
@@ -1136,6 +1174,21 @@ pub async fn register_upstream(_addr: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_system_unit_owns_startup_even_with_an_empty_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("hanzo.service");
+        let runtime = dir.path().join("system");
+        std::fs::create_dir(&runtime).unwrap();
+        check_startup(&runtime, &unit).unwrap();
+        std::fs::write(&unit, "[Service]\nUser=hanzo\n").unwrap();
+        let error = check_startup(&runtime, &unit).unwrap_err();
+        assert!(error.to_string().contains("hanzo.service"));
+        std::fs::remove_dir(&runtime).unwrap();
+        check_startup(&runtime, &unit).unwrap();
+    }
 
     #[test]
     fn loopback_is_recognised_by_every_spelling() {

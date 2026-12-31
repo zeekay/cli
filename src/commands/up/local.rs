@@ -22,8 +22,8 @@ use super::manifest::{
     discover_app_manifest, fetch_dev_oauth_from_kms, ground_for, workload_for_with_extra,
 };
 use super::{
-    budget, kubeconfig_path, load, running, start, up_dir, wait_ready_state, Boot, KubeClient,
-    LOCAL_PORT, SUPERVISOR,
+    budget, existing_or_canonical_kubeconfig_path, kubeconfig_path, load, running, start, up_dir,
+    wait_ready_state, Boot, KubeClient, LOCAL_PORT, SUPERVISOR,
 };
 use crate::commands::host;
 use crate::config::Config;
@@ -164,7 +164,7 @@ pub(crate) async fn up(cfg: &mut Config, boot: Boot, built: Option<Duration>) ->
     let load_time = t.elapsed();
 
     let t = Instant::now();
-    let kube = KubeClient::from_kubeconfig(&kubeconfig_path()?)?;
+    let kube = KubeClient::from_kubeconfig(&existing_or_canonical_kubeconfig_path()?)?;
     let ca = super::pki::ensure_ca()?;
     kube.ensure_namespace("hanzo").await?;
     kube.ensure_local_ca_secret(&ca.cert_pem, &ca.key_pem)

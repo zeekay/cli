@@ -26,7 +26,6 @@ const MEANT: &[(&str, &str, &str)] = &[
     ("science", "queue", "jobs"),
     ("science", "job", "jobs"),
     ("science", "machine", "machines"),
-    ("science", "fleet", "machines"),
     ("science", "workers", "machines"),
     ("science", "create", "run"),
     ("science", "new", "run"),

@@ -75,18 +75,30 @@ pub(crate) enum CiCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum CdCommands {
-    /// Delivery plane health and Hanzo CD GitOps application status
+    /// Delivery plane health and SQL-backed Hanzo CD release status (`/v1/cd/health`, `/v1/cd`)
     Status {
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
-    /// List Hanzo CD GitOps applications, applied revisions, and sync state (`GET /v1/cd`)
+    /// List Hanzo CD applications, active releases, sync, and health (`GET /v1/cd`)
     Gitops {
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
+    /// Deploy a workload via `/v1/cd/deploy` or trigger rapid GitOps publish + sync + health wait + auto-rollback
+    Deploy(Box<commands::cd::DeployArgs>),
+    /// List release history for an application (`GET /v1/cd/applications/{name}/releases`)
+    Releases {
+        /// Application name (DNS-1123 label, e.g. `cloud`, `api`)
+        name: String,
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Adopt live Kubernetes objects into `/v1/cd` as release 1 (`POST /v1/cd/applications/{name}/adopt`)
+    Adopt(commands::cd::AdoptArgs),
     /// Sync one application (or roll back when `--revision` is passed) (`/v1/cd/applications/{name}/sync`)
     Sync {
         /// Application name (DNS-1123 label, e.g. `universe-cd`, `cloud`, `site-<slug>`)
@@ -98,19 +110,25 @@ pub(crate) enum CdCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Zero-downtime upgrade: canary gate -> rollout -> health check -> automatic rollback on first failure
+    Upgrade(Box<commands::cd::UpgradeArgs>),
     /// Roll back an application or site to a previously deployed revision
     Rollback {
         /// Application or site name (e.g. `cloud`, `site-<slug>`)
         name: String,
-        /// Historical commit SHA or release id from `status.history`
-        revision: String,
+        /// Optional historical release number or commit SHA from `releases` / `status.history`
+        revision: Option<String>,
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Run the embedded GitOps reconciler (`/v1/cd/reconcile`)
+    /// Run native Rust canary probe + CD health and drift check
+    Canary(Box<commands::cd::CanaryArgs>),
+    /// Unified native Rust pre/post/netpol CI/CD gate (security guard + netpol + digest pins + health)
+    Gate(Box<commands::cd::GateArgs>),
+    /// Nudge the `/v1/cd` leader to reconcile one or all applications (`POST /v1/cd/applications/{name}/sync`)
     Reconcile {
-        /// Optional single Application CR name to reconcile (omit for all discovered sources)
+        /// Optional single CD application name to reconcile (omit for all visible apps)
         #[arg(long)]
         source: Option<String>,
         /// Print as JSON
@@ -370,7 +388,7 @@ pub(crate) fn parse_link_target(raw: &str) -> Result<String, String> {
     } else {
         Err(format!(
             "unknown link subcommand or target `{s}` — pass a local port (e.g. `hanzo link 3000`), \
-             or one of: ssh, git, ls, rm"
+             or one of: status, ssh, git, browser, ls, rm"
         ))
     }
 }
@@ -404,8 +422,34 @@ pub(crate) enum LinkCommands {
         #[command(flatten)]
         signer: commands::link::Signer,
     },
+    /// Run a loopback-only `.zt` HTTP CONNECT proxy for browsers and the Hanzo extension
+    Browser {
+        /// Loopback listen port for the `.zt` browser proxy
+        #[arg(
+            long,
+            default_value_t = commands::link::browser::DEFAULT_PORT,
+            value_parser = clap::value_parser!(u16).range(1..)
+        )]
+        port: u16,
+        /// Loopback bind address (`127.0.0.1` or `::1` only)
+        #[arg(long, default_value = commands::link::browser::DEFAULT_BIND)]
+        bind: String,
+        #[command(flatten)]
+        signer: commands::link::Signer,
+    },
+    /// Show active Hanzo ZT linked services, local tunnels, git ZT proxy health, and IAM SSH cert validity
+    Status {
+        /// Emit structured JSON (redacted; never prints secrets or tokens)
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        signer: commands::link::Signer,
+    },
     /// List active Hanzo ZT linked services and machine link status
     Ls {
+        /// Emit structured JSON (redacted; never prints secrets or tokens)
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         signer: commands::link::Signer,
     },
@@ -425,6 +469,15 @@ pub(crate) enum LinkCommands {
     Instructions {
         #[command(subcommand)]
         command: commands::link::instructions::InstructionsCommands,
+    },
+    /// Proxy raw stdio to a `.zt` host:port over the unified Hanzo ZT SOCKS5 listener (SSH `ProxyCommand`)
+    #[command(name = "dial-stdio", hide = true)]
+    DialStdio {
+        /// Target hostname (e.g. `dgx.zt` or `ssh.dgx.hanzo`)
+        host: String,
+        /// Target TCP port
+        #[arg(default_value_t = 22, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
     },
 }
 
@@ -550,7 +603,67 @@ pub(crate) enum HostCommands {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct TopUpArgs {
+    #[command(subcommand)]
+    pub(crate) command: Option<UpCommands>,
+    #[arg(long, default_value = "4", value_parser = commands::lifecycle::units::parse_cpus)]
+    pub(crate) cpus: u32,
+    #[arg(long, default_value = "4096", value_parser = commands::lifecycle::units::parse_up_memory_mb)]
+    pub(crate) memory: u64,
+    #[arg(long = "disk-size", default_value = "32768", value_parser = commands::lifecycle::units::parse_up_disk_mb)]
+    pub(crate) disk_size: u64,
+    #[arg(long, value_name = "IMAGE", default_value = commands::up::CLOUD)]
+    pub(crate) cloud: String,
+    #[arg(
+        long,
+        value_name = "LAYOUT",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["ai_only", "native", "strict_registry"]
+    )]
+    pub(crate) local: Option<String>,
+    #[arg(long, value_name = "SUBSYSTEMS", env = "CLOUD_ENABLE_STAGED")]
+    pub(crate) staged: Option<String>,
+    #[arg(long, value_name = "URL", env = "CLOUD_IAM_ISSUER")]
+    pub(crate) iam_issuer: Option<String>,
+    #[arg(long, value_name = "URL", env = "CLOUD_AI_BASE_URL")]
+    pub(crate) ai_base_url: Option<String>,
+    #[arg(long, env = "HANZO_STRICT_REGISTRY")]
+    pub(crate) strict_registry: bool,
+    #[arg(long)]
+    pub(crate) attest: bool,
+    #[arg(long, value_name = "CLUSTER")]
+    pub(crate) link: Option<String>,
+    #[arg(long, conflicts_with = "no_ui")]
+    pub(crate) ui: bool,
+    #[arg(long, conflicts_with = "ui")]
+    pub(crate) no_ui: bool,
+    #[arg(long, conflicts_with_all = ["ai_only", "cloud_only"])]
+    pub(crate) full: bool,
+    #[arg(long, conflicts_with_all = ["cloud_only", "full"])]
+    pub(crate) ai_only: bool,
+    #[arg(long, conflicts_with_all = ["ai_only", "full"])]
+    pub(crate) cloud_only: bool,
+    #[arg(long)]
+    pub(crate) mainnet: bool,
+    #[arg(long)]
+    pub(crate) native: bool,
+    #[arg(long, help = commands::lifecycle::runtime::RUNC_WARNING)]
+    pub(crate) allow_runc: bool,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct DownArgs {
+    #[arg(long, conflicts_with_all = ["cloud", "all_workloads"])]
+    pub(crate) vm: bool,
+    #[arg(long, conflicts_with_all = ["vm", "all_workloads"])]
+    pub(crate) cloud: bool,
+    #[arg(long, conflicts_with_all = ["vm", "cloud"])]
+    pub(crate) all_workloads: bool,
+}
+
+#[derive(Subcommand, Debug, Clone)]
 pub(crate) enum UpCommands {
     Console,
     Status,
@@ -634,6 +747,7 @@ pub(crate) enum NetworkCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Join the `hanzo` org OSS/free-tier compute mesh (`trustTier=community`, `workloadTier=oss-free`) with a signed ML-DSA-65 admission envelope, or attach an admin-owned production `hanzod` node (`admin` org owner only)
     Join {
         network: Option<String>,
         #[arg(long = "class", value_name = "CLASS")]
@@ -658,6 +772,7 @@ pub(crate) enum NetworkCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum ContributeCommands {
+    /// Show local contribution policy, Zen 8 Open Network status, and Stake-for-SI preview
     Status {
         /// Display Zen 8 Open Network 48h cohort unlock timeline and Stake-for-SI preview
         #[arg(long)]
@@ -668,6 +783,8 @@ pub(crate) enum ContributeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Enable idle compute contribution with signed ML-DSA-65 consent
+    #[command(alias = "start")]
     Enable {
         #[arg(long = "class", value_name = "CLASS")]
         classes: Vec<String>,
@@ -696,14 +813,56 @@ pub(crate) enum ContributeCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Disable local compute contribution and revoke signed consent
+    #[command(alias = "stop")]
     Disable {
         #[arg(long)]
         json: bool,
+    },
+    /// Inspect verified RLVR rollouts, PoAI credits, ML-DSA-65 ledger attestation, and Merkle claim proofs
+    Credits {
+        /// Epoch ID to inspect or fetch a sealed Merkle claim proof for
+        #[arg(long, value_name = "EPOCH")]
+        epoch: Option<u64>,
+        /// Optional non-zero 20-byte 0x EVM recipient address for Merkle proof lookup
+        #[arg(long, value_name = "0xADDR")]
+        recipient: Option<String>,
+        /// Trusted base64-encoded FIPS 204 ML-DSA-65 ledger verifying key anchor
+        #[arg(long, env = "HANZO_RLVR_LEDGER_PUBKEY", value_name = "BASE64")]
+        ledger_pubkey: Option<String>,
+        /// Fetch and display `PoAIMerkleDistributorV1.claim(...)` Merkle proof calldata parameters
+        #[arg(long)]
+        proof: bool,
+        /// Emit structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the sandboxed public RLVR community miner (`hanzod public-rlvr`)
+    Mine {
+        /// Preferred pinned Zen model ID (e.g. `zenlm/zen8`)
+        #[arg(long, value_name = "ID")]
+        model_id: Option<String>,
+        /// Pinned 64-hex SHA-256 of the locally loaded Zen checkpoint (auto-resolved from `/v1/rlvr/status` if omitted)
+        #[arg(long, value_name = "SHA256")]
+        model_sha: Option<String>,
+        /// Local loopback hanzo-engine URL (strictly `127.0.0.1` or `[::1]`)
+        #[arg(long, value_name = "URL")]
+        engine_url: Option<String>,
+        /// Payout EVM address (non-zero 20-byte `0x` hex)
+        #[arg(long, value_name = "0xADDR")]
+        wallet: Option<String>,
+        /// Optional verifiable task domain filter (`math`, `code`, `tool`, or `reasoning`)
+        #[arg(long, value_name = "DOMAIN")]
+        domain: Option<String>,
+        /// Execute a single lease/inference/submit cycle and exit
+        #[arg(long)]
+        once: bool,
     },
 }
 
 #[derive(Subcommand)]
 pub(crate) enum ValidateCommands {
+    /// Start validating on mainnet/testnet/devnet (`admin` org owner only) or local sandbox
     Start {
         network: Option<String>,
         #[arg(long, default_value_t = 500)]
@@ -711,14 +870,17 @@ pub(crate) enum ValidateCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Stop local validator participation
     Stop {
         #[arg(long)]
         json: bool,
     },
+    /// Show local validator status
     Status {
         #[arg(long)]
         json: bool,
     },
+    /// Stake validator collateral on mainnet/testnet/devnet (`admin` org owner only) or local sandbox
     Stake {
         #[arg(long)]
         amount: String,
@@ -833,6 +995,9 @@ pub(crate) enum AuthCommands {
         token: Option<String>,
         #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
         account: Option<String>,
+        /// End this sign-in after `15m`, `8h`, `7d` (default: as long as Hanzo IAM allows)
+        #[arg(long, value_name = "TIME", conflicts_with = "token")]
+        ttl: Option<iam::ttl::Ttl>,
     },
     /// Sign out one identity (the active one by default), or every identity with `--all`
     Logout {
@@ -874,6 +1039,9 @@ pub(crate) enum AuthCommands {
         brand: String,
         #[arg(long)]
         network: Option<String>,
+        /// Print a new one that lasts no longer than `90s`, `15m`, `8h`
+        #[arg(long, value_name = "TIME")]
+        ttl: Option<iam::ttl::Ttl>,
     },
     /// Git credential helper for factory.hanzo.ai and git.hanzo.ai
     #[command(name = "git-credential")]

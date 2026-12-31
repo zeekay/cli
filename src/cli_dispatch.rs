@@ -1,7 +1,5 @@
 //! Top-level `Commands` dispatcher for the consolidated 25-command Hanzo CLI.
 
-use anyhow::Result;
-use clap::CommandFactory;
 use crate::commands::dev::Target;
 use crate::commands::lifecycle::{self, resources, RuntimeChoice};
 use crate::commands::science::{dispatch_gpu_queue, GpuQueueDispatchOptions};
@@ -9,12 +7,18 @@ use crate::{commands, config, iam, runtime};
 use crate::{
     AgentCommands, AppCommands, BotCommands, CdCommands, ChainCommands, CiCommands, Cli,
     CloudCommands, Commands, ComputeCommands, ConfigCommands, HostCommands, LinkCommands,
-    MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands,
-    ServiceCommands, UpCommands, ValidateCommands, WalletCommands,
+    MineCommands, NetworkCommands, ProofCommands, RunnerCommands, SandboxCommands, ServiceCommands,
+    UpCommands, ValidateCommands, WalletCommands,
 };
+use anyhow::Result;
+use clap::CommandFactory;
 
 fn print_subcommand_help(name: &str) -> Result<()> {
-    let merged = commands::product::augment(Cli::command());
+    let merged = if name == "cloud" {
+        commands::product::augment(Cli::command())
+    } else {
+        commands::product::augment_for_product(Cli::command(), name)
+    };
     if let Some(mut sub) = merged.find_subcommand(name).cloned() {
         sub.print_help()?;
         println!();
@@ -31,9 +35,12 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Console(args) => commands::console::run(args).await?,
         Commands::Factory { command } => commands::factory::run(command, &mut config).await?,
         Commands::Git => print_subcommand_help("git")?,
+        Commands::Pr(args) => commands::git::run_pr(args.command, &mut config).await?,
+        Commands::Issue(args) => commands::git::run_issue(args.command, &mut config).await?,
         Commands::Ci { command } => dispatch_ci(command, &mut config).await?,
         Commands::Cd { command } => dispatch_cd(command, &mut config).await?,
         Commands::Science(args) => commands::science::run(&mut config, args).await?,
+        Commands::Zoo(args) => commands::zoo::run(&mut config, *args).await?,
         Commands::Model { command } => commands::model::dispatch(command, &mut config).await?,
         Commands::Data { command } => commands::data::run(&mut config, command).await?,
         Commands::Memory { command } => commands::memory::run(&mut config, command).await?,
@@ -41,6 +48,7 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
         Commands::Compute { command } => dispatch_compute(command, &mut config).await?,
         Commands::Gpu(args) => commands::gpu::run(&mut config, args).await?,
         Commands::Cloud { command } => dispatch_cloud(command, &mut config).await?,
+        Commands::Universe(args) => commands::universe::run(&mut config, *args).await?,
         Commands::Auth { command } => {
             crate::cli_dispatch_extra::dispatch_auth(command, &mut config).await?
         }
@@ -55,7 +63,38 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             ConfigCommands::Profile => commands::dev::profile(&config)?,
         },
 
-        // ── 8 Universal Lifecycle Verbs ──────────────────────────────────────
+        // ── 13 Universal Lifecycle Verbs ─────────────────────────────────────
+        Commands::Up(args) => {
+            let a = *args;
+            dispatch_up(
+                &mut config,
+                a.command,
+                a.cpus,
+                a.memory,
+                a.disk_size,
+                a.cloud,
+                a.local,
+                a.staged,
+                a.iam_issuer,
+                a.ai_base_url,
+                a.strict_registry,
+                a.attest,
+                a.link,
+                a.ui,
+                a.no_ui,
+                a.full,
+                a.ai_only,
+                a.cloud_only,
+                a.mainnet,
+                a.native,
+                a.allow_runc,
+            )
+            .await?
+        }
+        Commands::Down(d) => lifecycle::env_down(&mut config, d.vm, d.cloud, d.all_workloads).await?,
+        Commands::Build(args) => commands::native_build_test::run_build(&mut config, args).await?,
+        Commands::Test(args) => commands::native_build_test::run_test(&mut config, args).await?,
+        Commands::Serve(args) => commands::project::run_serve(args, &mut config).await?,
         Commands::Run { target, exec, args } => {
             if exec.has_placement_override() {
                 let req = exec.to_request("run", Some(target.clone()), true)?;
@@ -130,11 +169,22 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             target,
             last,
             follow,
+            cursor,
+            replay_once,
             namespace,
             json,
         } => {
-            commands::lifecycle_verbs::logs(&mut config, target, last, follow, namespace, json)
-                .await?
+            commands::lifecycle_verbs::logs(
+                &mut config,
+                target,
+                last,
+                follow,
+                cursor,
+                replay_once,
+                namespace,
+                json,
+            )
+            .await?
         }
         Commands::Watch(args) => commands::watch::run(&mut config, args).await?,
         Commands::Stop {
@@ -168,7 +218,8 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             provider,
             token,
             account,
-        } => commands::auth::login(&mut config, &brand, provider, token, account).await?,
+            ttl,
+        } => commands::auth::login(&mut config, &brand, provider, token, account, ttl).await?,
         Commands::Init {
             template,
             name,
@@ -210,8 +261,12 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             Some(LinkCommands::Git { port, host, signer }) => {
                 commands::link::connect_git(&mut config, port, host, signer).await?;
             }
-            Some(LinkCommands::Ls { signer }) => {
-                commands::link::status(&mut config, signer).await?
+            Some(LinkCommands::Browser { port, bind, signer }) => {
+                commands::link::browser::run(&mut config, port, bind, signer).await?;
+            }
+            Some(LinkCommands::Status { json, signer })
+            | Some(LinkCommands::Ls { json, signer }) => {
+                commands::link::status(&mut config, signer, json).await?
             }
             Some(LinkCommands::Rm { name, signer }) => {
                 commands::link::rm(&mut config, name, signer).await?;
@@ -226,6 +281,9 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             Some(LinkCommands::Instructions { command }) => {
                 commands::link::instructions::run(&mut config, command).await?;
             }
+            Some(LinkCommands::DialStdio { host, port }) => {
+                commands::link::dial_stdio(&host, port).await?;
+            }
         },
         Commands::Contribute {
             zen8_beta,
@@ -237,9 +295,34 @@ pub(crate) async fn dispatch(command: Commands, mut config: config::Config) -> R
             command,
         } => {
             crate::cli_dispatch_extra::dispatch_contribute(
-                &config, zen8_beta, stake, status, consent, sync, json, command,
+                &mut config,
+                zen8_beta,
+                stake,
+                status,
+                consent,
+                sync,
+                json,
+                command,
             )
             .await?;
+        }
+        Commands::Upgrade {
+            tools,
+            check,
+            release_url,
+            force,
+            allow_downgrade,
+        } => {
+            commands::upgrade::run(
+                tools,
+                commands::upgrade::Options {
+                    check,
+                    release_url,
+                    force,
+                    allow_downgrade,
+                },
+            )
+            .await?
         }
         Commands::Doctor {
             verify,
@@ -292,16 +375,22 @@ async fn dispatch_cd(command: Option<CdCommands>, config: &mut config::Config) -
     match command {
         CdCommands::Status { json } => commands::cd::status(config, json).await,
         CdCommands::Gitops { json } => commands::cd::gitops(config, json).await,
+        CdCommands::Deploy(args) => commands::cd::deploy(config, *args).await,
+        CdCommands::Releases { name, json } => commands::cd::releases(config, &name, json).await,
+        CdCommands::Adopt(args) => commands::cd::adopt(config, args).await,
         CdCommands::Sync {
             name,
             revision,
             json,
         } => commands::cd::sync(config, &name, revision.as_deref(), json).await,
+        CdCommands::Upgrade(args) => commands::cd::upgrade(config, *args).await,
         CdCommands::Rollback {
             name,
             revision,
             json,
-        } => commands::cd::rollback(config, &name, &revision, json).await,
+        } => commands::cd::rollback(config, &name, revision.as_deref(), json).await,
+        CdCommands::Canary(args) => commands::cd::canary(config, *args).await,
+        CdCommands::Gate(args) => commands::cd::gate(*args).await,
         CdCommands::Reconcile { source, json } => {
             commands::cd::reconcile(config, source.as_deref(), json).await
         }
@@ -416,82 +505,108 @@ async fn dispatch_compute(command: ComputeCommands, config: &mut config::Config)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_up(
+    config: &mut config::Config,
+    command: Option<UpCommands>,
+    cpus: u32,
+    memory: u64,
+    disk_size: u64,
+    cloud: String,
+    local: Option<String>,
+    staged: Option<String>,
+    iam_issuer: Option<String>,
+    ai_base_url: Option<String>,
+    strict_registry: bool,
+    attest: bool,
+    link: Option<String>,
+    ui: bool,
+    no_ui: bool,
+    full: bool,
+    ai_only: bool,
+    cloud_only: bool,
+    mainnet: bool,
+    native: bool,
+    allow_runc: bool,
+) -> Result<()> {
+    let runtime = RuntimeChoice::from_flags(native, allow_runc);
+    if local.is_some() && runtime.native {
+        anyhow::bail!("--local requires the managed microVM. Unset HANZO_RUNTIME.");
+    }
+    if local.is_some() && cloud != commands::up::CLOUD {
+        anyhow::bail!(
+            "--local runs the image this machine builds and --cloud names a published \
+             one: give one of them"
+        );
+    }
+    let boot = commands::up::Boot {
+        cpus,
+        memory_mb: memory,
+        disk_mb: disk_size,
+        cloud,
+        staged,
+        iam_issuer,
+        ai_base_url,
+        strict_registry,
+        local: None,
+    };
+    let mode = lifecycle::resolve_up_mode(full, ai_only, cloud_only);
+    match command {
+        None if attest => commands::up::attest(),
+        None => {
+            lifecycle::resolve_up_network(config, mainnet, link.is_some())?;
+            lifecycle::env_up(config, boot, mode, link, ui, no_ui, runtime, local).await
+        }
+        Some(UpCommands::Console) => commands::up::dashboard(),
+        Some(UpCommands::Status) => commands::up::status().await,
+        Some(UpCommands::Ca { env, path, json }) => commands::up::ca(env, path, json),
+        Some(UpCommands::Plan { json }) => lifecycle::env_plan(boot, mode, runtime, json),
+        Some(UpCommands::Rollback) => lifecycle::env_rollback(config, allow_runc).await,
+        Some(UpCommands::Down {
+            vm,
+            cloud,
+            all_workloads,
+        }) => lifecycle::env_down(config, vm, cloud, all_workloads).await,
+        Some(UpCommands::Supervise { runtime_only }) => {
+            commands::up::supervise(config, boot, runtime_only).await
+        }
+        Some(UpCommands::Service(argv)) => commands::up::deprecated_service(argv).await,
+    }
+}
+
 async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Config) -> Result<()> {
     let Some(command) = command else {
         return commands::status::run(config, false, false).await;
     };
     match command {
-        CloudCommands::Up {
-            command,
-            cpus,
-            memory,
-            disk_size,
-            cloud,
-            local,
-            staged,
-            iam_issuer,
-            ai_base_url,
-            strict_registry,
-            attest,
-            link,
-            ui,
-            no_ui,
-            full,
-            ai_only,
-            cloud_only,
-            mainnet,
-            native,
-            allow_runc,
-        } => {
-            let runtime = RuntimeChoice::from_flags(native, allow_runc);
-            if local.is_some() && runtime.native {
-                anyhow::bail!("--local requires the managed microVM. Unset HANZO_RUNTIME.");
-            }
-            if local.is_some() && cloud != commands::up::CLOUD {
-                anyhow::bail!(
-                    "--local runs the image this machine builds and --cloud names a published \
-                     one: give one of them"
-                );
-            }
-            let boot = commands::up::Boot {
-                cpus,
-                memory_mb: memory,
-                disk_mb: disk_size,
-                cloud,
-                staged,
-                iam_issuer,
-                ai_base_url,
-                strict_registry,
-                local: None,
-            };
-            let mode = lifecycle::resolve_up_mode(full, ai_only, cloud_only);
-            match command {
-                None if attest => commands::up::attest(),
-                None => {
-                    lifecycle::resolve_up_network(config, mainnet, link.is_some())?;
-                    lifecycle::env_up(config, boot, mode, link, ui, no_ui, runtime, local).await
-                }
-                Some(UpCommands::Console) => commands::up::dashboard(),
-                Some(UpCommands::Status) => commands::up::status().await,
-                Some(UpCommands::Ca { env, path, json }) => commands::up::ca(env, path, json),
-                Some(UpCommands::Plan { json }) => lifecycle::env_plan(boot, mode, runtime, json),
-                Some(UpCommands::Rollback) => lifecycle::env_rollback(config, allow_runc).await,
-                Some(UpCommands::Down {
-                    vm,
-                    cloud,
-                    all_workloads,
-                }) => lifecycle::env_down(config, vm, cloud, all_workloads).await,
-                Some(UpCommands::Supervise { runtime_only }) => {
-                    commands::up::supervise(config, boot, runtime_only).await
-                }
-                Some(UpCommands::Service(argv)) => commands::up::deprecated_service(argv).await,
-            }
+        CloudCommands::Up(args) => {
+            let a = *args;
+            dispatch_up(
+                config,
+                a.command,
+                a.cpus,
+                a.memory,
+                a.disk_size,
+                a.cloud,
+                a.local,
+                a.staged,
+                a.iam_issuer,
+                a.ai_base_url,
+                a.strict_registry,
+                a.attest,
+                a.link,
+                a.ui,
+                a.no_ui,
+                a.full,
+                a.ai_only,
+                a.cloud_only,
+                a.mainnet,
+                a.native,
+                a.allow_runc,
+            )
+            .await
         }
-        CloudCommands::Down {
-            vm,
-            cloud,
-            all_workloads,
-        } => lifecycle::env_down(config, vm, cloud, all_workloads).await,
+        CloudCommands::Down(d) => lifecycle::env_down(config, d.vm, d.cloud, d.all_workloads).await,
         CloudCommands::Start {
             cpus,
             memory,
@@ -676,7 +791,6 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
         CloudCommands::Release { command } => commands::release::run(config, command).await,
         CloudCommands::Console(args) => commands::console::run(args).await,
         CloudCommands::Status { infer, local } => commands::status::run(config, infer, local).await,
-        CloudCommands::Upgrade { tools } => commands::upgrade::run(tools).await,
         CloudCommands::Rollback {
             dry_run,
             json,
@@ -860,6 +974,12 @@ async fn dispatch_cloud(command: Option<CloudCommands>, config: &mut config::Con
         CloudCommands::Channels(args) => commands::channels::run_channels(config, args).await,
         CloudCommands::Connect(args) => commands::channels::run_connect(config, args).await,
         CloudCommands::Post(args) => commands::channels::run_post(config, args).await,
+        CloudCommands::Plugins(args) => commands::cloud_os::run_plugins(config, args).await,
+        CloudCommands::Sync(args) => commands::cloud_os::run_sync(config, args).await,
+        CloudCommands::Autopilot(args) => commands::cloud_os::run_autopilot(config, args).await,
+        CloudCommands::NetworkReconcile(args) => {
+            commands::network_reconcile::run(config, args).await
+        }
     }
 }
 
@@ -925,4 +1045,3 @@ async fn load_cluster_fleet(node: &str, model: Option<&str>) -> Result<()> {
     let target = model.unwrap_or("zen7");
     commands::engine::pull(target, node).await
 }
-

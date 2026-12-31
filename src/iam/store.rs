@@ -23,6 +23,7 @@ use super::identity::{self, Identity, Selector};
 use super::oauth;
 use super::paths::{self, brand_flag};
 use super::token::{self, FileVault, TokenSet, Vault};
+use super::ttl::Ttl;
 
 /// Bounded cooldown after an ambiguous/transient refresh failure (timeout,
 /// connection reset, 5xx) for the exact same refresh token digest. Prevents a
@@ -133,25 +134,41 @@ pub fn file(cfg: &mut Config, brand: &str, tokens: &TokenSet, activate: bool) ->
 ///
 /// THE ONE ACCESSOR, and `async` so that it can be. For a while there were two —
 /// this one, which handed back whatever was in the keychain, and a refreshing
-/// sibling — and eight of the eleven consumers reached for the wrong one. IAM
-/// mints a one-hour access token, so `hanzo auth token` printed an expired token
-/// every time it was run more than an hour after signing in, and the failure
-/// surfaced downstream as "X-Org-Id required" rather than "your session ended".
+/// sibling — and eight of the eleven consumers reached for the wrong one, so
+/// `hanzo auth token` printed an expired token once the first one ended, and the
+/// failure surfaced downstream as "X-Org-Id required" rather than "your session ended".
 /// A seam a caller can get wrong is not a seam; there is now nothing to choose.
 pub async fn active_token(cfg: &mut Config, brand: &str) -> Result<Option<(Identity, TokenSet)>> {
-    active_token_on(FileVault::resolve()?, cfg, brand).await
+    active_token_on(FileVault::resolve()?, cfg, brand, None).await
+}
+
+/// [`active_token`], newly issued to last no longer than `ttl`. The credential
+/// held afterwards is that one, and the next command to need more renews it.
+pub async fn brief_token(
+    cfg: &mut Config,
+    brand: &str,
+    ttl: Ttl,
+) -> Result<Option<(Identity, TokenSet)>> {
+    let Some((id, tok)) = active_token_on(FileVault::resolve()?, cfg, brand, Some(ttl)).await?
+    else {
+        return Ok(None);
+    };
+    ttl.holds(&tok.access_token, now_unix())?;
+    Ok(Some((id, tok)))
 }
 
 async fn active_token_on(
     vault: FileVault,
     cfg: &mut Config,
     brand: &str,
+    ttl: Option<Ttl>,
 ) -> Result<Option<(Identity, TokenSet)>> {
     let brand: &str = &realm(cfg, brand)?;
+    let usable = |t: &TokenSet| ttl.is_none() && !expiring(&t.access_token, now_unix());
     let Some((id, tok)) = active_token_in(&vault, cfg, brand)? else {
         return Ok(None);
     };
-    if !expiring(&tok.access_token, now_unix()) {
+    if usable(&tok) {
         return Ok(Some((id, tok)));
     }
     // Nothing to spend, or a brand with no IAM: hand back what we hold and let the
@@ -180,7 +197,7 @@ async fn active_token_on(
     // Never fall back to the pre-lock `(id, tok)` — spending it would be a replay.
     cfg.reload_from_disk()?;
     let (id, tok) = match active_token_in(&vault, cfg, brand)? {
-        Some((id2, tok2)) if !expiring(&tok2.access_token, now_unix()) => {
+        Some((id2, tok2)) if usable(&tok2) => {
             return Ok(Some((id2, tok2)));
         }
         Some((id2, tok2)) if tok2.refresh_token.is_some() => (id2, tok2),
@@ -211,7 +228,7 @@ async fn active_token_on(
         }
     }
 
-    let fresh = match oauth::spend(&origin, &tok).await {
+    let fresh = match oauth::spend(&origin, &tok, ttl).await {
         Ok(fresh) => fresh,
         // IAM refused it: the session is over, for this identity and no other.
         Err(e) if e.is::<oauth::Spent>() => {
@@ -491,7 +508,7 @@ fn spent_at(access_token: &str, now: i64) -> bool {
 }
 
 /// Seconds since the epoch, without pulling in a clock abstraction for one read.
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -502,7 +519,7 @@ fn now_unix() -> i64 {
 ///
 /// Deliberately does NOT verify the signature: this decides whether to spend a
 /// refresh token, not whether to trust the contents. The server verifies.
-fn jwt_exp(token: &str) -> Option<i64> {
+pub(crate) fn jwt_exp(token: &str) -> Option<i64> {
     use base64::Engine;
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -770,7 +787,7 @@ pub fn within(cfg: &Config, brand: &str) -> Result<Option<Identity>> {
         return Ok(Some(id));
     }
     // Name where the org came from when it was not typed: a `default_org` or
-    // `HANZO_ORG` naming a GitHub org (`luxfi`) rather than the Hanzo org (`lux`)
+    // `HANZO_ORG` naming a Factory org (`luxdao`) rather than the Hanzo org (`lux`)
     // reads as the CLI inventing it otherwise (hanzo-inc/cloud#1288).
     let from = match cfg.org_from {
         Some(src) if src != "--as" => format!(" ({org} is set by {src})"),
@@ -1815,16 +1832,16 @@ mod tests {
     fn a_refused_org_names_the_setting_that_chose_it() {
         let (v, mut c) = (MemVault::new(), cfg());
         add_in(&v, &mut c, "hanzo", &tokens(&jwt("hanzo", "z"))).unwrap();
-        c.org = Some("luxfi".into());
+        c.org = Some("luxdao".into());
         c.org_from = Some("HANZO_ORG");
         let err = within(&c, "hanzo").unwrap_err().to_string();
         assert!(
-            err.contains("no hanzo identity in luxfi (luxfi is set by HANZO_ORG)"),
+            err.contains("no hanzo identity in luxdao (luxdao is set by HANZO_ORG)"),
             "{err}"
         );
         c.org_from = Some("--as");
         let err = within(&c, "hanzo").unwrap_err().to_string();
-        assert!(err.contains("no hanzo identity in luxfi;"), "{err}");
+        assert!(err.contains("no hanzo identity in luxdao;"), "{err}");
     }
 
     /// The token every command sends obeys the same rule: `--as` an org holding
@@ -3117,11 +3134,15 @@ mod tests {
                                     } else {
                                         "z"
                                     };
+                                    let life = body
+                                        .split('&')
+                                        .find_map(|p| p.strip_prefix("lifetime="))
+                                        .map_or(3600, |n| n.parse().unwrap());
                                     let at = refresh_jwt(
                                         &origin,
                                         &owner,
                                         name,
-                                        now_unix() + 3600,
+                                        now_unix() + life,
                                         seq,
                                     );
                                     (
@@ -3210,7 +3231,7 @@ mod tests {
             let creds_p = creds_path.clone();
             tasks.push(tokio::spawn(async move {
                 let mut c = Config::load(Some(cfg_p)).unwrap();
-                active_token_on(FileVault::at(creds_p), &mut c, "hanzo").await
+                active_token_on(FileVault::at(creds_p), &mut c, "hanzo", None).await
             }));
         }
 
@@ -3263,7 +3284,7 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 let mut c = Config::load(Some(cfg_p)).unwrap();
                 b.wait().await;
-                active_token_on(FileVault::at(creds_p), &mut c, "hanzo").await
+                active_token_on(FileVault::at(creds_p), &mut c, "hanzo", None).await
             }));
         }
 
@@ -3304,7 +3325,7 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 let mut c = Config::load(Some(cfg_p)).unwrap();
                 b.wait().await;
-                active_token_on(FileVault::at(creds_p), &mut c, "hanzo").await
+                active_token_on(FileVault::at(creds_p), &mut c, "hanzo", None).await
             }));
         }
 
@@ -3341,7 +3362,7 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 let mut c = Config::load(Some(cfg_p)).unwrap();
                 b.wait().await;
-                active_token_on(FileVault::at(creds_p), &mut c, "hanzo").await
+                active_token_on(FileVault::at(creds_p), &mut c, "hanzo", None).await
             }));
         }
 
@@ -3401,7 +3422,7 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 let mut c = Config::load(Some(cfg_p)).unwrap();
                 b.wait().await;
-                active_token_on(FileVault::at(creds_p), &mut c, "hanzo").await
+                active_token_on(FileVault::at(creds_p), &mut c, "hanzo", None).await
             }));
         }
 
@@ -3439,12 +3460,41 @@ mod tests {
         )
         .unwrap();
 
-        let (id, tok) = active_token_on(FileVault::at(creds_path), &mut c, "hanzo")
+        let (id, tok) = active_token_on(FileVault::at(creds_path), &mut c, "hanzo", None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(id.to_string(), "hanzo/z");
         assert_eq!(tok.refresh_token.as_deref(), Some("rt-2"));
         assert!(!expiring(&tok.access_token, now_unix()));
+    }
+
+    /// `--ttl` is a new token even while the held one is good, IAM is told how long
+    /// it lasts, and the next command that needs more renews it to the usual length.
+    #[tokio::test]
+    async fn a_token_asked_to_be_brief_is_issued_brief() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(MockIamState {
+            current_rt: "rt-0".into(),
+            ..MockIamState::default()
+        }));
+        let origin = spawn_mock_iam(std::sync::Arc::clone(&state)).await;
+        let (cfg_path, creds) = seed_refresh_env(dir.path(), &origin, "hanzo", "z", "rt-0");
+        let mut c = Config::load(Some(cfg_path)).unwrap();
+        let left = |t: &TokenSet| jwt_exp(&t.access_token).unwrap() - now_unix();
+
+        for (ttl, at_least, at_most) in [
+            (None, 3500, 3600),
+            ("2m".parse().ok(), 60, 120),
+            (None, 3500, 3600),
+        ] {
+            let (_, tok) = active_token_on(FileVault::at(creds.clone()), &mut c, "hanzo", ttl)
+                .await
+                .unwrap()
+                .unwrap();
+            let left = left(&tok);
+            assert!((at_least..=at_most).contains(&left), "{ttl:?}: {left}s");
+        }
+        assert_eq!(state.lock().unwrap().requests, 3);
     }
 }

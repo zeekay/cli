@@ -12,7 +12,8 @@ pub(crate) async fn dispatch_auth(command: AuthCommands, config: &mut config::Co
             provider,
             token,
             account,
-        } => commands::auth::login(config, &brand, provider, token, account).await,
+            ttl,
+        } => commands::auth::login(config, &brand, provider, token, account, ttl).await,
         AuthCommands::Logout {
             identity,
             brand,
@@ -26,11 +27,15 @@ pub(crate) async fn dispatch_auth(command: AuthCommands, config: &mut config::Co
             clear_org,
             brand,
         } => commands::auth::switch_context(config, &brand, identity, context_org, clear_org),
-        AuthCommands::Token { brand, network } => {
+        AuthCommands::Token {
+            brand,
+            network,
+            ttl,
+        } => {
             if let Some(network) = network {
                 commands::network::bind(config, &network)?;
             }
-            commands::auth::token(config, &brand).await
+            commands::auth::token(config, &brand, ttl).await
         }
         AuthCommands::GitCredential { operation, brand } => {
             commands::auth::git_credential(config, &brand, operation).await
@@ -78,7 +83,7 @@ pub(crate) async fn dispatch_auth(command: AuthCommands, config: &mut config::Co
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_contribute(
-    config: &crate::config::Config,
+    config: &mut crate::config::Config,
     parent_zen8_beta: bool,
     parent_stake: Option<f64>,
     show_status: bool,
@@ -131,7 +136,47 @@ pub(crate) async fn dispatch_contribute(
         Some(ContributeCommands::Disable { json }) => {
             commands::genesis::contribute_disable(config, json || parent_json).await
         }
-        None if show_status || !parent_zen8_beta => {
+        Some(ContributeCommands::Credits {
+            epoch,
+            recipient,
+            ledger_pubkey,
+            proof,
+            json,
+        }) => {
+            commands::contribute::credits(
+                config,
+                commands::contribute::CreditsOptions {
+                    epoch,
+                    recipient,
+                    ledger_pubkey,
+                    proof,
+                    json: json || parent_json,
+                },
+            )
+            .await
+        }
+        Some(ContributeCommands::Mine {
+            model_id,
+            model_sha,
+            engine_url,
+            wallet,
+            domain,
+            once,
+        }) => {
+            commands::contribute::mine(
+                config,
+                commands::contribute::MineOptions {
+                    model_id,
+                    model_sha,
+                    engine_url,
+                    wallet,
+                    domain,
+                    once,
+                },
+            )
+            .await
+        }
+        None if show_status || (!parent_zen8_beta && !parent_consent && !parent_sync) => {
             commands::genesis::contribute_status_with_options(
                 parent_zen8_beta,
                 parent_stake,

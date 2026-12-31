@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::commands::eval::wilson_interval;
 use crate::commands::product::{enc, Seam};
 use crate::commands::science::{
-    dispatch_gpu_queue, is_science_unavailable_error, reconcile_runs_locally,
-    send_with_fallback, GpuQueueDispatchOptions, STUDY_MODES,
+    dispatch_gpu_queue, reconcile_runs_locally, send_with_fallback, should_fallback_science_error,
+    GpuQueueDispatchOptions, STUDY_MODES,
 };
 use crate::commands::watch::DEFAULT_FLOW_NAMESPACE;
 use crate::config::Config;
@@ -457,12 +457,13 @@ pub async fn run_compare(
     )
     .await;
 
+    let live_token = seam.current_token().unwrap_or_default();
     let mut out = match server_val {
         Ok(mut v) => {
             enrich_compare_stats(&mut v);
             v
         }
-        Err(e) if is_science_unavailable_error(&e) => {
+        Err(e) if should_fallback_science_error(&live_token, &e) => {
             let Some(arm_a) = eff_model_a.as_deref() else {
                 return Err(e);
             };
@@ -1258,6 +1259,7 @@ pub async fn run_promote(seam: &Seam, args: PromoteArgs, default_json: bool) -> 
         "action": "promote",
     });
 
+    let live_token = seam.current_token().unwrap_or_default();
     let verdict = match seam
         .send_json(
             Method::POST,
@@ -1269,7 +1271,7 @@ pub async fn run_promote(seam: &Seam, args: PromoteArgs, default_json: bool) -> 
         .await
     {
         Ok(v) => v,
-        Err(e) if is_science_unavailable_error(&e) => {
+        Err(e) if should_fallback_science_error(&live_token, &e) => {
             // Fail-closed local reconciliation over `/v1/research/runs`
             let runs = fetch_research_runs(seam, args.study.as_deref()).await?;
             let report = build_scientific_report(candidate, &runs);

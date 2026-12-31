@@ -42,6 +42,7 @@
 //! zsh), or name any command: `bash`, or `tmux` for a session that survives a
 //! disconnect and can be attached locally at the same time.
 
+pub mod browser;
 mod dependencies;
 pub mod folders;
 pub mod instructions;
@@ -249,14 +250,8 @@ pub struct LinkOpts {
     #[arg(long)]
     pub share_providers: bool,
     /// Keep this machine private to your personal account instead of sharing with the active org
-    #[arg(long, conflicts_with = "contribute")]
+    #[arg(long)]
     pub private: bool,
-    /// Opt this machine into the Zen 8 Open Network (`share_scope=network`, 48h >99% idle-only)
-    #[arg(long, conflicts_with = "private")]
-    pub contribute: bool,
-    /// Optional Stake-for-SI amount (LUX/AI/ZOO) paired with `--contribute`
-    #[arg(long, value_name = "AMOUNT", requires = "contribute")]
-    pub stake: Option<f64>,
     /// Link this host and send one signed heartbeat, then exit (for cron/tests)
     #[arg(long, hide = true)]
     pub once: bool,
@@ -272,7 +267,6 @@ impl LinkOpts {
             zap: self.zap.clone(),
             share_providers: self.share_providers,
             private: self.private,
-            contribute: self.contribute,
             once: self.once,
             json: self.json,
         }
@@ -283,32 +277,9 @@ impl LinkOpts {
             || self.zap.is_some()
             || self.share_providers
             || self.private
-            || self.contribute
             || self.once
             || self.json
     }
-}
-
-async fn apply_contribute_opt_in(cfg: &Config, opts: &LinkOpts) -> Result<()> {
-    if !opts.contribute {
-        return Ok(());
-    }
-    crate::commands::genesis::contribute_enable_with_zen8(
-        cfg,
-        vec![],
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        true,
-        false,
-        true,
-        opts.stake,
-        opts.json,
-    )
-    .await
 }
 
 async fn join_zt(caller: &Caller, quiet: bool) {
@@ -347,7 +318,6 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
             join_zt(&caller, opts.json).await;
         }
         crate::commands::machines::host::link(cfg, opts.host_opts()).await?;
-        apply_contribute_opt_in(cfg, &opts).await?;
         return Ok(());
     }
 
@@ -364,6 +334,55 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
     // shell with it.
     join_zt(&caller, opts.json).await;
 
+    // One unified ZT tunnel for git.zt (127.0.0.1:2224), *.zt SSH/SOCKS5
+    // (127.0.0.1:1085), and bound service hosting — reuses an existing listener
+    // if already up. Held for the lifetime of `hanzo link`.
+    let _unified_tunnel = match fabric::ensure_unified_tunnel(
+        cfg,
+        &caller,
+        &Signer::default(),
+        false,
+    )
+    .await
+    {
+        Ok(t) => {
+            if !opts.json {
+                let suffix = if t.reused { " (reused)" } else { "" };
+                match t.socks_port {
+                    Some(socks) => println!(
+                        "{} git.zt (127.0.0.1:{}) + *.zt SSH/SOCKS5 (127.0.0.1:{socks}){suffix}",
+                        "→".green(),
+                        t.git_port,
+                    ),
+                    None => println!("{} git.zt (127.0.0.1:{}){suffix}", "→".green(), t.git_port,),
+                }
+            }
+            Some(t)
+        }
+        Err(e) => {
+            if !opts.json {
+                crate::warn(&format!("could not start unified ZT tunnel ({e})"));
+            } else {
+                tracing::debug!("could not start unified ZT tunnel ({e})");
+            }
+            None
+        }
+    };
+
+    if !opts.json {
+        if let Some(proxy) =
+            browser::probe_status(browser::DEFAULT_BIND, browser::DEFAULT_PORT).await
+        {
+            println!(
+                "{} .zt browser proxy active on {}:{} ({})",
+                "→".green(),
+                browser::DEFAULT_BIND.cyan(),
+                proxy.port,
+                proxy.mode
+            );
+        }
+    }
+
     // Link this host in `/v1/devices` (auto-rotating a revoked machine key,
     // default `share_scope: "org"` with `--private` opt-out, local `hanzod`
     // SSE worker sync, and background signed Ed25519 heartbeats).
@@ -375,7 +394,6 @@ pub async fn run(cfg: &mut Config, opts: LinkOpts) -> Result<()> {
             None
         }
     };
-    apply_contribute_opt_in(cfg, &opts).await?;
 
     // Hold this machine open as a run-target, so the fleet knows its CPU and GPUs
     // and the console has a machine to group the shell under. A BEAT, not a single
@@ -923,9 +941,9 @@ pub(super) async fn stopped() {
 
 // ---- the network: host, dial, status, rm ------------------------------------
 
-mod fabric;
+pub(crate) mod fabric;
 use fabric::join;
-pub use fabric::{connect_git, connect_ssh, publish, rm, status, Signer};
+pub use fabric::{connect_git, connect_ssh, dial_stdio, publish, rm, status, Signer};
 
 #[cfg(test)]
 mod tests;

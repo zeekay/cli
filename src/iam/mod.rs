@@ -9,6 +9,7 @@
 //!   any command resolves the ACTIVE identity's credential.
 //! - `provider`    — provider (openai/anthropic/hanzo) API-key filing over the
 //!   SAME `Vault`; the model-credential seam, disjoint from identity + wallet.
+//! - `ttl`         — how long a sign-in or a token is asked to last (`--ttl`).
 //! - `oauth`       — the interactive flow + userinfo (protocol mechanics, pure-ish).
 //! - `device`      — RFC 8628, the sign-in for a machine with no browser: a short
 //!   code and a scannable link, approved on a device the person already holds.
@@ -28,6 +29,7 @@ pub mod pkce;
 pub mod provider;
 pub mod secret;
 pub mod store;
+pub mod ttl;
 pub(crate) mod whoami_cache;
 pub use hanzo_identity::{identity, token};
 

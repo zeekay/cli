@@ -21,6 +21,7 @@ use crate::config::Config;
 
 use super::provider::{self, Provider};
 use super::secret::{read_trimmed, secret_source, SecretSource};
+use super::ttl::Ttl;
 use super::{login, oauth};
 use hanzo_gen::native::{self, NativeAgent};
 
@@ -239,6 +240,7 @@ async fn hanzo_login(
     brand: &str,
     token: Option<String>,
     account: Option<&str>,
+    ttl: Option<Ttl>,
 ) -> Result<()> {
     oauth::server_url(brand)?; // reject an unknown brand before any I/O
     match token {
@@ -246,7 +248,7 @@ async fn hanzo_login(
             let raw = read_identity_token(t)?;
             login::login_with_token(cfg, brand, &raw).await?;
         }
-        None => login::login(cfg, brand, account).await?,
+        None => login::login(cfg, brand, account, ttl).await?,
     }
     mark_provider(cfg, Provider::Hanzo)?;
     // The harness's shared login. A native pin from an earlier sign-in must
@@ -318,7 +320,7 @@ async fn paste_key_login(cfg: &mut Config, token: Option<String>) -> Result<()> 
 
 async fn dispatch_choice(cfg: &mut Config, brand: &str, choice: Choice) -> Result<()> {
     match choice {
-        Choice::Hanzo => hanzo_login(cfg, brand, None, None).await,
+        Choice::Hanzo => hanzo_login(cfg, brand, None, None, None).await,
         Choice::Native(agent) => native_login(cfg, agent).await,
         Choice::Paste => paste_key_login(cfg, None).await,
     }
@@ -455,9 +457,14 @@ pub async fn run_login(
     provider: Option<String>,
     token: Option<String>,
     account: Option<String>,
+    ttl: Option<Ttl>,
 ) -> Result<()> {
-    match plan_login(provider.as_deref(), account.is_some())? {
-        LoginPlan::Hanzo => hanzo_login(cfg, brand, token, account.as_deref()).await,
+    let plan = plan_login(provider.as_deref(), account.is_some())?;
+    if ttl.is_some() && !matches!(plan, LoginPlan::Hanzo) {
+        bail!("--ttl sets how long a Hanzo sign-in lasts; omit it for another provider");
+    }
+    match plan {
+        LoginPlan::Hanzo => hanzo_login(cfg, brand, token, account.as_deref(), ttl).await,
         LoginPlan::Native(agent) => native_login(cfg, agent).await,
         LoginPlan::ProviderKey(p) => provider_key_login(cfg, p, token).await,
         LoginPlan::Picker => {

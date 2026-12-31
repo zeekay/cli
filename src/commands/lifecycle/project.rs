@@ -260,9 +260,9 @@ pub fn is_system_checkout(dir: &Path) -> bool {
     if let Ok(gomod) = std::fs::read_to_string(dir.join("go.mod")) {
         if let Some(first) = gomod.lines().find(|l| l.starts_with("module ")) {
             let m = first.trim_start_matches("module ").trim();
-            if m == "github.com/hanzoai/cloud"
-                || m == "github.com/hanzo-inc/cloud"
-                || m == "hanzo.ai/cloud"
+            if m == "hanzo.ai/cloud"
+                || m.ends_with("/hanzoai/cloud")
+                || m.ends_with("/hanzo-inc/cloud")
             {
                 return true;
             }

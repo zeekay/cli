@@ -131,24 +131,62 @@ fn serve(listener: TcpListener, origin: String, iam: Arc<Mutex<Iam>>) {
     }
 }
 
-struct Home(PathBuf);
+struct Home {
+    dir: tempfile::TempDir,
+    /// Previous process-global env values restored on drop when `Home::new()` mutated them.
+    saved_env: Option<(
+        Option<std::ffi::OsString>,
+        Option<std::ffi::OsString>,
+        Option<std::ffi::OsString>,
+    )>,
+}
 
 impl Home {
-    /// A throwaway HOME, taken by this process as well as by every `hanzo` it
-    /// starts. Call it before any thread exists: it sets this process's
-    /// environment.
+    /// A throwaway HOME + `HANZO_HOME` backed by a fresh `tempfile::TempDir`,
+    /// taken by this process as well as by every `hanzo` it starts. Call it
+    /// under `ALONE`: it sets this process's environment and restores it on drop.
     fn new() -> Self {
-        let root =
-            std::env::temp_dir().join(format!("hanzo-refresh-{}-{}", std::process::id(), now()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::env::set_var("HOME", &root);
+        let dir = tempfile::Builder::new()
+            .prefix("hanzo-refresh-")
+            .tempdir()
+            .expect("create isolated TempDir");
+        let hanzo_home = dir.path().join(".hanzo");
+        std::fs::create_dir_all(&hanzo_home).unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_hanzo_home = std::env::var_os("HANZO_HOME");
+        let prev_hanzo_data = std::env::var_os("HANZO_DATA_DIR");
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("HANZO_HOME", &hanzo_home);
+        std::env::remove_var("HANZO_DATA_DIR");
         std::env::remove_var("XDG_CONFIG_HOME");
         std::env::remove_var("XDG_DATA_HOME");
-        Self(root)
+        Self {
+            dir,
+            saved_env: Some((prev_home, prev_hanzo_home, prev_hanzo_data)),
+        }
+    }
+
+    /// A throwaway HOME + `HANZO_HOME` backed by a fresh `tempfile::TempDir`
+    /// without mutating this process's environment (for tests that only spawn
+    /// child `hanzo` processes).
+    fn isolated(prefix: &str) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir()
+            .expect("create isolated TempDir");
+        std::fs::create_dir_all(dir.path().join(".hanzo")).unwrap();
+        Self {
+            dir,
+            saved_env: None,
+        }
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.dir.path()
+    }
+
+    fn hanzo_home(&self) -> PathBuf {
+        self.dir.path().join(".hanzo")
     }
 
     /// The credential store the binary under test writes, resolved by the
@@ -169,8 +207,15 @@ impl Home {
     fn hanzo(&self) -> std::process::Command {
         let mut cmd = std::process::Command::new(HANZO);
         cmd.env("HOME", self.path())
+            .env("HANZO_HOME", self.hanzo_home())
+            // `make test` sets it, and a hermetic run never tells IAM about a
+            // sign-out. The issuer here is this file's own stand-in.
+            .env_remove("HANZO_HERMETIC_TEST")
+            .env_remove("HANZO_DATA_DIR")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env("NO_COLOR", "1")
@@ -183,8 +228,21 @@ impl Home {
 impl Drop for Home {
     fn drop(&mut self) {
         // A command here may have started `hanzod`; it ends with the HOME it runs in.
-        support::reap(&self.0);
-        let _ = std::fs::remove_dir_all(&self.0);
+        support::reap(self.path());
+        if let Some((prev_home, prev_hanzo_home, prev_hanzo_data)) = self.saved_env.take() {
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match prev_hanzo_home {
+                Some(v) => std::env::set_var("HANZO_HOME", v),
+                None => std::env::remove_var("HANZO_HOME"),
+            }
+            match prev_hanzo_data {
+                Some(v) => std::env::set_var("HANZO_DATA_DIR", v),
+                None => std::env::remove_var("HANZO_DATA_DIR"),
+            }
+        }
     }
 }
 
@@ -495,11 +553,9 @@ fn record(listener: TcpListener, seen: std::sync::mpsc::Sender<(String, String)>
 /// loopback API origin would start a local host instead.
 #[test]
 fn a_piped_secret_value_reaches_the_request_body() {
-    // A HOME of its own, created without touching this process's environment:
-    // the other test here reads it.
-    let home =
-        Home(std::env::temp_dir().join(format!("hanzo-secret-{}-{}", std::process::id(), now())));
-    std::fs::create_dir_all(home.path()).unwrap();
+    // A fresh TempDir HOME + HANZO_HOME of its own, created without touching
+    // this process's environment or the developer's real ~/.hanzo/config.toml.
+    let home = Home::isolated("hanzo-secret-");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = std::sync::mpsc::channel();
@@ -598,5 +654,84 @@ fn a_piped_secret_value_reaches_the_request_body() {
     assert!(
         !err_text.contains(secret_marker),
         "secret leaked to stderr: {err_text}"
+    );
+    // Config must have been written strictly inside our isolated TempDir HANZO_HOME.
+    let isolated_cfg = std::fs::read_to_string(home.hanzo_home().join("config.toml")).unwrap();
+    assert!(
+        isolated_cfg.contains("secret-store"),
+        "expected secret-store network inside isolated HANZO_HOME config: {isolated_cfg}"
+    );
+}
+
+/// Regression invariant: `refresh-race` and `secret-store` network operations MUST
+/// always bind `HANZO_HOME` to a fresh `TempDir` and NEVER mutate an outer/developer
+/// `HANZO_HOME/config.toml` even when `HANZO_HOME` is pre-set in the parent environment.
+#[test]
+fn refresh_race_and_secret_store_never_pollute_outer_hanzo_config() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let outer = tempfile::Builder::new()
+        .prefix("hanzo-outer-sentinel-")
+        .tempdir()
+        .unwrap();
+    let sentinel_cfg_path = outer.path().join("config.toml");
+    let sentinel_content = "[network]\nactive = \"mainnet\"\n";
+    std::fs::write(&sentinel_cfg_path, sentinel_content).unwrap();
+
+    let prev_hanzo_home = std::env::var_os("HANZO_HOME");
+    std::env::set_var("HANZO_HOME", outer.path());
+
+    // Spawn both refresh-race and secret-store style network mutations under Home::isolated.
+    for net in ["refresh-race", "secret-store"] {
+        let home = Home::isolated("hanzo-isolation-check-");
+        let added = home
+            .hanzo()
+            .args([
+                "cloud",
+                "network",
+                "add",
+                net,
+                "--network-id",
+                "1337",
+                "--chain-id",
+                "1337",
+                "--rpc",
+                "http://127.0.0.1:1",
+                "--api",
+                "http://127.0.0.1:1",
+                "--iam",
+                "http://127.0.0.1:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            added.status.success(),
+            "network add {net} failed: {}",
+            String::from_utf8_lossy(&added.stderr)
+        );
+        let used = home
+            .hanzo()
+            .args(["cloud", "network", "use", net])
+            .output()
+            .unwrap();
+        assert!(used.status.success());
+
+        let isolated_cfg =
+            std::fs::read_to_string(home.hanzo_home().join("config.toml")).unwrap();
+        assert!(
+            isolated_cfg.contains(net),
+            "expected {net} inside isolated TempDir config"
+        );
+    }
+
+    // Restore parent env before asserting sentinel integrity.
+    match prev_hanzo_home {
+        Some(v) => std::env::set_var("HANZO_HOME", v),
+        None => std::env::remove_var("HANZO_HOME"),
+    }
+
+    let after = std::fs::read_to_string(&sentinel_cfg_path).unwrap();
+    assert_eq!(
+        after, sentinel_content,
+        "outer HANZO_HOME/config.toml was polluted by test!"
     );
 }

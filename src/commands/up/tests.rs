@@ -883,14 +883,14 @@ fn the_old_up_spelling_splits_into_service_and_tail() {
 
 #[test]
 fn endpoints_surface_direct_cloud_url_when_hanzod_is_unavailable() {
-    let kc = Path::new("/home/dev/.kube/hanzo.yaml");
+    let kc = Path::new("/home/dev/.hanzo/kube.yml");
     let bash = crate::commands::lifecycle::platform::Shell::Posix("bash".into());
     let with_hanzod = format_endpoints(kc, true, &bash);
-    assert!(with_hanzod.contains("export KUBECONFIG=/home/dev/.kube/hanzo.yaml"));
+    assert!(with_hanzod.contains("export KUBECONFIG=/home/dev/.hanzo/kube.yml"));
     assert!(with_hanzod.contains("http://127.0.0.1:3690  via hanzod → 127.0.0.1:36930"));
 
     let without_hanzod = format_endpoints(kc, false, &bash);
-    assert!(without_hanzod.contains("export KUBECONFIG=/home/dev/.kube/hanzo.yaml"));
+    assert!(without_hanzod.contains("export KUBECONFIG=/home/dev/.hanzo/kube.yml"));
     assert!(without_hanzod.contains("http://127.0.0.1:36930"));
     assert!(without_hanzod.contains("http://127.0.0.1:3690 requires hanzod"));
     assert!(without_hanzod.contains("hanzo upgrade hanzod"));
@@ -902,21 +902,21 @@ fn endpoints_surface_direct_cloud_url_when_hanzod_is_unavailable() {
 #[test]
 fn endpoints_spell_kubeconfig_for_the_shell_that_is_there() {
     use crate::commands::lifecycle::platform::Shell;
-    let kc = Path::new("/home/dev/.kube/hanzo.yaml");
+    let kc = Path::new("/home/dev/.hanzo/kube.yml");
     let fish = format_endpoints(kc, true, &Shell::Fish);
     assert!(
-        fish.contains("set -gx KUBECONFIG /home/dev/.kube/hanzo.yaml"),
+        fish.contains("set -gx KUBECONFIG /home/dev/.hanzo/kube.yml"),
         "{fish}"
     );
     assert!(!fish.contains("export "), "{fish}");
     let ps = format_endpoints(kc, true, &Shell::Pwsh);
     assert!(
-        ps.contains("$env:KUBECONFIG = '/home/dev/.kube/hanzo.yaml'"),
+        ps.contains("$env:KUBECONFIG = '/home/dev/.hanzo/kube.yml'"),
         "{ps}"
     );
     let unknown = format_endpoints(kc, true, &Shell::Unknown);
     assert!(
-        unknown.contains("set the environment variable KUBECONFIG to /home/dev/.kube/hanzo.yaml"),
+        unknown.contains("set the environment variable KUBECONFIG to /home/dev/.hanzo/kube.yml"),
         "{unknown}"
     );
 }

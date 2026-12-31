@@ -400,7 +400,7 @@ impl OperationSpec {
 fn is_top_level_absorbed_product(product: &str) -> bool {
     matches!(
         product,
-        "dev" | "git" | "ci" | "cd" | "agent" | "compute" | "auth" | "cloud"
+        "dev" | "git" | "ci" | "cd" | "agent" | "compute" | "auth" | "cloud" | "build"
     )
 }
 
@@ -562,7 +562,61 @@ fn builtin_operations() -> Vec<OperationSpec> {
     });
 
     vec![
-        // ── 8 Universal Lifecycle Verbs ──────────────────────────────────────
+        // ── 11 Universal Lifecycle Verbs ─────────────────────────────────────
+        builtin(
+            &["build"],
+            "Build a project locally (Bun, Rust, Go, C++, Python, or BuildKit microVM) or in Hanzo Cloud",
+            obj_schema(
+                json!({
+                    "dir": { "type": "string", "description": "Project directory (defaults to .)" },
+                    "cloud": { "type": "boolean" },
+                    "lang": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["build:write"],
+            true,
+            true,
+        ),
+        builtin(
+            &["test"],
+            "Run project tests locally (Bun, Rust, Go, C++, Python) or in Hanzo Cloud",
+            obj_schema(
+                json!({
+                    "dir": { "type": "string", "description": "Project directory (defaults to .)" },
+                    "cloud": { "type": "boolean" },
+                    "lang": { "type": "string" },
+                    "filter": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["test:write"],
+            true,
+            true,
+        ),
+        builtin(
+            &["serve"],
+            "Serve a project locally (Bun-native dev/preview server, Go, Rust, Python) or in Hanzo Cloud",
+            obj_schema(
+                json!({
+                    "dir": { "type": "string", "description": "Project directory (defaults to .)" },
+                    "cloud": { "type": "boolean" },
+                    "port": { "type": "integer" },
+                    "domain": { "type": "string" },
+                    "entrypoint": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["serve:write"],
+            true,
+            true,
+        ),
         builtin(
             &["run"],
             "Execute a model, project, app, script, or container locally or on the fleet",
@@ -599,12 +653,14 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["logs"],
-            "View or stream live SSE logs for a local application or flow run",
+            "View or follow logs for a local application or run over native binary ZAP v2 (/v1/ws, POST /v1/zap)",
             obj_schema(
                 json!({
                     "target": { "type": "string" },
                     "last": { "type": "boolean" },
                     "follow": { "type": "boolean" },
+                    "cursor": { "type": "integer" },
+                    "replay_once": { "type": "boolean" },
                     "namespace": { "type": "string" },
                     "json": { "type": "boolean" }
                 }),
@@ -616,12 +672,15 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["watch"],
-            "Stream live SSE notifications for runs without polling",
+            "Stream live native binary ZAP v2 notifications over /v1/ws or replay via POST /v1/zap (zero polling)",
             obj_schema(
                 json!({
                     "id": { "type": "string" },
                     "last": { "type": "boolean" },
                     "namespace": { "type": "string" },
+                    "topic": { "type": "string" },
+                    "cursor": { "type": "integer" },
+                    "replay_once": { "type": "boolean" },
                     "json": { "type": "boolean" }
                 }),
                 &[],
@@ -754,9 +813,27 @@ fn builtin_operations() -> Vec<OperationSpec> {
             true,
         ),
         builtin(
+            &["link", "status"],
+            "Show active Hanzo ZT linked services, local tunnels, git ZT proxy health, and IAM SSH cert validity",
+            obj_schema(
+                json!({
+                    "json": { "type": "boolean", "description": "Emit structured JSON" }
+                }),
+                &[],
+            ),
+            &["link:read"],
+            true,
+            true,
+        ),
+        builtin(
             &["link", "ls"],
             "List active Hanzo ZT linked services and machine link status",
-            obj_schema(json!({}), &[]),
+            obj_schema(
+                json!({
+                    "json": { "type": "boolean", "description": "Emit structured JSON" }
+                }),
+                &[],
+            ),
             &["link:read"],
             true,
             true,
@@ -888,6 +965,340 @@ fn builtin_operations() -> Vec<OperationSpec> {
             false,
             true,
         ),
+        // ── `hanzo pr` & `hanzo issue` (`/v1/git` control plane) ─────────────
+        builtin(
+            &["pr", "list"],
+            "List pull requests for a repository",
+            obj_schema(
+                json!({
+                    "repo": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "closed", "merged", "all"] },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "get"],
+            "Show one pull request by number",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "open"],
+            "Open a pull request from a head branch into a base branch",
+            obj_schema(
+                json!({
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "head": { "type": "string" },
+                    "base": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["title"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "update"],
+            "Update a pull request's title, body, base branch, or state",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "base": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "closed"] },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "close"],
+            "Close an open pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "reopen"],
+            "Reopen a closed pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "merge"],
+            "Merge an open pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "diff"],
+            "Show the unified diff of a pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "comment"],
+            "Post a comment on a pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "body": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number", "body"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "comments"],
+            "List comments on a pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "review"],
+            "Submit a review decision on a pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "state": { "type": "string", "enum": ["approved", "changes_requested", "commented"] },
+                    "body": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number", "state"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "reviews"],
+            "List reviews submitted on a pull request",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["pr", "ref", "delete"],
+            "Delete a remote branch or tag ref from a repository",
+            obj_schema(
+                json!({
+                    "ref": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["ref"],
+            ),
+            &["git:delete"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "list"],
+            "List issues for a repository",
+            obj_schema(
+                json!({
+                    "repo": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "closed", "all"] },
+                    "label": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &[],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "get"],
+            "Show one issue by number",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "open"],
+            "Open a new repository issue",
+            obj_schema(
+                json!({
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "labels": { "type": "array", "items": { "type": "string" } },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["title"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "update"],
+            "Update an issue's title, body, state, or labels",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "closed"] },
+                    "labels": { "type": "array", "items": { "type": "string" } },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "close"],
+            "Close an open issue",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "reopen"],
+            "Reopen a closed issue",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "comment"],
+            "Post a comment on an issue",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "body": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number", "body"],
+            ),
+            &["git:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["issue", "comments"],
+            "List comments on an issue",
+            obj_schema(
+                json!({
+                    "number": { "type": "integer", "minimum": 1 },
+                    "repo": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["number"],
+            ),
+            &["git:read"],
+            false,
+            true,
+        ),
         builtin(
             &["ci", "status"],
             "Show CI pipeline and runner pool status",
@@ -936,11 +1347,57 @@ fn builtin_operations() -> Vec<OperationSpec> {
         ),
         builtin(
             &["cd", "gitops"],
-            "List Hanzo CD GitOps applications and applied revisions",
+            "List Hanzo CD applications and active releases",
             obj_schema(json!({ "json": { "type": "boolean" } }), &[]),
             &["cd:read"],
             false,
             false,
+        ),
+        builtin(
+            &["cd", "deploy"],
+            "Deploy an image, function, Compose file, Helm v3 chart, or K8s YAML via /v1/cd/deploy",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "image": { "type": "string" },
+                    "file": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name"],
+            ),
+            &["cd:write"],
+            false,
+            true,
+        ),
+        builtin(
+            &["cd", "releases"],
+            "List release history for a Hanzo CD application",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name"],
+            ),
+            &["cd:read"],
+            false,
+            false,
+        ),
+        builtin(
+            &["cd", "adopt"],
+            "Adopt live Kubernetes objects into /v1/cd as release 1",
+            obj_schema(
+                json!({
+                    "name": { "type": "string" },
+                    "namespace": { "type": "string" },
+                    "json": { "type": "boolean" }
+                }),
+                &["name", "namespace"],
+            ),
+            &["cd:write"],
+            false,
+            true,
         ),
         builtin(
             &["cd", "sync"],

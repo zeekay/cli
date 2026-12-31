@@ -2,9 +2,9 @@
 //! (HIP-1330), the exact same backend Hanzo Desktop uses for local Dev sessions,
 //! SQLite state, checkpoints, local AI catalog, and cloud relay.
 //!
-//! Speaks native ZAP-HTTP over `<data>/hanzo/hanzod.zap.sock` on Unix (loopback
-//! HTTP on `127.0.0.1:3690` on Windows) and auto-starts `~/.hanzo/bin/hanzod`
-//! when it is not already listening.
+//! Speaks pure binary zero-copy ZAP (`ZAP\0` v2) over Binary WebSocket on
+//! `<data>/hanzo/hanzod.zap.sock` on Unix (loopback HTTP on `127.0.0.1:3690`
+//! on Windows) and auto-starts `~/.hanzo/bin/hanzod` when it is not already listening.
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -392,7 +392,17 @@ pub async fn run_turn(
     Ok(())
 }
 
+/// The id `discover`, `join` and `prove` give this machine: its ML-DSA-65 key's,
+/// else the Ed25519 key's on a machine that only has that one. Creates no key.
 fn read_existing_node_id() -> Option<String> {
+    let mldsa_path = crate::paths::auth_dir().join("source-key.mldsa65");
+    if mldsa_path.is_file() {
+        if let Ok(raw) = std::fs::read(&mldsa_path) {
+            if let Ok(seed) = <[u8; 32]>::try_from(raw.as_slice()) {
+                return Some(machines::host::MlDsa65KeyPair::from_seed(seed).node_id());
+            }
+        }
+    }
     let key_path = crate::paths::existing_machine_key_path()?;
     let pkcs8 = std::fs::read(&key_path).ok()?;
     let kp = ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8).ok()?;
@@ -1104,8 +1114,8 @@ async fn call_attached(
     }
 }
 
-/// Ensure `hanzod` is running and send a request over native ZAP-HTTP (Unix) or
-/// loopback HTTP (Windows).
+/// Ensure `hanzod` is running and send a request over pure binary ZAP v2 Binary WebSocket (Unix)
+/// or loopback HTTP (Windows).
 async fn call(method: &Method, path: &str, token: &str, body: Option<Value>) -> Result<Reply> {
     let addr = host::http_addr();
     host::ensure(&addr).await?;
@@ -1202,14 +1212,8 @@ async fn send_node(
     }
     #[cfg(not(unix))]
     {
-        use hanzo_client::{Http, Request, Transport};
-        let addr = crate::commands::host::http_addr();
-        let mut req = Request::new(method, format!("http://{addr}{route}"));
-        if let Some(b) = body {
-            req = req.body(b.clone());
-        }
-        Http::default()
-            .send(req)
+        let addr = crate::commands::host::zap_ws_addr();
+        crate::zap::send_ws_addr(&addr, &method, route, "", None, body)
             .await
             .context("hanzod is not running; start it with `hanzo host start`")
     }

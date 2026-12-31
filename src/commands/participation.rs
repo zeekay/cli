@@ -1,12 +1,13 @@
 //! Decentralized cloud participation, mining, and cryptographic receipts.
 //!
 //! Unifies the Genesis CLI participation lifecycle around the machine's single
-//! persistent Ed25519 machine key (`commands::machines::host::machine_key_path`):
+//! persistent ML-DSA-65 machine key (`commands::machines::host::machine_mldsa65_key_path`):
 //! - `hanzo network discover` — local hardware/accelerator/runtime capability probe
-//! - `hanzo network join` / `hanzo network leave` — signed admission & revocation
-//!   against `/v1/network/mesh/nodes/{nodeId}` (or local `hanzod` ZAP socket)
+//! - `hanzo network join` / `hanzo network leave` — signed ML-DSA-65 admission & revocation
+//!   against `/v1/network/mesh/nodes/{nodeId}` (defaulting to the `hanzo` org OSS/free-tier
+//!   community mesh: `trustTier=community`, `workloadTier=oss-free`)
 //! - `hanzo mine <start|stop|status>` — AI workload mining via `hanzod` `/v1/node/mine`
-//! - `hanzo proof <generate|verify|receipts>` — Ed25519-signed metered compute
+//! - `hanzo proof <generate|verify|receipts>` — ML-DSA-65-signed metered compute
 //!   receipts with canonical SHA-256 preimage, freshness window, and replay ledger.
 
 use crate::commands::machines::host;
@@ -30,6 +31,20 @@ use std::path::{Path, PathBuf};
 
 const RECEIPT_VERSION: u32 = 1;
 const MAX_FUTURE_SKEW_SECS: i64 = 60;
+const MAX_FAILURE_DOMAIN_LEN: usize = 128;
+
+pub const COMMUNITY_MESH_ORG: &str = "hanzo";
+pub const COMMUNITY_TRUST_TIER: &str = "community";
+pub const OSS_FREE_WORKLOAD_TIER: &str = "oss-free";
+
+const HIP1473_EXECUTION_CLASSES: [&str; 6] = [
+    "browser-wasm-webgpu",
+    "mobile",
+    "desktop",
+    "server",
+    "gpu",
+    "trusted-enterprise",
+];
 
 pub(crate) fn default_legacy_signature_alg() -> String {
     host::LEGACY_SIGNATURE_ALGORITHM.to_string()
@@ -73,6 +88,10 @@ pub struct ParticipationRecord {
     pub network: String,
     pub network_id: u64,
     pub chain_id: u64,
+    #[serde(default)]
+    pub org: String,
+    #[serde(default)]
+    pub workload_tier: String,
     pub execution_classes: Vec<String>,
     pub joined_at: String,
 }
@@ -421,6 +440,174 @@ pub fn verify_admission(env: &AdmissionEnvelope) -> Result<()> {
     })
 }
 
+/// Normalize hardware/user-supplied classes to canonical HIP-1473 execution classes
+/// (`desktop`, `server`, `gpu`, etc.) accepted by `PUT /v1/network/mesh/nodes/:nodeId`.
+pub fn normalize_mesh_execution_classes(raw_classes: &[String], os: &str) -> Vec<String> {
+    let default_host_class = if matches!(os, "macos" | "windows") {
+        "desktop"
+    } else {
+        "server"
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |cls: &str| {
+        if !out.iter().any(|existing| existing == cls) {
+            out.push(cls.to_string());
+        }
+    };
+    for raw in raw_classes {
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if HIP1473_EXECUTION_CLASSES.contains(&norm.as_str()) {
+            push_unique(&norm);
+        } else if norm == "cpu" {
+            push_unique(default_host_class);
+        } else if matches!(
+            norm.as_str(),
+            "cuda" | "metal" | "rocm" | "vulkan" | "inference" | "zen8-evo"
+        ) {
+            push_unique("gpu");
+        }
+    }
+    if out.is_empty() {
+        out.push(default_host_class.to_string());
+    }
+    out
+}
+
+fn sanitize_domain_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/') {
+            out.push(c);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches(['-', '/']).to_string()
+}
+
+/// Derive a non-empty HIP-1473 `failureDomain` (1..=128 chars) from an optional
+/// explicit domain, region, and hostname so `PUT /v1/network/mesh/nodes/:nodeId`
+/// succeeds out of the box.
+pub fn derive_failure_domain(
+    hostname: &str,
+    explicit_domain: Option<&str>,
+    region: Option<&str>,
+) -> String {
+    let truncate = |s: String| -> String {
+        if s.len() <= MAX_FAILURE_DOMAIN_LEN {
+            s
+        } else {
+            s[..MAX_FAILURE_DOMAIN_LEN]
+                .trim_end_matches(['-', '/'])
+                .to_string()
+        }
+    };
+    if let Some(domain) = explicit_domain
+        .map(sanitize_domain_segment)
+        .filter(|s| !s.is_empty())
+    {
+        return truncate(domain);
+    }
+    let host_slug = {
+        let cleaned = sanitize_domain_segment(hostname).replace('/', "-");
+        if cleaned.is_empty() {
+            "localhost".to_string()
+        } else {
+            cleaned
+        }
+    };
+    if let Some(reg) = region
+        .map(sanitize_domain_segment)
+        .filter(|s| !s.is_empty())
+    {
+        return truncate(format!("{reg}/{host_slug}"));
+    }
+    truncate(format!("host/{host_slug}"))
+}
+
+fn local_failure_domain(hostname: &str) -> String {
+    let explicit = std::env::var("HANZO_FAILURE_DOMAIN").ok();
+    let region = std::env::var("HANZO_REGION")
+        .ok()
+        .or_else(|| std::env::var("CLOUD_REGION").ok());
+    derive_failure_domain(hostname, explicit.as_deref(), region.as_deref())
+}
+
+/// Resolve the target organization for `hanzo cloud join`, defaulting to the
+/// `hanzo` community OSS/free-tier org when `--as` / `cfg.org` is unset.
+pub fn resolve_join_org(cfg_org: Option<&str>) -> String {
+    cfg_org
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(COMMUNITY_MESH_ORG)
+        .to_string()
+}
+
+/// Resolve the target organization for `hanzo cloud leave`:
+/// explicit `--as` / `cfg.org` takes precedence, then the org recorded in local
+/// `participation.json` from `join`, falling back to [`resolve_join_org`] (`"hanzo"`).
+pub fn resolve_leave_org(cfg_org: Option<&str>, recorded_org: Option<&str>) -> String {
+    if let Some(org) = cfg_org.map(str::trim).filter(|s| !s.is_empty()) {
+        return org.to_string();
+    }
+    resolve_join_org(recorded_org)
+}
+
+fn read_recorded_join_org(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let rec: ParticipationRecord = serde_json::from_str(&raw).ok()?;
+    let org = rec.org.trim();
+    (!org.is_empty()).then(|| org.to_string())
+}
+
+/// Build the `PUT /v1/network/mesh/nodes/:nodeId` payload with normalized HIP-1473
+/// execution classes, derived `failureDomain`, OSS/free-tier community defaults,
+/// and the signed ML-DSA-65 admission envelope.
+pub fn build_join_payload(
+    caps: &NodeCapabilities,
+    envelope: &AdmissionEnvelope,
+    failure_domain: &str,
+    hours_per_day: Option<f64>,
+) -> Value {
+    let mut body = json!({
+        "displayName": caps.hostname,
+        "platform": format!("{}/{}", caps.os, caps.arch),
+        "failureDomain": failure_domain,
+        "executionClasses": envelope.execution_classes,
+        "trustTier": COMMUNITY_TRUST_TIER,
+        "workloadTier": OSS_FREE_WORKLOAD_TIER,
+        "status": "online",
+        "publicKey": envelope.public_key_b64,
+        "signatureAlg": envelope.signature_alg,
+        "admission": envelope,
+    });
+    if let Some(h) = hours_per_day {
+        body["availableHoursPerDay"] = json!(h);
+    }
+    body
+}
+
+fn format_join_refusal(via: &str, status: u16, target_org: &str, detail: &str) -> anyhow::Error {
+    if status == 403 {
+        anyhow!(
+            "network admission refused{via} (403) for org '{target_org}' (tier={OSS_FREE_WORKLOAD_TIER}): {detail}\n\
+             hint: join the '{COMMUNITY_MESH_ORG}' org at https://hanzo.ai and sign in with `hanzo --as {COMMUNITY_MESH_ORG} auth login` to run an OSS/free-tier compute node (production `hanzod` nodes require `admin` org owner authority)"
+        )
+    } else {
+        anyhow!("network admission refused{via} ({status}): {detail}")
+    }
+}
+
 pub async fn join(
     cfg: &mut Config,
     network_name: Option<String>,
@@ -434,21 +621,25 @@ pub async fn join(
             .ok_or_else(|| anyhow!("unknown network {name:?}. Run `hanzo network list`."))?,
         None => network::active(cfg),
     };
+    let target_org = resolve_join_org(cfg.org.as_deref());
     let key_path = host::machine_mldsa65_key_path()?;
     let kp = host::load_or_create_mldsa65_keypair(&key_path)?;
     let caps = discover_capabilities_with_mldsa65(&kp, &classes);
+    let mesh_classes = normalize_mesh_execution_classes(&caps.execution_classes, &caps.os);
+    let failure_domain = local_failure_domain(&caps.hostname);
     let envelope = sign_admission_mldsa65(
         &kp,
         "join",
         &net.name,
         net.network_id,
         net.chain_id,
-        caps.execution_classes.clone(),
+        mesh_classes.clone(),
         hours_per_day,
         Utc::now().timestamp(),
         random_nonce(),
     )?;
     verify_admission(&envelope)?;
+    let body = build_join_payload(&caps, &envelope, &failure_domain, hours_per_day);
 
     if dry_run {
         if json_out {
@@ -456,16 +647,24 @@ pub async fn join(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "dry_run": true,
+                    "org": target_org,
+                    "trustTier": COMMUNITY_TRUST_TIER,
+                    "workloadTier": OSS_FREE_WORKLOAD_TIER,
+                    "failureDomain": failure_domain,
                     "capabilities": caps,
                     "admission": envelope,
+                    "payload": body,
                 }))?
             );
         } else {
             println!(
-                "{} dry-run join for {} on {} (node_id={}, alg={}, classes={})",
+                "{} dry-run join for {} on {} (org={}, tier={}, domain={}, node_id={}, alg={}, classes={})",
                 "✓".green(),
                 caps.hostname,
                 net.name.cyan().bold(),
+                target_org.cyan(),
+                OSS_FREE_WORKLOAD_TIER.green(),
+                failure_domain,
                 envelope.node_id.cyan(),
                 envelope.signature_alg,
                 envelope.execution_classes.join(",")
@@ -481,17 +680,6 @@ pub async fn join(
         })?;
 
     let route = format!("/v1/network/mesh/nodes/{}", envelope.node_id);
-    let mut body = json!({
-        "displayName": caps.hostname,
-        "platform": format!("{}/{}", caps.os, caps.arch),
-        "executionClasses": caps.execution_classes,
-        "publicKey": envelope.public_key_b64,
-        "signatureAlg": envelope.signature_alg,
-        "admission": envelope,
-    });
-    if let Some(h) = hours_per_day {
-        body["availableHoursPerDay"] = json!(h);
-    }
 
     if let Some(zap_ep) = crate::zap::configured_endpoint_for_network(&net)? {
         let reply = crate::zap::send_endpoint_with_org(
@@ -499,17 +687,18 @@ pub async fn join(
             &Method::PUT,
             &route,
             &tok.access_token,
-            cfg.org.as_deref(),
+            Some(target_org.as_str()),
             Some(&body),
         )
         .await
         .with_context(|| format!("ZAP PUT {} {route} failed", zap_ep.display_uri()))?;
         if !(200..300).contains(&reply.status) {
-            bail!(
-                "network admission refused via ZAP ({}): {}",
+            return Err(format_join_refusal(
+                " via ZAP",
                 reply.status,
-                reply.body
-            );
+                &target_org,
+                &reply.body.to_string(),
+            ));
         }
     } else {
         let api = net.api.trim_end_matches('/');
@@ -518,10 +707,11 @@ pub async fn join(
         }
         let url = format!("{api}{route}");
         let client = reqwest::Client::new();
-        let mut req = client.put(&url).bearer_auth(&tok.access_token).json(&body);
-        if let Some(org) = cfg.org.as_deref() {
-            req = req.header("X-Org-Id", org);
-        }
+        let req = client
+            .put(&url)
+            .bearer_auth(&tok.access_token)
+            .header("X-Org-Id", &target_org)
+            .json(&body);
         let resp = req
             .send()
             .await
@@ -529,7 +719,12 @@ pub async fn join(
         let status = resp.status();
         let resp_text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            bail!("network admission refused ({status}): {resp_text}");
+            return Err(format_join_refusal(
+                "",
+                status.as_u16(),
+                &target_org,
+                &resp_text,
+            ));
         }
     }
 
@@ -538,7 +733,9 @@ pub async fn join(
         network: net.name.clone(),
         network_id: net.network_id,
         chain_id: net.chain_id,
-        execution_classes: caps.execution_classes.clone(),
+        org: target_org.clone(),
+        workload_tier: OSS_FREE_WORKLOAD_TIER.to_string(),
+        execution_classes: mesh_classes,
         joined_at: Utc::now().to_rfc3339(),
     };
     let rec_path = participation_path()?;
@@ -548,10 +745,13 @@ pub async fn join(
         println!("{}", serde_json::to_string_pretty(&record)?);
     } else {
         println!(
-            "{} joined {} as {} (classes: {})",
+            "{} joined {} as {} (org={}, tier={}, domain={}, classes: {})",
             "✓".green(),
             net.name.cyan().bold(),
             record.node_id.cyan(),
+            target_org.cyan(),
+            OSS_FREE_WORKLOAD_TIER.green(),
+            failure_domain,
             record.execution_classes.join(", ")
         );
     }
@@ -582,6 +782,10 @@ pub async fn leave(
         }
     }
 
+    let rec_path = participation_path()?;
+    let recorded_org = read_recorded_join_org(&rec_path);
+    let target_org = resolve_leave_org(cfg.org.as_deref(), recorded_org.as_deref());
+
     let mut remote_revoked = false;
     let route = format!("/v1/network/mesh/nodes/{node_id}");
     if let Some((_id, tok)) = store::active_token(cfg, paths::DEFAULT_BRAND).await? {
@@ -591,7 +795,7 @@ pub async fn leave(
                 &Method::DELETE,
                 &route,
                 &tok.access_token,
-                cfg.org.as_deref(),
+                Some(target_org.as_str()),
                 None,
             )
             .await
@@ -599,18 +803,21 @@ pub async fn leave(
             if (200..300).contains(&reply.status) || reply.status == 404 {
                 remote_revoked = true;
             } else {
-                bail!("network leave refused via ZAP ({}): {}", reply.status, reply.body);
+                bail!(
+                    "network leave refused via ZAP ({}): {}",
+                    reply.status,
+                    reply.body
+                );
             }
         } else {
             let api = net.api.trim_end_matches('/');
             if !api.is_empty() {
                 let url = format!("{api}{route}");
                 let client = reqwest::Client::new();
-                let mut req = client.delete(&url).bearer_auth(&tok.access_token);
-                if let Some(org) = cfg.org.as_deref() {
-                    req = req.header("X-Org-Id", org);
-                }
-                let resp = req
+                let resp = client
+                    .delete(&url)
+                    .bearer_auth(&tok.access_token)
+                    .header("X-Org-Id", &target_org)
                     .send()
                     .await
                     .with_context(|| format!("DELETE {url} failed"))?;
@@ -625,7 +832,6 @@ pub async fn leave(
         }
     }
 
-    let rec_path = participation_path()?;
     if rec_path.exists() {
         let _ = std::fs::remove_file(&rec_path);
     }
@@ -637,6 +843,7 @@ pub async fn leave(
     let out = json!({
         "node_id": node_id,
         "network": net.name,
+        "org": target_org,
         "drained": drained,
         "remote_revoked": remote_revoked,
         "key_revoked": revoke_key,
@@ -645,10 +852,11 @@ pub async fn leave(
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!(
-            "{} left {} (node_id={}, drained={}, key_revoked={})",
+            "{} left {} (node_id={}, org={}, drained={}, key_revoked={})",
             "✓".green(),
             net.name.cyan().bold(),
             node_id.cyan(),
+            target_org.cyan(),
             drained,
             revoke_key
         );
@@ -942,11 +1150,7 @@ pub fn verify_receipt_at(
         receipt.payload_sha256.as_bytes(),
         &sig_bytes,
     )
-    .map_err(|e| {
-        anyhow::Error::from(ReceiptRejected(format!(
-            "fraud check failed: {e}"
-        )))
-    })?;
+    .map_err(|e| anyhow::Error::from(ReceiptRejected(format!("fraud check failed: {e}"))))?;
 
     if receipt.issued_at_unix > now_unix + MAX_FUTURE_SKEW_SECS {
         reject!(
@@ -1338,8 +1542,8 @@ mod tests {
     #[test]
     fn mldsa65_admission_and_receipt_roundtrip_and_reject_tamper_or_downgrade() {
         let dir = tempfile::tempdir().unwrap();
-        let kp = host::load_or_create_mldsa65_keypair(&dir.path().join("source-key.mldsa65"))
-            .unwrap();
+        let kp =
+            host::load_or_create_mldsa65_keypair(&dir.path().join("source-key.mldsa65")).unwrap();
         assert_eq!(kp.public_key_bytes().len(), host::MLDSA65_PUBLIC_KEY_BYTES);
 
         let mut env = sign_admission_mldsa65(
@@ -1387,5 +1591,152 @@ mod tests {
         let mut bad_sig = receipt.clone();
         bad_sig.signature_b64 = B64.encode(vec![0u8; host::MLDSA65_SIGNATURE_BYTES]);
         assert!(verify_receipt_at(&bad_sig, now, 300, None).is_err());
+    }
+
+    #[test]
+    fn join_payload_builds_oss_free_mldsa65_admission_with_hip1473_classes_and_failure_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let kp =
+            host::load_or_create_mldsa65_keypair(&dir.path().join("join-key.mldsa65")).unwrap();
+        let caps = NodeCapabilities {
+            node_id: kp.node_id(),
+            public_key_b64: B64.encode(kp.public_key_bytes()),
+            signature_alg: host::DEFAULT_SIGNATURE_ALGORITHM.to_string(),
+            hostname: "Dev Box 01.local".to_string(),
+            os: "macos".to_string(),
+            arch: "aarch64".to_string(),
+            cpu_cores: 12,
+            execution_classes: vec![
+                "cpu".into(),
+                "metal".into(),
+                "inference".into(),
+                "server".into(),
+            ],
+            hanzod_socket_present: false,
+        };
+
+        let mesh_classes = normalize_mesh_execution_classes(&caps.execution_classes, &caps.os);
+        assert_eq!(mesh_classes, vec!["desktop", "gpu", "server"]);
+        assert!(mesh_classes
+            .iter()
+            .all(|c| HIP1473_EXECUTION_CLASSES.contains(&c.as_str())));
+
+        // Linux hardware classes normalize to server + gpu.
+        assert_eq!(
+            normalize_mesh_execution_classes(&["cpu".into(), "cuda".into()], "linux"),
+            vec!["server", "gpu"]
+        );
+        assert_eq!(
+            normalize_mesh_execution_classes(&["cpu".into()], "linux"),
+            vec!["server"]
+        );
+
+        let domain = derive_failure_domain(&caps.hostname, None, None);
+        assert_eq!(domain, "host/dev-box-01.local");
+        assert!(!domain.is_empty() && domain.len() <= MAX_FAILURE_DOMAIN_LEN);
+        assert_eq!(
+            derive_failure_domain("gpu-node-1", None, Some("us-west-1")),
+            "us-west-1/gpu-node-1"
+        );
+        assert_eq!(
+            derive_failure_domain("gpu-node-1", Some("us-east-1/asn-15169"), Some("us-west-1")),
+            "us-east-1/asn-15169"
+        );
+
+        let env = sign_admission_mldsa65(
+            &kp,
+            "join",
+            "mainnet",
+            36963,
+            36963,
+            mesh_classes.clone(),
+            Some(12.0),
+            1_798_000_000,
+            "join-nonce-1".into(),
+        )
+        .unwrap();
+        verify_admission(&env).expect("ML-DSA-65 join admission verifies");
+
+        let payload = build_join_payload(&caps, &env, &domain, Some(12.0));
+        assert_eq!(payload["trustTier"], json!("community"));
+        assert_eq!(payload["workloadTier"], json!("oss-free"));
+        assert_eq!(payload["failureDomain"], json!("host/dev-box-01.local"));
+        assert_eq!(
+            payload["executionClasses"],
+            json!(["desktop", "gpu", "server"])
+        );
+        assert_eq!(
+            payload["signatureAlg"],
+            json!(host::DEFAULT_SIGNATURE_ALGORITHM)
+        );
+        assert_eq!(payload["availableHoursPerDay"], json!(12.0));
+        assert_eq!(payload["admission"]["node_id"], json!(kp.node_id()));
+        assert_eq!(
+            payload["admission"]["signature_alg"],
+            json!(host::DEFAULT_SIGNATURE_ALGORITHM)
+        );
+    }
+
+    #[test]
+    fn join_defaults_org_to_hanzo_and_formats_actionable_403() {
+        assert_eq!(resolve_join_org(None), "hanzo");
+        assert_eq!(resolve_join_org(Some("")), "hanzo");
+        assert_eq!(resolve_join_org(Some("  ")), "hanzo");
+        assert_eq!(resolve_join_org(Some("acme")), "acme");
+        assert_eq!(resolve_join_org(Some("admin")), "admin");
+
+        let err = format_join_refusal("", 403, "hanzo", r#"{"error":"forbidden"}"#);
+        let msg = err.to_string();
+        assert!(msg.contains("403"), "{msg}");
+        assert!(msg.contains("hanzo"), "{msg}");
+        assert!(msg.contains("oss-free"), "{msg}");
+        assert!(msg.contains("hanzo --as hanzo auth login"), "{msg}");
+    }
+
+    #[test]
+    fn leave_org_defaults_to_hanzo_and_respects_recorded_and_explicit_org() {
+        // Unset cfg.org with no local record defaults to "hanzo" (matching join).
+        assert_eq!(resolve_leave_org(None, None), "hanzo");
+        assert_eq!(resolve_leave_org(Some(""), None), "hanzo");
+        assert_eq!(resolve_leave_org(Some("  "), Some("")), "hanzo");
+
+        // Unset cfg.org honors the recorded join org when present.
+        assert_eq!(resolve_leave_org(None, Some("acme")), "acme");
+        assert_eq!(resolve_leave_org(None, Some("hanzo")), "hanzo");
+
+        // Explicit `--as <org>` overrides both default and recorded join org.
+        assert_eq!(resolve_leave_org(Some("acme"), None), "acme");
+        assert_eq!(resolve_leave_org(Some("admin"), Some("hanzo")), "admin");
+
+        // Persisted participation.json round-trips recorded join org.
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join("participation.json");
+        assert_eq!(read_recorded_join_org(&rec_path), None);
+        let rec = ParticipationRecord {
+            node_id: "node-1".to_string(),
+            network: "mainnet".to_string(),
+            network_id: 36963,
+            chain_id: 36963,
+            org: "partner-org".to_string(),
+            workload_tier: OSS_FREE_WORKLOAD_TIER.to_string(),
+            execution_classes: vec!["server".to_string()],
+            joined_at: "2026-12-30T00:00:00Z".to_string(),
+        };
+        std::fs::write(&rec_path, serde_json::to_vec_pretty(&rec).unwrap()).unwrap();
+        assert_eq!(
+            read_recorded_join_org(&rec_path).as_deref(),
+            Some("partner-org")
+        );
+        assert_eq!(
+            resolve_leave_org(None, read_recorded_join_org(&rec_path).as_deref()),
+            "partner-org"
+        );
+        assert_eq!(
+            resolve_leave_org(
+                Some("override-org"),
+                read_recorded_join_org(&rec_path).as_deref()
+            ),
+            "override-org"
+        );
     }
 }

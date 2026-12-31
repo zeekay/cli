@@ -43,17 +43,11 @@ async fn send(method: Method, body: Option<&Value>) -> Result<hanzo_client::Repl
         .context("hanzod is not running; start it with `hanzo host start`")
 }
 
-/// Windows has no UNIX socket, so `hanzod`'s loopback view is the only wire.
+/// Windows has no UNIX socket, so `hanzod`'s loopback Binary WebSocket is used.
 #[cfg(not(unix))]
 async fn send(method: Method, body: Option<&Value>) -> Result<hanzo_client::Reply> {
-    use hanzo_client::{Http, Request, Transport};
     let addr = crate::commands::host::http_addr();
-    let mut req = Request::new(method, format!("http://{addr}/v1/chain"));
-    if let Some(b) = body {
-        req = req.body(b.clone());
-    }
-    Http::default()
-        .send(req)
+    crate::zap::send_ws_addr(&addr, &method, "/v1/chain", "", None, body)
         .await
         .context("hanzod is not running; start it with `hanzo host start`")
 }

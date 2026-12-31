@@ -9,7 +9,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::panic::PanicHookInfo;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -21,7 +21,9 @@ use std::thread::{self, ThreadId};
 /// readable. A panic of any other thread (a task beside the loop) leaves the
 /// terminal as it is: the loop is still drawing on it, and learns of the panic
 /// through `panicked`.
-pub struct Raw;
+pub struct Raw {
+    output_tty: bool,
+}
 
 static HELD: AtomicBool = AtomicBool::new(false);
 static HOOK: Once = Once::new();
@@ -112,9 +114,17 @@ pub fn leave(out: &mut impl Write) -> io::Result<()> {
 }
 
 impl Raw {
+    /// A closed PTY can signal EOF without SIGHUP (for example in a detached
+    /// session). Preserve support for output redirected from the start.
+    pub fn disconnected(&self) -> bool {
+        self.output_tty && !io::stdout().is_terminal()
+    }
+
     pub fn take() -> Result<Raw> {
         enable_raw_mode()?;
-        let raw = Raw;
+        let raw = Raw {
+            output_tty: io::stdout().is_terminal(),
+        };
         enter(&mut io::stdout())?;
         *locked(&OWNER) = Some(thread::current().id());
         HOOK.call_once(|| {
@@ -156,7 +166,10 @@ mod tests {
             entered.contains("\x1b[?1049h"),
             "alternate screen: {entered:?}"
         );
-        assert!(entered.contains("\x1b[?1000h"), "mouse capture: {entered:?}");
+        assert!(
+            entered.contains("\x1b[?1000h"),
+            "mouse capture: {entered:?}"
+        );
 
         let mut out = Vec::new();
         leave(&mut out).unwrap();

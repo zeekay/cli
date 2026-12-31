@@ -112,9 +112,12 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Console(..) => "console",
         Commands::Factory { .. } => "factory",
         Commands::Git => "git",
+        Commands::Pr(..) => "pr",
+        Commands::Issue(..) => "issue",
         Commands::Ci { .. } => "ci",
         Commands::Cd { .. } => "cd",
         Commands::Science(..) => "science",
+        Commands::Zoo(..) => "zoo",
         Commands::Model { .. } => "model",
         Commands::Data { .. } => "data",
         Commands::Memory { .. } => "memory",
@@ -122,8 +125,14 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Compute { .. } => "compute",
         Commands::Gpu(..) => "gpu",
         Commands::Cloud { .. } => "cloud",
+        Commands::Universe(..) => "universe",
         Commands::Auth { .. } => "auth",
         Commands::Config { .. } => "config",
+        Commands::Up(..) => "up",
+        Commands::Down(..) => "down",
+        Commands::Build(..) => "build",
+        Commands::Test(..) => "test",
+        Commands::Serve(..) => "serve",
         Commands::Run { .. } => "run",
         Commands::Ps { .. } => "ps",
         Commands::Logs { .. } => "logs",
@@ -137,6 +146,7 @@ pub fn label(command: &Commands) -> &'static str {
         Commands::Link { .. } => "link",
         Commands::Contribute { .. } => "contribute",
         Commands::Doctor { .. } => "doctor",
+        Commands::Upgrade { .. } => "upgrade",
     }
 }
 
@@ -230,7 +240,7 @@ mod tests {
             (
                 403,
                 "/v1/git/workflows",
-                r#"{"code":"forbidden","detail":"forge: ..."}"#,
+                r#"{"code":"forbidden","detail":"factory: ..."}"#,
             ),
             (502, "/v1/platform/apps", "error code: 502"),
             (

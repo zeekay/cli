@@ -155,7 +155,7 @@ run_iteration() {
     log "Cleaning previous state..."
     hanzo down --config "$TEST_CONFIG" 2>/dev/null || true
     hanzo stop --config "$TEST_CONFIG" 2>/dev/null || true
-    rm -rf "$HOME/.hanzo/up" "$HOME/.kube/hanzo.yaml" 2>/dev/null || true
+    rm -rf "$HOME/.hanzo/up" "$HOME/.hanzo/kube.yml" "$HOME/.kube/hanzo.yaml" 2>/dev/null || true
     pkill -9 -f "hanzo-vm" 2>/dev/null || true
     pkill -9 -f "supervise" 2>/dev/null || true
     sleep 2
@@ -301,7 +301,7 @@ EOF
 
     # Cleanup for next iteration
     hanzo down --config "$TEST_CONFIG" 2>/dev/null || true
-    rm -rf "$HOME/.hanzo/up" "$HOME/.kube/hanzo.yaml" 2>/dev/null || true
+    rm -rf "$HOME/.hanzo/up" "$HOME/.hanzo/kube.yml" "$HOME/.kube/hanzo.yaml" 2>/dev/null || true
     pkill -9 -f "hanzo-vm" 2>/dev/null || true
     pkill -9 -f "supervise" 2>/dev/null || true
     sleep 2

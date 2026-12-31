@@ -63,11 +63,11 @@ struct Cli {
 }
 
 /// Strictly consolidated top-level CLI grammar:
-/// 16 canonical nouns + 8 universal lifecycle verbs + 4 onboarding/connection verbs (28 total).
+/// 20 canonical nouns + 13 universal lifecycle verbs + 6 onboarding/connection/upgrade verbs (39 total).
 /// Zero aliases, zero hidden shims, zero duplicate verbs.
 #[derive(Subcommand)]
 enum Commands {
-    // ── 15 Canonical Nouns ───────────────────────────────────────────────────
+    // ── 20 Canonical Nouns ───────────────────────────────────────────────────
     /// Coding agents and interactive development sessions
     Dev(Box<commands::cloud_sessions::SessionArgs>),
 
@@ -83,6 +83,12 @@ enum Commands {
     /// Repositories, commits, branches, pull requests, keys, and PQ `.zt` Git operations
     Git,
 
+    /// Pull requests, diffs, comments, reviews, and remote ref deletion on Hanzo Factory (`/v1/git`)
+    Pr(Box<commands::git::PrArgs>),
+
+    /// Repository issues, labels, state transitions, and comments on Hanzo Factory (`/v1/git`)
+    Issue(Box<commands::git::IssueArgs>),
+
     /// Pipelines, builds, runners, pools, workflows, and CI test gates
     Ci {
         #[command(subcommand)]
@@ -90,6 +96,7 @@ enum Commands {
     },
 
     /// Deployments, releases, rollouts, immutable pins, and delivery environments
+    #[command(visible_alias = "deploy")]
     Cd {
         #[command(subcommand)]
         command: Option<CdCommands>,
@@ -97,6 +104,9 @@ enum Commands {
 
     /// Experiments, benchmarks, research artifacts, evals, and reproducibility
     Science(commands::science::ScienceArgs),
+
+    /// Global AI Zoo Open Intelligence surface — models, families, generations, lineage, gates, receipts, research, fleet, network, commons, chain, SSE watch, and ZAP v2 streaming (`/v1/zoo/*`)
+    Zoo(Box<commands::zoo_types::ZooArgs>),
 
     /// Models, weights, training, distillation, editing, continual learning, and inference
     Model {
@@ -138,6 +148,9 @@ enum Commands {
         command: Option<CloudCommands>,
     },
 
+    /// Sovereign Hanzo Universe operations: guards, health, models, lifecycle, pins, hooks, review & CD
+    Universe(Box<commands::universe::UniverseArgs>),
+
     /// Hanzo IAM identities, org context, SSH keys, and credentials
     Auth {
         #[command(subcommand)]
@@ -150,7 +163,22 @@ enum Commands {
         command: ConfigCommands,
     },
 
-    // ── 8 Universal Lifecycle Verbs ──────────────────────────────────────────
+    // ── 13 Universal Lifecycle Verbs ─────────────────────────────────────────
+    /// Bring up the local Hanzo Cloud environment (microVM + k3s + Cloud)
+    Up(Box<TopUpArgs>),
+
+    /// Stop workloads in the local Hanzo environment while keeping the runtime warm (symmetric with `hanzo up`)
+    Down(DownArgs),
+
+    /// Native polyglot build (Bun, Rust, Go, C++, Python, BuildKit container, or `--cloud`)
+    Build(commands::native_build_test::BuildArgs),
+
+    /// Native polyglot test & spec corpus validator (`bun test`, `cargo-nextest`, `go1.27.1 -race`, `ctest`, `uv run pytest`, HIPs/ZIPs, or `--cloud`)
+    Test(commands::native_build_test::TestArgs),
+
+    /// Serve a project locally (Bun-native dev/preview server, Go, Rust, Python) or in Hanzo Cloud (`--cloud`)
+    Serve(commands::serve::Args),
+
     /// Execute an application, model, agent, or workload
     Run {
         /// Model ID/alias, project directory, registered app name, script, or image
@@ -172,16 +200,22 @@ enum Commands {
         json: bool,
     },
 
-    /// View or follow logs for a local application or flow run (`--follow` streams live SSE)
+    /// View or follow logs for a local application or run (`--follow` streams native binary ZAP v2)
     Logs {
         /// Application name or run ID
         target: Option<String>,
         /// Target the most recent run recorded in `~/.hanzo/state/last-run.json`
         #[arg(long)]
         last: bool,
-        /// Follow live log output over `/v1/flow/events` SSE (zero polling)
+        /// Follow live log output over binary ZAP v2 (`/v1/ws`, zero polling)
         #[arg(short = 'f', long = "follow")]
         follow: bool,
+        /// Durable ZAP v2 bus sequence cursor to resume/replay from (`0` = live tail)
+        #[arg(long, value_name = "SEQ")]
+        cursor: Option<u64>,
+        /// Perform one-shot binary `POST /v1/zap` cursor replay catch-up and exit
+        #[arg(long = "replay-once")]
+        replay_once: bool,
         /// Flow namespace when inspecting a remote run (defaults to `runs`)
         #[arg(long)]
         namespace: Option<String>,
@@ -190,7 +224,7 @@ enum Commands {
         json: bool,
     },
 
-    /// Stream live `/v1/flow/events` SSE notifications for runs (zero polling)
+    /// Stream live binary ZAP v2 event notifications over `/v1/ws` or replay via `POST /v1/zap` (zero polling)
     Watch(commands::watch::WatchArgs),
 
     /// Stop a running flow run or gracefully drain and stop the local runtime
@@ -265,6 +299,9 @@ enum Commands {
         token: Option<String>,
         #[arg(long, value_name = "ACCOUNT", conflicts_with = "token")]
         account: Option<String>,
+        /// End this sign-in after `15m`, `8h`, `7d` (default: as long as Hanzo IAM allows)
+        #[arg(long, value_name = "TIME", conflicts_with = "token")]
+        ttl: Option<iam::ttl::Ttl>,
     },
 
     /// Scaffold `hanzo.toml` (or a new project), or index an existing folder with `--learn`
@@ -279,7 +316,7 @@ enum Commands {
         memory: commands::init::MemoryArgs,
     },
 
-    /// Link this machine, SSH, Git, or a local port onto Hanzo ZT & Fleet (`--contribute` opts into Zen 8 Open Network)
+    /// Link this machine, SSH, Git, or a local port onto Hanzo ZT & Fleet
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Link {
         /// Optional local port or URL to publish over Hanzo ZT (e.g. `3000`, `127.0.0.1:8080`)
@@ -291,7 +328,7 @@ enum Commands {
         opts: commands::link::LinkOpts,
     },
 
-    /// Share idle compute on the Zen 8 Open Network (`status`, `enable`, `disable`)
+    /// Share idle compute on the Zen 8 Open Network (`status`, `enable`, `disable`, `credits`, `mine`)
     Contribute {
         /// Opt in to the Zen 8 Open Network (48h / >99% availability / Next-Day D+1 cohort)
         #[arg(long)]
@@ -313,6 +350,23 @@ enum Commands {
         json: bool,
         #[command(subcommand)]
         command: Option<ContributeCommands>,
+    },
+
+    /// Upgrade every Hanzo tool (`hanzo`, `mcp`, `zt`, `node`, `cloud`) to its current release, or audit versions with `--check`
+    Upgrade {
+        tools: Vec<String>,
+        /// Read-only audit: compare installed Hanzo binaries against latest published versions with zero mutations
+        #[arg(long)]
+        check: bool,
+        /// Override the Factory-native release base URL (`https://...`, defaults to `https://hanzo.sh/releases`)
+        #[arg(long, env = "HANZO_RELEASE_BASE_URL", value_name = "URL")]
+        release_url: Option<String>,
+        /// Re-download and reinstall even when already at the latest version
+        #[arg(long)]
+        force: bool,
+        /// Allow downgrading an installed binary that is newer than the published release
+        #[arg(long)]
+        allow_downgrade: bool,
     },
 
     /// Check auth, devices, GPU, models, runtimes, endpoints, project, and permissions (`--fix`, `--json`)
@@ -354,62 +408,41 @@ fn install_broken_pipe_quiet() {
     }));
 }
 
-#[cfg(not(windows))]
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    entry().await
-}
-
-/// Windows defaults to a 1 MiB PE main-thread stack, whereas Linux/macOS give
-/// 8 MiB. Spawning the entry thread with an 8 MiB stack avoids debug-build stack
-/// overflows when polling the top-level CLI dispatch future.
-#[cfg(windows)]
-fn main() -> std::process::ExitCode {
-    std::thread::Builder::new()
-        .name("hanzo-main".into())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_stack_size(8 * 1024 * 1024)
-                .build()
-                .expect("Failed building the Runtime")
-                .block_on(entry())
-        })
-        .expect("Failed spawning main thread")
-        .join()
-        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-}
-
-async fn entry() -> std::process::ExitCode {
-    install_broken_pipe_quiet();
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
-
-    // Early busybox / subcommand intercept for embedded pure-Rust `hanzo git-ssh`
-    // (and `hanzo-git-ssh -> hanzo` symlink) so SSH flags (`-o`, `-p`, `-i`, `-G`,
-    // `-v`, `-4`, `-6`, `--`) never collide with clap global flags and remote
-    // exit codes propagate byte-for-byte.
+fn run_async<F, Fut, T>(make_fut: F) -> T
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T>,
+    T: Send + 'static,
+{
+    #[cfg(windows)]
     {
-        let raw_args: Vec<String> = std::env::args().collect();
-        let argv0_name = raw_args
-            .first()
-            .and_then(|s| std::path::Path::new(s).file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if matches!(argv0_name, "hanzo-git-ssh" | "hanzo-git-ssh.exe") {
-            let code = commands::git_ssh::run_cli(&raw_args[1..]).await;
-            return std::process::ExitCode::from((code & 0xff) as u8);
-        }
-        if raw_args.get(1).map(String::as_str) == Some("git-ssh") {
-            let code = commands::git_ssh::run_cli(&raw_args[2..]).await;
-            return std::process::ExitCode::from((code & 0xff) as u8);
-        }
+        std::thread::Builder::new()
+            .name("hanzo-main".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_stack_size(8 * 1024 * 1024)
+                    .build()
+                    .expect("Failed building the Runtime")
+                    .block_on(make_fut())
+            })
+            .expect("Failed spawning main thread")
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     }
+    #[cfg(not(windows))]
+    {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Failed building the Runtime")
+            .block_on(make_fut())
+    }
+}
 
-    match run().await {
+fn report_outcome(res: Result<()>) -> std::process::ExitCode {
+    match res {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
             if let Some(child) = err.downcast_ref::<commands::launch::ChildExited>() {
@@ -428,32 +461,74 @@ async fn entry() -> std::process::ExitCode {
     }
 }
 
-async fn run() -> Result<()> {
-    {
-        let argv: Vec<String> = std::env::args().skip(1).collect();
-        if matches!(argv.as_slice(), [dev, exec, ..] if dev == "dev" && exec == "exec") {
-            let host = commands::dev::Store::host(config::Config::load(None)?);
-            return hanzo_gen::exec::run_argv(&argv[2..], hanzo_gen::Root::need()?, host).await;
-        }
-        if let [dev, server, tail @ ..] = argv.as_slice() {
-            if dev == "dev" && server == "app-server" {
-                let root = hanzo_gen::Root::need()?;
-                let host = commands::dev::Store::host(config::Config::load(None)?);
-                return hanzo_gen::app_server::run_argv(tail, root, host).await;
-            }
-        }
-        if argv.first().map(String::as_str) == Some("__mcp") {
-            return hanzo_gen::mcp::main(hanzo_gen::Root::user(), &argv[1..]).await;
-        }
-        if argv == ["--help"] || argv == ["-h"] {
-            print!("{}", commands::man::page(&Cli::command()));
-            return Ok(());
-        }
+fn main() -> std::process::ExitCode {
+    install_broken_pipe_quiet();
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
+    let raw_args: Vec<String> = std::env::args().collect();
+
+    // Early busybox / subcommand intercept for embedded pure-Rust `hanzo git-ssh`
+    // (and `hanzo-git-ssh -> hanzo` symlink) so SSH flags (`-o`, `-p`, `-i`, `-G`,
+    // `-v`, `-4`, `-6`, `--`) never collide with clap global flags and remote
+    // exit codes propagate byte-for-byte.
+    let argv0_name = raw_args
+        .first()
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if matches!(argv0_name, "hanzo-git-ssh" | "hanzo-git-ssh.exe") {
+        let args = raw_args[1..].to_vec();
+        let code = run_async(move || async move { commands::git_ssh::run_cli(&args).await });
+        return std::process::ExitCode::from((code & 0xff) as u8);
+    }
+    if raw_args.get(1).map(String::as_str) == Some("git-ssh") {
+        let args = raw_args[2..].to_vec();
+        let code = run_async(move || async move { commands::git_ssh::run_cli(&args).await });
+        return std::process::ExitCode::from((code & 0xff) as u8);
+    }
+
+    let tail = &raw_args[1..];
+    if tail.len() == 1 && matches!(tail[0].as_str(), "--version" | "-V") {
+        commands::version::run();
+        return std::process::ExitCode::SUCCESS;
+    }
+    if tail.len() == 1 && matches!(tail[0].as_str(), "--help" | "-h") {
+        print!("{}", commands::man::page(&Cli::command()));
+        return std::process::ExitCode::SUCCESS;
+    }
+    if matches!(tail, [dev, exec, ..] if dev == "dev" && exec == "exec") {
+        let args = tail[2..].to_vec();
+        return report_outcome(run_async(move || async move {
+            let host = commands::dev::Store::host(config::Config::load(None)?);
+            hanzo_gen::exec::run_argv(&args, hanzo_gen::Root::need()?, host).await
+        }));
+    }
+    if matches!(tail, [dev, server, ..] if dev == "dev" && server == "app-server") {
+        let args = tail[2..].to_vec();
+        return report_outcome(run_async(move || async move {
+            let root = hanzo_gen::Root::need()?;
+            let host = commands::dev::Store::host(config::Config::load(None)?);
+            hanzo_gen::app_server::run_argv(&args, root, host).await
+        }));
+    }
+    if tail.first().map(String::as_str) == Some("__mcp") {
+        let args = tail[1..].to_vec();
+        return report_outcome(run_async(move || async move {
+            hanzo_gen::mcp::main(hanzo_gen::Root::user(), &args).await
+        }));
+    }
+
+    report_outcome(run_parsed(raw_args))
+}
+
+fn run_parsed(raw_args: Vec<String>) -> Result<()> {
     let hand = Cli::command();
-    let merged = commands::product::augment(hand.clone());
-    let argv = backend_flags(&merged, hoist(&merged, std::env::args().collect()));
+    let first_non_global = leading_globals(&raw_args);
+    let merged = commands::product::augment_for_argv(hand.clone(), &raw_args, first_non_global);
+    let argv = backend_flags(&merged, hoist(&merged, raw_args));
     if let Some(message) = misspelled(&merged, &argv) {
         clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, message).exit();
     }
@@ -487,78 +562,106 @@ async fn run() -> Result<()> {
         (None, None, None) => (None, None),
     };
     config.network.bound = Some(commands::network::active(&config).name);
-    let telemetry = if matches
-        .subcommand_matches("doctor")
-        .is_some_and(|args| args.get_flag("offline"))
-    {
-        hanzo_event::Telemetry::disabled()
-    } else {
-        let t = telemetry::build(&config);
-        telemetry::install_panic_hook(&t);
-        t
-    };
+    let telemetry_disabled = hanzo_event::opted_out()
+        || matches
+            .subcommand_matches("doctor")
+            .is_some_and(|args| args.get_flag("offline"));
 
     if let Some(resolved) = commands::product::resolve(&hand, &matches) {
-        let started = std::time::Instant::now();
-        let outcome = commands::product::dispatch(&mut config, resolved).await;
-        if let Err(ref err) = outcome {
-            if telemetry::should_capture_error(err) {
-                telemetry.capture_error(
-                    "CommandError",
-                    &err.to_string(),
-                    None,
-                    true,
-                    Some("product"),
-                );
+        return run_async(move || async move {
+            let telemetry = if telemetry_disabled {
+                hanzo_event::Telemetry::disabled()
+            } else {
+                let t = telemetry::build(&config);
+                telemetry::install_panic_hook(&t);
+                t
+            };
+            let started = std::time::Instant::now();
+            let outcome = commands::product::dispatch(&mut config, resolved).await;
+            if let Err(ref err) = outcome {
+                if telemetry::should_capture_error(err) {
+                    telemetry.capture_error(
+                        "CommandError",
+                        &err.to_string(),
+                        None,
+                        true,
+                        Some("product"),
+                    );
+                }
             }
-        }
-        telemetry.command("product", started.elapsed(), outcome.is_ok());
-        telemetry.flush().await;
-        return outcome;
+            telemetry.command("product", started.elapsed(), outcome.is_ok());
+            telemetry.flush().await;
+            outcome
+        });
     }
 
     let cli = Cli::from_arg_matches(&matches)?;
-    match cli.command {
-        Some(command) => {
-            let command_label = telemetry::label(&command);
-            let started = std::time::Instant::now();
-            let outcome = cli_dispatch::dispatch(command, config).await;
-            if let Err(ref err) = outcome {
-                if telemetry::should_capture_error(err) {
-                    telemetry.capture_error(
-                        "CommandError",
-                        &err.to_string(),
-                        None,
-                        true,
-                        Some(command_label),
-                    );
-                }
-            }
-            telemetry.command(command_label, started.elapsed(), outcome.is_ok());
-            telemetry.flush().await;
-            outcome
-        }
-        None => {
-            let mut code = cli.code;
-            code.link = true;
-            let started = std::time::Instant::now();
-            let outcome = commands::dev::session(&mut config, code, Target::Repo).await;
-            if let Err(ref err) = outcome {
-                if telemetry::should_capture_error(err) {
-                    telemetry.capture_error(
-                        "CommandError",
-                        &err.to_string(),
-                        None,
-                        true,
-                        Some("dev"),
-                    );
-                }
-            }
-            telemetry.command("dev", started.elapsed(), outcome.is_ok());
-            telemetry.flush().await;
-            outcome
+    // Purely synchronous config subcommands with telemetry disabled skip Tokio startup entirely.
+    if telemetry_disabled {
+        if let Some(Commands::Config { command }) = cli.command {
+            return match command {
+                ConfigCommands::List => commands::config::list(&config),
+                ConfigCommands::Get { key } => commands::config::get(&config, &key),
+                ConfigCommands::Set { key, value } => commands::config::set(&mut config, &key, &value),
+                ConfigCommands::Schema {
+                    format,
+                    capabilities,
+                } => commands::config::schema(format, &capabilities),
+                ConfigCommands::Profile => commands::dev::profile(&config),
+            };
         }
     }
+
+    run_async(move || async move {
+        let telemetry = if telemetry_disabled {
+            hanzo_event::Telemetry::disabled()
+        } else {
+            let t = telemetry::build(&config);
+            telemetry::install_panic_hook(&t);
+            t
+        };
+        match cli.command {
+            Some(command) => {
+                let command_label = telemetry::label(&command);
+                let started = std::time::Instant::now();
+                let outcome = cli_dispatch::dispatch(command, config).await;
+                if let Err(ref err) = outcome {
+                    if telemetry::should_capture_error(err) {
+                        telemetry.capture_error(
+                            "CommandError",
+                            &err.to_string(),
+                            None,
+                            true,
+                            Some(command_label),
+                        );
+                    }
+                }
+                telemetry.command(command_label, started.elapsed(), outcome.is_ok());
+                telemetry.flush().await;
+                outcome
+            }
+            None => {
+                let mut code = cli.code;
+                code.link = true;
+                let started = std::time::Instant::now();
+                let outcome = commands::dev::session(&mut config, code, Target::Repo).await;
+                if let Err(ref err) = outcome {
+                    if telemetry::should_capture_error(err) {
+                        telemetry.capture_error(
+                            "CommandError",
+                            &err.to_string(),
+                            None,
+                            true,
+                            Some("dev"),
+                        );
+                    }
+                }
+                telemetry.command("dev", started.elapsed(), outcome.is_ok());
+                telemetry.flush().await;
+                outcome
+            }
+        }
+    })
 }
 
 const VALUED: [&str; 3] = ["--config", "-c", "--as"];
@@ -618,6 +721,9 @@ fn format_suggestions(paths: &[String], extra: usize) -> String {
 pub(crate) fn misspelled(cmd: &clap::Command, argv: &[String]) -> Option<String> {
     let at = leading_globals(argv);
     let word = argv.get(at)?;
+    if word == "cloud" && argv.get(at + 1).is_some_and(|w| w == "upgrade") {
+        return Some("no command `cloud upgrade`: did you mean `hanzo upgrade`?".into());
+    }
     let lone =
         argv.len() == at + 1 && !word.starts_with('-') && !word.contains(char::is_whitespace);
     if !lone || cmd.find_subcommand(word).is_some() || hanzo_gen::backend::BackendKind::names(word)

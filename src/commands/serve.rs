@@ -1,12 +1,12 @@
 //! `hanzo serve` — native local project detector, dev server, bundler, and preview server.
 //!
-//! Replaces external frontend dev/build toolchains (`vite`) with a single sovereign
+//! Replaces external frontend dev/build toolchains with a single sovereign
 //! command that auto-detects the project in the working directory:
 //! - Web SPA / React / TypeScript (`index.html` + `src/main.tsx` / `src/index.tsx` / `src/App.tsx`):
-//!   transpiles & bundles TypeScript/TSX/JSX/CSS (`esbuild` when installed, or the built-in
-//!   TS/TSX/CSS bundler), serves `index.html` + `public/` + SPA history fallback (`/*`),
-//!   streams live-reload events over `GET /__hanzo_hmr`, and proxies `/v1/*`, `/mcp`, and
-//!   `/api/*` to `HANZO_API`.
+//!   transpiles & bundles TypeScript/TSX/JSX/CSS via native `bun build` (with pure-Rust
+//!   built-in fallback only when `bun` is absent), serves `index.html` + `public/` + SPA
+//!   history fallback (`/*`), streams live-reload events over `GET /__hanzo_hmr`, and
+//!   proxies `/v1/*`, `/mcp`, and `/api/*` to `HANZO_API`.
 //! - Go `hanzo.ai/zip` service (`go.mod` referencing `hanzo.ai/zip`): runs `go run .` with
 //!   live reload on `.go` edits and prints `/docs`, `/.well-known/openapi.json`, and `/mcp`.
 //! - Static directory (`index.html` with no TS entrypoint): serves static assets with live
@@ -128,6 +128,34 @@ pub struct Args {
     #[arg(long, value_name = "URL")]
     pub api: Option<String>,
 
+    /// Deploy and serve this project in Hanzo Cloud (`POST /v1/serve`)
+    #[arg(long)]
+    pub cloud: bool,
+
+    /// Custom domain when serving in Hanzo Cloud (`--cloud`)
+    #[arg(long, value_name = "DOMAIN")]
+    pub domain: Option<String>,
+
+    /// Entrypoint command or file when serving in Hanzo Cloud (`--cloud`)
+    #[arg(long, value_name = "ENTRYPOINT")]
+    pub entrypoint: Option<String>,
+
+    /// Repository override (`owner/name` or URL) when serving in Hanzo Cloud (`--cloud`)
+    #[arg(long, value_name = "REPO")]
+    pub repo: Option<String>,
+
+    /// Git ref/branch/SHA override when serving in Hanzo Cloud (`--cloud`)
+    #[arg(long = "ref", value_name = "REF")]
+    pub git_ref: Option<String>,
+
+    /// Project language/toolchain override (`bun`, `go`, `rust`, `python`)
+    #[arg(long, value_name = "LANG")]
+    pub lang: Option<String>,
+
+    /// Emit structured JSON output
+    #[arg(long)]
+    pub json: bool,
+
     #[command(subcommand)]
     pub command: Option<ServeCommand>,
 }
@@ -198,13 +226,14 @@ pub async fn run(args: Args, _config: &Config) -> Result<()> {
             let out_dir = resolve_out_dir(&root, &out);
             let started = std::time::Instant::now();
             let report = build_project(&root, &out_dir, true)?;
+            let elapsed_ms = started.elapsed().as_millis();
             println!(
-                "{} Built {} project into {} ({}, {:.2}s)",
+                "{} Built {} project into {} ({}, {} ms)",
                 "✓".green().bold(),
                 kind_label(&report.kind),
                 report.out_dir.display().to_string().bold(),
                 report.bundler,
-                started.elapsed().as_secs_f64()
+                elapsed_ms
             );
             if let Some(js) = &report.js_bundle {
                 println!("  • JS:  /assets/{js}");
@@ -560,22 +589,14 @@ pub fn build_project(root: &Path, out_dir: &Path, production: bool) -> Result<Bu
                 copy_dir_recursive(&public_dir, out_dir)?;
             }
 
-            let aliases = load_tsconfig_aliases(root);
             let env_defines = load_env_defines(root, production);
 
             let (js_bundle, mut css_bundle, preload_chunks, bundler) =
-                if let Some(esbuild) = find_esbuild(root) {
-                    let out = run_esbuild(
-                        &esbuild,
-                        root,
-                        entry,
-                        out_dir,
-                        production,
-                        &aliases,
-                        &env_defines,
-                    )?;
-                    (Some(out.js), out.css, out.preload_chunks, "esbuild")
+                if let Some(bun) = find_bun() {
+                    let out = run_bun_build(&bun, root, entry, out_dir, production, &env_defines)?;
+                    (Some(out.js), out.css, out.preload_chunks, "bun")
                 } else {
+                    let aliases = load_tsconfig_aliases(root);
                     let out = bundle_builtin_ts(
                         root,
                         entry,
@@ -694,75 +715,14 @@ struct BundleOutput {
     preload_chunks: Vec<String>,
 }
 
-enum EsbuildCommand {
-    Binary(PathBuf),
-    Npx(PathBuf),
-}
-
-fn find_esbuild(project_dir: &Path) -> Option<EsbuildCommand> {
-    let bin_name = if cfg!(windows) {
-        "esbuild.cmd"
-    } else {
-        "esbuild"
-    };
-
-    // 1. Walk `project_dir` and ancestor `node_modules/.bin/esbuild`.
-    let mut cursor: Option<&Path> = Some(project_dir);
-    for _ in 0..5 {
-        let Some(dir) = cursor else { break };
-        let candidate = dir.join("node_modules").join(".bin").join(bin_name);
-        if candidate.is_file() {
-            return Some(EsbuildCommand::Binary(candidate));
-        }
-        if let Some(pnpm_bin) = find_esbuild_in_pnpm(&dir.join("node_modules").join(".pnpm")) {
-            return Some(EsbuildCommand::Binary(pnpm_bin));
-        }
-        cursor = dir.parent();
+/// Locate the native `bun` executable (`PATH`, then `~/.bun/bin/bun`).
+pub fn find_bun() -> Option<PathBuf> {
+    if let Ok(found) = which::which("bun") {
+        return Some(found);
     }
-
-    // 2. Check PATH (`esbuild` global or user install).
-    if let Ok(found) = which::which("esbuild") {
-        return Some(EsbuildCommand::Binary(found));
-    }
-
-    // 3. `npx --no-install esbuild` when `node_modules/esbuild` exists.
-    if project_dir.join("node_modules").join("esbuild").is_dir() {
-        if let Ok(npx) = which::which("npx") {
-            return Some(EsbuildCommand::Npx(npx));
-        }
-    }
-
-    None
-}
-
-fn find_esbuild_in_pnpm(pnpm_dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(pnpm_dir).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with("@esbuild+") {
-            let scope_dir = entry.path().join("node_modules").join("@esbuild");
-            if let Ok(pkgs) = std::fs::read_dir(scope_dir) {
-                for pkg in pkgs.flatten() {
-                    let bin = pkg.path().join("bin").join("esbuild");
-                    if bin.is_file() {
-                        return Some(bin);
-                    }
-                }
-            }
-        } else if name_str.starts_with("esbuild@") {
-            let bin = entry
-                .path()
-                .join("node_modules")
-                .join("esbuild")
-                .join("bin")
-                .join("esbuild");
-            if bin.is_file() {
-                return Some(bin);
-            }
-        }
-    }
-    None
+    let bin_name = if cfg!(windows) { "bun.exe" } else { "bun" };
+    let candidate = dirs::home_dir()?.join(".bun").join("bin").join(bin_name);
+    candidate.is_file().then_some(candidate)
 }
 
 /// Extract path aliases from `tsconfig.json` (plus `extends` / `references` like `tsconfig.app.json`).
@@ -1072,47 +1032,18 @@ fn is_public_client_env_key(key: &str) -> bool {
     key.starts_with("VITE_") || key.starts_with("HANZO_")
 }
 
-struct EsbuildOptions<'a> {
-    project_dir: &'a Path,
-    entry: &'a Path,
-    assets_dir: &'a Path,
-    meta_path: &'a Path,
-    production: bool,
-    splitting: bool,
-    aliases: &'a BTreeMap<String, String>,
-    env_defines: &'a BTreeMap<String, String>,
+pub(crate) struct BunBuildOptions<'a> {
+    pub project_dir: &'a Path,
+    pub entry: &'a Path,
+    pub assets_dir: &'a Path,
+    pub meta_path: &'a Path,
+    pub production: bool,
+    pub splitting: bool,
+    pub env_defines: &'a BTreeMap<String, String>,
 }
 
-fn build_esbuild_command(
-    esbuild: &EsbuildCommand,
-    opts: &EsbuildOptions<'_>,
-) -> std::process::Command {
-    let mut cmd = match esbuild {
-        EsbuildCommand::Binary(bin) => {
-            let is_cmd = cfg!(windows)
-                && bin.extension().is_some_and(|e| {
-                    e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")
-                });
-            if is_cmd {
-                let mut c = std::process::Command::new("cmd");
-                c.arg("/C").arg(bin);
-                c
-            } else {
-                std::process::Command::new(bin)
-            }
-        }
-        EsbuildCommand::Npx(npx) => {
-            let mut c = if cfg!(windows) {
-                let mut w = std::process::Command::new("cmd");
-                w.arg("/C").arg(npx);
-                w
-            } else {
-                std::process::Command::new(npx)
-            };
-            c.arg("--no-install").arg("esbuild");
-            c
-        }
-    };
+pub(crate) fn build_bun_command(bun: &Path, opts: &BunBuildOptions<'_>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bun);
 
     let mode = if opts.production {
         "production"
@@ -1121,62 +1052,42 @@ fn build_esbuild_command(
     };
     let prod_bool = if opts.production { "true" } else { "false" };
     let dev_bool = if opts.production { "false" } else { "true" };
-    let entry_names = if opts.production {
-        "--entry-names=[name]-[hash]"
+    let entry_naming = if opts.production {
+        "--entry-naming=[name]-[hash].[ext]"
     } else {
-        "--entry-names=[name]"
+        "--entry-naming=[name].[ext]"
     };
 
     cmd.current_dir(opts.project_dir)
+        .arg("build")
         .arg(opts.entry)
-        .arg("--bundle")
+        .arg("--target=browser")
         .arg("--format=esm")
-        .arg("--platform=browser")
-        .arg("--jsx=automatic")
-        .arg("--sourcemap")
+        .arg("--sourcemap=linked")
         .arg(format!("--outdir={}", opts.assets_dir.display()))
-        .arg("--public-path=/assets")
-        .arg(entry_names)
-        .arg("--chunk-names=[name]-[hash]")
-        .arg("--asset-names=[name]-[hash]")
+        .arg("--public-path=/assets/")
+        .arg(entry_naming)
+        .arg("--chunk-naming=[name]-[hash].[ext]")
+        .arg("--asset-naming=[name]-[hash].[ext]")
         .arg(format!("--metafile={}", opts.meta_path.display()))
-        .arg("--resolve-extensions=.web.tsx,.web.ts,.web.jsx,.web.js,.mjs,.js,.mts,.ts,.jsx,.tsx,.json")
-        .arg("--alias:react-native=react-native-web")
-        .arg("--alias:@react-native/assets-registry/registry=react-native-web/dist/modules/AssetRegistry")
-        .arg("--define:global=globalThis")
-        .arg("--define:process.env={}")
-        .arg(format!("--define:process.env.NODE_ENV=\"{mode}\""))
-        .arg("--define:process.env.GUI_TARGET=\"web\"")
-        .arg("--define:import.meta.env={}")
-        .arg(format!("--define:import.meta.env.MODE=\"{mode}\""))
-        .arg(format!("--define:import.meta.env.PROD={prod_bool}"))
-        .arg(format!("--define:import.meta.env.DEV={dev_bool}"))
-        .arg("--define:import.meta.env.BASE_URL=\"/\"");
+        .args(["--define", "global=globalThis"])
+        .args(["--define", "process.env={}"])
+        .args(["--define", &format!("process.env.NODE_ENV=\"{mode}\"")])
+        .args(["--define", "process.env.GUI_TARGET=\"web\""])
+        .args(["--define", "import.meta.env={}"])
+        .args(["--define", &format!("import.meta.env.MODE=\"{mode}\"")])
+        .args(["--define", &format!("import.meta.env.PROD={prod_bool}")])
+        .args(["--define", &format!("import.meta.env.DEV={dev_bool}")])
+        .args(["--define", "import.meta.env.BASE_URL=\"/\""]);
 
     if opts.splitting {
         cmd.arg("--splitting");
     }
 
-    let tsconfig_path = opts.project_dir.join("tsconfig.json");
-    if tsconfig_path.is_file() {
-        cmd.arg(format!("--tsconfig={}", tsconfig_path.display()));
-    }
-
-    for (k, v) in opts.aliases {
-        cmd.arg(format!("--alias:{k}={v}"));
-    }
-
     for (k, v) in opts.env_defines {
         let json_val = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
-        cmd.arg(format!("--define:import.meta.env.{k}={json_val}"));
-        cmd.arg(format!("--define:process.env.{k}={json_val}"));
-    }
-
-    for ext in [
-        ".woff2", ".woff", ".ttf", ".otf", ".eot", ".svg", ".png", ".jpg", ".jpeg", ".gif",
-        ".webp", ".ico", ".avif", ".wasm", ".mp4", ".webm", ".mp3", ".wav", ".pdf",
-    ] {
-        cmd.arg(format!("--loader:{ext}=file"));
+        cmd.args(["--define", &format!("import.meta.env.{k}={json_val}")]);
+        cmd.args(["--define", &format!("process.env.{k}={json_val}")]);
     }
 
     if opts.production {
@@ -1186,13 +1097,12 @@ fn build_esbuild_command(
     cmd
 }
 
-fn run_esbuild(
-    esbuild: &EsbuildCommand,
+fn run_bun_build(
+    bun: &Path,
     project_dir: &Path,
     entry: &Path,
     out_dir: &Path,
     production: bool,
-    aliases: &BTreeMap<String, String>,
     env_defines: &BTreeMap<String, String>,
 ) -> Result<BundleOutput> {
     let assets_dir = out_dir.join("assets");
@@ -1200,19 +1110,18 @@ fn run_esbuild(
 
     // Enable native ESM code-splitting in production, with clean non-splitting fallback.
     let output = if production {
-        let split_opts = EsbuildOptions {
+        let split_opts = BunBuildOptions {
             project_dir,
             entry,
             assets_dir: &assets_dir,
             meta_path: &meta_path,
             production: true,
             splitting: true,
-            aliases,
             env_defines,
         };
-        let split_out = build_esbuild_command(esbuild, &split_opts)
+        let split_out = build_bun_command(bun, &split_opts)
             .output()
-            .context("execute esbuild bundler")?;
+            .context("execute bun build bundler")?;
         if split_out.status.success() {
             split_out
         } else {
@@ -1220,44 +1129,49 @@ fn run_esbuild(
             // incompatible with ESM code splitting; if this still fails, surface the error.
             let _ = std::fs::remove_dir_all(&assets_dir);
             std::fs::create_dir_all(&assets_dir)?;
-            let fallback_opts = EsbuildOptions {
+            let fallback_opts = BunBuildOptions {
                 splitting: false,
                 ..split_opts
             };
-            build_esbuild_command(esbuild, &fallback_opts)
+            build_bun_command(bun, &fallback_opts)
                 .output()
-                .context("execute esbuild bundler (fallback)")?
+                .context("execute bun build bundler (fallback)")?
         }
     } else {
-        let dev_opts = EsbuildOptions {
+        let dev_opts = BunBuildOptions {
             project_dir,
             entry,
             assets_dir: &assets_dir,
             meta_path: &meta_path,
             production: false,
             splitting: false,
-            aliases,
             env_defines,
         };
-        build_esbuild_command(esbuild, &dev_opts)
+        build_bun_command(bun, &dev_opts)
             .output()
-            .context("execute esbuild bundler")?
+            .context("execute bun build bundler")?
     };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("bundle failed:\n{}", stderr.trim());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        bail!("bun build failed:\n{detail}");
     }
 
-    let meta_bytes = std::fs::read(&meta_path).context("read esbuild metafile")?;
+    let meta_bytes = std::fs::read(&meta_path).context("read bun build metafile")?;
     let _ = std::fs::remove_file(&meta_path);
     let meta: serde_json::Value =
-        serde_json::from_slice(&meta_bytes).context("parse esbuild metafile")?;
+        serde_json::from_slice(&meta_bytes).context("parse bun build metafile")?;
 
     let outputs = meta
         .get("outputs")
         .and_then(|v| v.as_object())
-        .ok_or_else(|| anyhow!("esbuild metafile missing `outputs` map"))?;
+        .ok_or_else(|| anyhow!("bun build metafile missing `outputs` map"))?;
 
     let normalized_entry = entry
         .to_string_lossy()
@@ -1287,13 +1201,13 @@ fn run_esbuild(
 
     let entry_key = primary_entry_key
         .or(fallback_entry_key)
-        .ok_or_else(|| anyhow!("esbuild produced no JavaScript entry bundle"))?;
+        .ok_or_else(|| anyhow!("bun build produced no JavaScript entry bundle"))?;
     let entry_info = &outputs[&entry_key];
 
     let js = Path::new(&entry_key)
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
-        .ok_or_else(|| anyhow!("invalid esbuild entry output path: {entry_key}"))?;
+        .ok_or_else(|| anyhow!("invalid bun build entry output path: {entry_key}"))?;
 
     let mut css = entry_info
         .get("cssBundle")
@@ -1349,8 +1263,8 @@ fn run_esbuild(
     })
 }
 
-/// Pure-Rust zero-dependency TypeScript/TSX/CSS bundler fallback used when `esbuild`
-/// is not installed in `node_modules` or `PATH` (e.g., standalone TS apps and hermetic tests).
+/// Pure-Rust zero-dependency TypeScript/TSX/CSS bundler fallback used only when `bun`
+/// is not installed in `PATH` or `~/.bun/bin` (e.g., hermetic minimal containers).
 fn bundle_builtin_ts(
     project_dir: &Path,
     entry: &Path,
@@ -1942,12 +1856,14 @@ fn build_http_client() -> Result<reqwest::Client> {
 }
 
 async fn serve_web_spa_dev(root: &Path, host: &str, port: u16, upstream: &str) -> Result<()> {
+    let started = std::time::Instant::now();
     let engine = NativeDevEngine::start(root)?;
     println!(
-        "{} Bundled {} with {}",
+        "{} Bundled {} with {} ({} ms)",
         "✓".green().bold(),
         root.display(),
-        engine.bundler().cyan()
+        engine.bundler().cyan(),
+        started.elapsed().as_millis()
     );
 
     serve_http(
@@ -2987,7 +2903,7 @@ mod tests {
             "expected modulepreload link in {built_html}"
         );
         assert!(!report.preload_chunks.is_empty());
-        if report.bundler == "esbuild" {
+        if report.bundler == "bun" {
             assert!(
                 report.preload_chunks.len() >= 2,
                 "expected split shared chunk in preload_chunks: {:?}",
@@ -3243,7 +3159,7 @@ mod tests {
         assert_eq!(ev2, HmrEvent::Reload);
 
         // 3. Broken build triggers `HmrEvent::Error(...)`, and fixing it emits `HmrEvent::Reload`.
-        if engine.bundler() == "esbuild" {
+        if engine.bundler() == "bun" {
             std::fs::write(proj.path().join("src/main.tsx"), "const = ;;;;\n").unwrap();
         } else {
             std::fs::remove_file(proj.path().join("index.html")).unwrap();
@@ -3271,10 +3187,79 @@ mod tests {
     }
 
     #[test]
+    fn bun_build_command_constructs_expected_flags_for_dev_and_prod() {
+        let mut defines = BTreeMap::new();
+        defines.insert("VITE_API".to_string(), "https://api.hanzo.ai".to_string());
+        let project = Path::new("/tmp/demo");
+        let entry = Path::new("src/main.tsx");
+        let assets = Path::new("/tmp/demo/dist/assets");
+        let meta = Path::new("/tmp/demo/dist/.hanzo-meta.json");
+
+        let prod_cmd = build_bun_command(
+            Path::new("/usr/local/bin/bun"),
+            &BunBuildOptions {
+                project_dir: project,
+                entry,
+                assets_dir: assets,
+                meta_path: meta,
+                production: true,
+                splitting: true,
+                env_defines: &defines,
+            },
+        );
+        let prod_args: Vec<String> = prod_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(prod_cmd.get_program(), Path::new("/usr/local/bin/bun"));
+        assert_eq!(prod_args[0], "build");
+        assert_eq!(prod_args[1], "src/main.tsx");
+        assert!(prod_args.contains(&"--target=browser".to_string()));
+        assert!(prod_args.contains(&"--format=esm".to_string()));
+        assert!(prod_args.contains(&"--sourcemap=linked".to_string()));
+        assert!(prod_args.contains(&"--splitting".to_string()));
+        assert!(prod_args.contains(&"--minify".to_string()));
+        assert!(prod_args.contains(&"--entry-naming=[name]-[hash].[ext]".to_string()));
+        assert!(prod_args.contains(&"--metafile=/tmp/demo/dist/.hanzo-meta.json".to_string()));
+        assert!(prod_args.contains(&"import.meta.env.VITE_API=\"https://api.hanzo.ai\"".to_string()));
+
+        let dev_cmd = build_bun_command(
+            Path::new("bun"),
+            &BunBuildOptions {
+                project_dir: project,
+                entry,
+                assets_dir: assets,
+                meta_path: meta,
+                production: false,
+                splitting: false,
+                env_defines: &defines,
+            },
+        );
+        let dev_args: Vec<String> = dev_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(dev_args.contains(&"--entry-naming=[name].[ext]".to_string()));
+        assert!(!dev_args.contains(&"--splitting".to_string()));
+        assert!(!dev_args.contains(&"--minify".to_string()));
+        assert!(dev_args.contains(&"import.meta.env.DEV=true".to_string()));
+    }
+
+    #[test]
     fn cli_grammar_parses_serve_dev_build_and_preview() {
         let cmd = crate::commands::product::augment(crate::Cli::command());
         for argv in [
             vec!["hanzo", "serve"],
+            vec!["hanzo", "serve", "--port", "3300", "./app"],
+            vec![
+                "hanzo",
+                "serve",
+                "--cloud",
+                "--domain",
+                "app.hanzo.ai",
+                "--entrypoint",
+                "bun run start",
+            ],
             vec!["hanzo", "cloud", "serve", "--port", "3300"],
             vec![
                 "hanzo",

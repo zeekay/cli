@@ -32,8 +32,10 @@ Use `curl -fsSL https://hanzo.sh | sh -s -- --strict` to require provenance veri
 before installation (requires a current, authenticated GitHub CLI and release
 attestations). Checksums are required in either mode.
 
+`hanzo upgrade [tool…]` brings every Hanzo tool and installed agent to its current release. It never replaces a newer `hanzo` with an older release unless `HANZO_VERSION` names that release or `HANZO_ALLOW_DOWNGRADE=1` is set. Windows always takes the latest release (`HANZO_VERSION` does not select one there), and only `HANZO_ALLOW_DOWNGRADE=1` overrides the guard.
+
 Run `hanzo doctor` to check executable paths, versions, authentication, GPU
-runtimes, local kubeconfig validity (`~/.kube/hanzo.yaml`), default port
+runtimes, local kubeconfig validity (`~/.hanzo/kube.yml`), default port
 conflicts (`8080`, `9090`, `1234`, `8000`), and stale runtime sockets.
 `--offline` skips network checks; `--verify` downloads current releases and
 compares installed bytes against checksummed, provenance-verified artifacts.
@@ -85,6 +87,10 @@ installs it. Another tool is a flag: `--claude`, `--codex`, `--cursor` (`--agent
 `--agy`. A third-party tool talks straight to the account it is already signed in to;
 `--metered` runs it on Hanzo's metered models instead. Hanzo's own agent uses Hanzo's account, so
 it uses the cloud when you are signed in.
+
+In a terminal it opens the full interface: the conversation, live output, diffs,
+approvals, `/model`, `/resume` and the rest of the slash commands. With a task on the
+command line it answers and exits.
 
 ```bash
 hanzo dev "port this module to async"       # our own agent, headless on that task
@@ -151,11 +157,11 @@ Multi-identity, like `gh auth switch` — hold many principals at once and switc
 between them; a second login never clobbers the first.
 
 ```bash
-hanzo auth login [--provider hanzo|openai|anthropic] [--token -] [--account owner/name|email]
+hanzo auth login [--provider hanzo|openai|anthropic] [--token -] [--account owner/name|email] [--ttl 8h]
 hanzo auth whoami [--json]      # the active identity
 hanzo auth list [--json]        # every identity, active one marked
 hanzo auth switch [owner/name]  # make an identity the active one, everywhere
-hanzo auth token                # the active short-lived access token
+hanzo auth token [--ttl 15m]    # the active access token, or a new one that ends sooner
 hanzo auth link list            # AI provider accounts signed in on your machines
 hanzo auth logout [identity] [--all]
 hanzo usage summary             # your own footprint over a window
@@ -185,7 +191,7 @@ hanzo compute clusters create|list|rm    # the compute you rent, and BYO cluster
 hanzo compute clusters pools create|rm|scale   # node pools on a cluster
 hanzo compute fleet get                  # everything you bring: BYO machines + clusters (DO / AWS / GCP)
 hanzo engine serve <model>               # serve a model locally on an OpenAI-compatible endpoint
-hanzo up [--link <cluster>]     # local k3s in a microVM; writes ~/.kube/hanzo.yaml
+hanzo up [--link <cluster>]     # local k3s in a microVM; writes ~/.hanzo/kube.yml
 hanzo host serve [service]      # the Hanzo Cloud API from this machine (was `hanzo up`)
 ```
 
@@ -297,6 +303,7 @@ hanzo build [path] -t <ref> --push  # an image built by BuildKit in its own micr
 hanzo factory status            # the Factory's runners, its queue, the latest run of each repository
 hanzo factory runs [--repo owner/name]   # recent runs; `cancel` / `rerun` owner/name RUN act on one
 hanzo factory build -t <ref>    # build the pushed commit on the Factory's runners; prints image@digest
+hanzo factory watch <build-id> # reconnect to an accepted image build after disconnecting
 hanzo share <port|host:port|url># public https://<token>.share.hanzo.ai URL on the zero-trust fabric
 hanzo scan <path>               # find exposed secrets before you commit (non-zero on a find)
 hanzo mcp                       # every tool your org can call, in one list

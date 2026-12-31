@@ -19,7 +19,7 @@ fn the_kubeconfig_is_pointed_at_the_forwarded_port() {
 #[test]
 fn the_kubeconfig_is_filed_owner_only() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(".kube").join("hanzo.yaml");
+    let path = dir.path().join(".hanzo").join("kube.yml");
     write_kubeconfig(&path, "apiVersion: v1\n").unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "apiVersion: v1\n");
     #[cfg(unix)]
@@ -158,7 +158,7 @@ users:
 fn native_linux_kubeconfig_and_stale_kubeconfig_errors_include_remediation() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("k3s.yaml");
-    let dest = dir.path().join("hanzo.yaml");
+    let dest = dir.path().join("kube.yml");
     std::fs::write(&src, "server: https://0.0.0.0:6443\n").unwrap();
 
     let adopted = adopt_native_linux_kubeconfig_from(&[&src], &dest).unwrap();
@@ -181,7 +181,7 @@ fn native_linux_kubeconfig_and_stale_kubeconfig_errors_include_remediation() {
     let denied_err = classify_kubeconfig_adoption_error(
         Some(Path::new("/etc/rancher/k3s/k3s.yaml")),
         &[Path::new("/etc/rancher/k3s/k3s.yaml")],
-        Path::new("/home/dev/.kube/hanzo.yaml"),
+        Path::new("/home/dev/.hanzo/kube.yml"),
     )
     .to_string();
     assert!(
@@ -205,4 +205,30 @@ fn native_linux_kubeconfig_and_stale_kubeconfig_errors_include_remediation() {
         .expect("missing kubeconfig must fail")
         .to_string();
     assert!(err.contains("rm -f"), "{err}");
+}
+
+#[test]
+fn canonical_kubeconfig_path_prefers_dot_hanzo_kube_yml_with_legacy_fallback() {
+    let canonical = kubeconfig_path().unwrap();
+    assert!(
+        canonical.ends_with(Path::new(".hanzo").join("kube.yml")),
+        "expected ~/.hanzo/kube.yml, got {}",
+        canonical.display()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(existing_local_kubeconfig_in(dir.path()), None);
+
+    let legacy = dir.path().join(".kube").join("hanzo.yaml");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, "apiVersion: v1\n").unwrap();
+    assert_eq!(
+        existing_local_kubeconfig_in(dir.path()),
+        Some(legacy.clone())
+    );
+
+    let new_path = dir.path().join(".hanzo").join("kube.yml");
+    std::fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+    std::fs::write(&new_path, "apiVersion: v1\n").unwrap();
+    assert_eq!(existing_local_kubeconfig_in(dir.path()), Some(new_path));
 }

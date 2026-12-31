@@ -15,9 +15,7 @@ use super::project::{
     DEFAULT_MEMORY_MB,
 };
 use super::units::{format_size_mb, parse_cpus, parse_disk_mb, parse_memory_mb};
-pub use super::workloads::{
-    model_list, model_pull, run_target, sandbox_start, sandbox_stop,
-};
+pub use super::workloads::{model_list, model_pull, run_target, sandbox_start, sandbox_stop};
 use crate::commands::{engine, launch, up, vm};
 use crate::config::Config;
 
@@ -690,8 +688,8 @@ pub async fn app_logs(cfg: &mut Config, name: Option<&str>, follow: bool) -> Res
     let app = resolve_registered_app(&state, name, cwd.as_deref())?.clone();
 
     if follow {
-        if let Ok(kc) = up::kubeconfig_path() {
-            if kc.is_file() && app.image.is_some() {
+        if let Some(kc) = up::existing_local_kubeconfig_path() {
+            if app.image.is_some() {
                 if let Ok(kubectl) = which::which("kubectl") {
                     return launch::exec(
                         &kubectl,
@@ -773,10 +771,7 @@ pub async fn app_logs(cfg: &mut Config, name: Option<&str>, follow: bool) -> Res
 // ── Shared helpers ───────────────────────────────────────────────────────────
 
 pub(crate) fn local_kube_client() -> Option<up::KubeClient> {
-    let kc = up::kubeconfig_path().ok()?;
-    if !kc.is_file() {
-        return None;
-    }
+    let kc = up::existing_local_kubeconfig_path()?;
     let dir = up::up_dir().ok()?;
     if up::running(&dir, up::SUPERVISOR).is_none() && !up::host_native_k3s_active() {
         return None;

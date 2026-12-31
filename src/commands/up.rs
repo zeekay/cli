@@ -4,7 +4,7 @@
 //! Bare `hanzo up` boots k3s inside a `hanzo-vm` microVM, deploys and
 //! serves the Hanzo Cloud on `http://127.0.0.1:36930`
 //! (and `http://127.0.0.1:3690` via `hanzod`), headless by default, and hands
-//! back `~/.kube/hanzo.yaml`.
+//! back `~/.hanzo/kube.yml`.
 
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
@@ -82,7 +82,7 @@ pub(crate) const CLOUD_HTTPS_NODE_PORT: u16 = 30443;
 pub(crate) const LOCAL_HTTPS_PORT: u16 = 36943;
 pub(crate) const LOCAL_DNS_PORT: u16 = 36953;
 
-/// Default OSS Cloud image (`github.com/hanzoai/cloud`).
+/// Default OSS Cloud image (`git@git.hanzo.zt:hanzoai/cloud.git`).
 pub const CLOUD: &str = "ghcr.io/hanzoai/cloud:latest";
 /// Canonical Hanzo-owned OCI registry image (`cli#57`).
 pub const CLOUD_OCI: &str = "oci.hanzo.ai/hanzoai/cloud:latest";
@@ -137,8 +137,44 @@ pub(crate) fn up_dir() -> Result<PathBuf> {
 pub(crate) fn kubeconfig_path() -> Result<PathBuf> {
     Ok(home_root()
         .ok_or_else(|| anyhow!("no home directory"))?
-        .join(".kube")
-        .join("hanzo.yaml"))
+        .join(".hanzo")
+        .join("kube.yml"))
+}
+
+pub(crate) fn legacy_kubeconfig_path() -> Option<PathBuf> {
+    home_root().map(|h| h.join(".kube").join("hanzo.yaml"))
+}
+
+/// Discover an existing local Hanzo kubeconfig under `home`:
+/// canonical `~/.hanzo/kube.yml` first, falling back to legacy
+/// `~/.kube/hanzo.yaml` when a host has not rotated yet.
+pub(crate) fn existing_local_kubeconfig_in(home: &Path) -> Option<PathBuf> {
+    let canonical = home.join(".hanzo").join("kube.yml");
+    if canonical.is_file() {
+        return Some(canonical);
+    }
+    let legacy = home.join(".kube").join("hanzo.yaml");
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
+
+/// Discover an existing local Hanzo kubeconfig for read-only callers:
+/// canonical `~/.hanzo/kube.yml` first, falling back to legacy
+/// `~/.kube/hanzo.yaml` when a host has not rotated yet.
+pub(crate) fn existing_local_kubeconfig_path() -> Option<PathBuf> {
+    home_root().and_then(|home| existing_local_kubeconfig_in(&home))
+}
+
+/// Existing local Hanzo kubeconfig (`~/.hanzo/kube.yml` -> legacy
+/// `~/.kube/hanzo.yaml`), or the canonical write path `~/.hanzo/kube.yml`
+/// when neither file exists yet.
+pub(crate) fn existing_or_canonical_kubeconfig_path() -> Result<PathBuf> {
+    if let Some(p) = existing_local_kubeconfig_path() {
+        return Ok(p);
+    }
+    kubeconfig_path()
 }
 
 pub(crate) fn measure_path(dir: &Path) -> PathBuf {
@@ -232,7 +268,7 @@ pub(crate) fn host_native_k3s_active() -> bool {
     }
     Path::new("/etc/hanzo/kubeconfig").is_file()
         || Path::new("/etc/rancher/k3s/k3s.yaml").is_file()
-        || kubeconfig_path().is_ok_and(|p| p.is_file())
+        || existing_local_kubeconfig_path().is_some()
 }
 
 pub(crate) use diagnose::adopt_native_linux_kubeconfig;
@@ -673,6 +709,7 @@ fn log_tail(path: &Path, max_lines: usize) -> Option<String> {
     Some(lines[start..].join(" | "))
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn wait_ready_state(dir: &Path) -> Result<()> {
     wait_ready_state_for(dir, None)
 }
@@ -768,7 +805,7 @@ async fn finish_link(cfg: &mut Config, cluster: Option<String>) -> Result<()> {
     let target = format!("127.0.0.1:{K3S_PORT}");
     let dns = link::publish(&caller, &format!("k8s-{cluster}"), &target).await?;
     println!(
-        "{} {} → {target} — `hanzo link host --install` carries it",
+        "{} {} → {target} — `hanzo link --install` carries it",
         "✓".green(),
         dns.cyan().bold()
     );
@@ -816,7 +853,7 @@ pub async fn status() -> Result<()> {
         "  logs {}",
         dir.join("supervisor.log").display().to_string().dimmed()
     );
-    let kc = kubeconfig_path()?;
+    let kc = existing_or_canonical_kubeconfig_path()?;
     if !kc.exists() {
         println!("  no kubeconfig yet ({})", kc.display());
         return Ok(());
@@ -960,11 +997,9 @@ pub(crate) async fn stop_runtime_saving(save: bool) -> Result<()> {
         clear_pid(&dir, VM);
         vm::prune();
         if host_native_k3s_active() {
-            if let Ok(kc) = kubeconfig_path() {
-                if kc.exists() {
-                    if let Ok(kube) = KubeClient::from_kubeconfig(&kc) {
-                        let _ = kube.scale_cloud(0).await;
-                    }
+            if let Some(kc) = existing_local_kubeconfig_path() {
+                if let Ok(kube) = KubeClient::from_kubeconfig(&kc) {
+                    let _ = kube.scale_cloud(0).await;
                 }
             }
             let _ = Command::new("systemctl")
@@ -1037,6 +1072,13 @@ pub async fn reset(all: bool) -> Result<()> {
             println!("{} removed {}", "✓".green(), kc.display());
         }
     }
+    if let Some(legacy) = legacy_kubeconfig_path() {
+        if legacy.exists() {
+            std::fs::remove_file(&legacy)
+                .with_context(|| format!("removing {}", legacy.display()))?;
+            println!("{} removed {}", "✓".green(), legacy.display());
+        }
+    }
     if persist::delete_state_checkpoint() {
         println!("{} cleared saved runtime state checkpoint", "✓".green());
     }
@@ -1085,9 +1127,9 @@ pub async fn down(stop_vm: bool) -> Result<()> {
     if supervisor.is_some() || native {
         let kc = if native {
             adopt_native_linux_kubeconfig()
-                .unwrap_or_else(|_| kubeconfig_path().unwrap_or_default())
+                .unwrap_or_else(|_| existing_local_kubeconfig_path().unwrap_or_default())
         } else {
-            kubeconfig_path()?
+            existing_or_canonical_kubeconfig_path()?
         };
         if kc.exists() {
             match KubeClient::from_kubeconfig(&kc) {

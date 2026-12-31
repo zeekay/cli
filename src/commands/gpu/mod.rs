@@ -153,6 +153,18 @@ pub enum GpuCommand {
         /// Filter queue entries by status (`queued` or `running`)
         #[arg(long, value_enum, ignore_case = true)]
         status: Option<GpuQueueStatus>,
+        /// Filter queue entries by canonical Zoo model family (e.g. `zen6`, `zen7`, `kai`)
+        #[arg(long = "zoo-family", value_name = "FAMILY")]
+        zoo_family: Option<String>,
+        /// Filter queue entries by Hanzo Research study ID
+        #[arg(long = "study-id", value_name = "ID")]
+        study_id: Option<String>,
+        /// Filter queue entries by Hanzo Research experiment ID
+        #[arg(long = "experiment-id", value_name = "ID")]
+        experiment_id: Option<String>,
+        /// Filter queue entries by Zoo model lineage ID
+        #[arg(long = "lineage-id", value_name = "ID")]
+        lineage_id: Option<String>,
         /// Emit raw JSON
         #[arg(long)]
         json: bool,
@@ -174,6 +186,24 @@ pub enum GpuCommand {
         /// Optional activity/workload type (defaults to `hanzod.run`; e.g. `research.bench`, `fn.run`)
         #[arg(long = "type", value_name = "TYPE")]
         act_type: Option<String>,
+        /// Canonical Zoo model family (e.g. `zen6`, `zen7`, `kai`, `satori`)
+        #[arg(long = "zoo-family", value_name = "FAMILY")]
+        zoo_family: Option<String>,
+        /// Canonical Zoo top-level AI species (e.g. `zen`, `kai`, `satori`)
+        #[arg(long, value_name = "SPECIES")]
+        species: Option<String>,
+        /// Hanzo Research study ID
+        #[arg(long = "study-id", value_name = "ID")]
+        study_id: Option<String>,
+        /// Hanzo Research experiment ID
+        #[arg(long = "experiment-id", value_name = "ID")]
+        experiment_id: Option<String>,
+        /// Preregistered Science hypothesis ID
+        #[arg(long = "hypothesis-id", value_name = "ID")]
+        hypothesis_id: Option<String>,
+        /// Zoo model lineage or specimen ancestry ID
+        #[arg(long = "lineage-id", value_name = "ID")]
+        lineage_id: Option<String>,
         /// Emit raw JSON
         #[arg(long)]
         json: bool,
@@ -239,10 +269,12 @@ pub struct Gpu {
     #[serde(
         default,
         alias = "job_id",
-        alias = "active_job",
+        alias = "active_job_id",
         skip_serializing_if = "Option::is_none"
     )]
     pub current_job: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_job: Option<GpuJob>,
     #[serde(default, alias = "seen", deserialize_with = "null_as_default")]
     pub last_seen: String,
 }
@@ -268,6 +300,70 @@ impl Gpu {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct GpuLineage {
+    pub zoo_family: Option<String>,
+    pub species: Option<String>,
+    pub study_id: Option<String>,
+    pub experiment_id: Option<String>,
+    pub hypothesis_id: Option<String>,
+    pub lineage_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct GpuProgress {
+    #[serde(
+        default,
+        alias = "progress_pct",
+        alias = "percent",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
+    #[serde(
+        default,
+        alias = "totalSteps",
+        alias = "max_steps",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_steps: Option<u64>,
+    #[serde(
+        default,
+        alias = "stage",
+        deserialize_with = "null_as_default"
+    )]
+    pub phase: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub message: String,
+}
+
+impl GpuProgress {
+    pub fn is_empty(&self) -> bool {
+        self.pct.is_none()
+            && self.step.is_none()
+            && self.total_steps.is_none()
+            && self.phase.trim().is_empty()
+            && self.message.trim().is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(pct) = self.pct {
+            parts.push(format!("{pct:.1}%"));
+        }
+        match (self.step, self.total_steps) {
+            (Some(s), Some(t)) if t > 0 => parts.push(format!("{s}/{t}")),
+            (Some(s), _) => parts.push(format!("step {s}")),
+            _ => {}
+        }
+        if !self.phase.trim().is_empty() {
+            parts.push(self.phase.trim().to_string());
+        }
+        parts.join(" ")
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct GpuJob {
     #[serde(
         default,
@@ -287,6 +383,15 @@ pub struct GpuJob {
         deserialize_with = "null_as_default"
     )]
     pub device: String,
+    #[serde(
+        default,
+        alias = "worker_node",
+        alias = "workerNode",
+        deserialize_with = "null_as_default"
+    )]
+    pub worker: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub label: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub backend: String,
     #[serde(
@@ -305,6 +410,77 @@ pub struct GpuJob {
         deserialize_with = "null_as_default"
     )]
     pub created_at: String,
+    #[serde(
+        default,
+        alias = "zooFamily",
+        deserialize_with = "null_as_default"
+    )]
+    pub zoo_family: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub species: String,
+    #[serde(
+        default,
+        alias = "studyId",
+        deserialize_with = "null_as_default"
+    )]
+    pub study_id: String,
+    #[serde(
+        default,
+        alias = "experimentId",
+        deserialize_with = "null_as_default"
+    )]
+    pub experiment_id: String,
+    #[serde(
+        default,
+        alias = "hypothesisId",
+        deserialize_with = "null_as_default"
+    )]
+    pub hypothesis_id: String,
+    #[serde(
+        default,
+        alias = "lineageId",
+        deserialize_with = "null_as_default"
+    )]
+    pub lineage_id: String,
+    #[serde(
+        default,
+        alias = "scienceRunId",
+        deserialize_with = "null_as_default"
+    )]
+    pub science_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<GpuProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
+    #[serde(default, alias = "totalSteps", skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<u64>,
+    #[serde(default, alias = "phase", deserialize_with = "null_as_default")]
+    pub stage: String,
+}
+
+impl GpuJob {
+    pub fn effective_progress(&self) -> Option<GpuProgress> {
+        let mut merged = self.progress.clone().unwrap_or_default();
+        if merged.pct.is_none() {
+            merged.pct = self.progress_pct;
+        }
+        if merged.step.is_none() {
+            merged.step = self.step;
+        }
+        if merged.total_steps.is_none() {
+            merged.total_steps = self.total_steps;
+        }
+        if merged.phase.trim().is_empty() && !self.stage.trim().is_empty() {
+            merged.phase = self.stage.trim().to_string();
+        }
+        if merged.is_empty() {
+            None
+        } else {
+            Some(merged)
+        }
+    }
 }
 
 pub async fn run(cfg: &mut Config, args: GpuArgs) -> Result<()> {
@@ -345,17 +521,44 @@ pub async fn run(cfg: &mut Config, args: GpuArgs) -> Result<()> {
             gpu,
             device,
             status,
+            zoo_family,
+            study_id,
+            experiment_id,
+            lineage_id,
             json,
-        }) => queue(cfg, gpu.as_deref(), device.as_deref(), status, json).await,
+        }) => {
+            let lineage = GpuLineage {
+                zoo_family,
+                study_id,
+                experiment_id,
+                lineage_id,
+                ..Default::default()
+            };
+            queue(cfg, gpu.as_deref(), device.as_deref(), status, &lineage, json).await
+        }
         Some(GpuCommand::Run {
             gpu,
             backend,
             memory_gb,
             when_idle,
             act_type,
+            zoo_family,
+            species,
+            study_id,
+            experiment_id,
+            hypothesis_id,
+            lineage_id,
             json,
             command,
         }) => {
+            let lineage = GpuLineage {
+                zoo_family,
+                species,
+                study_id,
+                experiment_id,
+                hypothesis_id,
+                lineage_id,
+            };
             run_job(
                 cfg,
                 gpu.as_deref(),
@@ -363,6 +566,7 @@ pub async fn run(cfg: &mut Config, args: GpuArgs) -> Result<()> {
                 memory_gb,
                 when_idle,
                 act_type.as_deref(),
+                &lineage,
                 &command,
                 json,
             )
@@ -448,10 +652,20 @@ pub(crate) fn list_query(
     query
 }
 
+#[cfg(test)]
 pub(crate) fn queue_query(
     gpu: Option<&str>,
     device: Option<&str>,
     status: Option<GpuQueueStatus>,
+) -> Vec<String> {
+    queue_query_with_lineage(gpu, device, status, &GpuLineage::default())
+}
+
+pub(crate) fn queue_query_with_lineage(
+    gpu: Option<&str>,
+    device: Option<&str>,
+    status: Option<GpuQueueStatus>,
+    lineage: &GpuLineage,
 ) -> Vec<String> {
     let mut query = Vec::new();
     if let Some(g) = gpu.map(str::trim).filter(|s| !s.is_empty()) {
@@ -462,6 +676,18 @@ pub(crate) fn queue_query(
     }
     if let Some(s) = status {
         query.push(format!("status={}", s.as_str()));
+    }
+    if let Some(f) = lineage.zoo_family.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(format!("zoo_family={}", f.to_ascii_lowercase()));
+    }
+    if let Some(st) = lineage.study_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(format!("study_id={st}"));
+    }
+    if let Some(exp) = lineage.experiment_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(format!("experiment_id={exp}"));
+    }
+    if let Some(lin) = lineage.lineage_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(format!("lineage_id={lin}"));
     }
     query
 }
@@ -489,12 +715,33 @@ pub(crate) fn cancel_path(job_id: &str) -> Result<String> {
     Ok(format!("/v1/gpus/queue/{}", enc(id)))
 }
 
+#[cfg(test)]
 pub(crate) fn build_run_body(
     gpu: Option<&str>,
     backend: Option<GpuBackend>,
     memory_gb: Option<f64>,
     when_idle: bool,
     act_type: Option<&str>,
+    command: &[String],
+) -> Result<Value> {
+    build_run_body_with_lineage(
+        gpu,
+        backend,
+        memory_gb,
+        when_idle,
+        act_type,
+        &GpuLineage::default(),
+        command,
+    )
+}
+
+pub(crate) fn build_run_body_with_lineage(
+    gpu: Option<&str>,
+    backend: Option<GpuBackend>,
+    memory_gb: Option<f64>,
+    when_idle: bool,
+    act_type: Option<&str>,
+    lineage: &GpuLineage,
     command: &[String],
 ) -> Result<Value> {
     let cmd = format_shell_command(command)?;
@@ -533,6 +780,24 @@ pub(crate) fn build_run_body(
     if when_idle {
         body.insert("when_idle_only".to_string(), Value::Bool(true));
     }
+    for (key, raw, lowercase) in [
+        ("zoo_family", lineage.zoo_family.as_deref(), true),
+        ("species", lineage.species.as_deref(), true),
+        ("study_id", lineage.study_id.as_deref(), false),
+        ("experiment_id", lineage.experiment_id.as_deref(), false),
+        ("hypothesis_id", lineage.hypothesis_id.as_deref(), false),
+        ("lineage_id", lineage.lineage_id.as_deref(), false),
+    ] {
+        if let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            let val = if lowercase {
+                v.to_ascii_lowercase()
+            } else {
+                v.to_string()
+            };
+            body.insert(key.to_string(), Value::String(val.clone()));
+            input.insert(key.to_string(), Value::String(val));
+        }
+    }
     body.insert("input".to_string(), Value::Object(input));
     Ok(Value::Object(body))
 }
@@ -560,6 +825,12 @@ fn fill_device_id_from_device(val: &mut Value) {
                         map.insert("device_id".to_string(), Value::String(id));
                     }
                 }
+            }
+            if let Some(Value::String(s)) = map.get("active_job").cloned() {
+                if map.get("current_job").is_none() {
+                    map.insert("current_job".to_string(), Value::String(s));
+                }
+                map.remove("active_job");
             }
         }
         Value::Array(items) => {
@@ -673,13 +944,24 @@ pub(crate) async fn fetch_gpu(seam: &Seam, gpu_id: &str) -> Result<(Value, Gpu)>
     Ok((val, gpu))
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch_queue(
     seam: &Seam,
     gpu: Option<&str>,
     device: Option<&str>,
     status: Option<GpuQueueStatus>,
 ) -> Result<(Value, Vec<GpuJob>)> {
-    let query = queue_query(gpu, device, status);
+    fetch_queue_with_lineage(seam, gpu, device, status, &GpuLineage::default()).await
+}
+
+pub(crate) async fn fetch_queue_with_lineage(
+    seam: &Seam,
+    gpu: Option<&str>,
+    device: Option<&str>,
+    status: Option<GpuQueueStatus>,
+    lineage: &GpuLineage,
+) -> Result<(Value, Vec<GpuJob>)> {
+    let query = queue_query_with_lineage(gpu, device, status, lineage);
     let val = seam
         .send_json(Method::GET, "/v1/gpus/queue", &query, None, "list GPU queue")
         .await?;
@@ -687,6 +969,7 @@ pub(crate) async fn fetch_queue(
     Ok((val, jobs))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn submit_run(
     seam: &Seam,
@@ -697,8 +980,40 @@ pub(crate) async fn submit_run(
     act_type: Option<&str>,
     command: &[String],
 ) -> Result<Value> {
+    submit_run_with_lineage(
+        seam,
+        gpu,
+        backend,
+        memory_gb,
+        when_idle,
+        act_type,
+        &GpuLineage::default(),
+        command,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn submit_run_with_lineage(
+    seam: &Seam,
+    gpu: Option<&str>,
+    backend: Option<GpuBackend>,
+    memory_gb: Option<f64>,
+    when_idle: bool,
+    act_type: Option<&str>,
+    lineage: &GpuLineage,
+    command: &[String],
+) -> Result<Value> {
     let path = run_path(gpu);
-    let body = build_run_body(gpu, backend, memory_gb, when_idle, act_type, command)?;
+    let body = build_run_body_with_lineage(
+        gpu,
+        backend,
+        memory_gb,
+        when_idle,
+        act_type,
+        lineage,
+        command,
+    )?;
     seam.send_json(Method::POST, &path, &[], Some(body), "run GPU workload")
         .await
 }
@@ -772,10 +1087,11 @@ async fn queue(
     gpu: Option<&str>,
     device: Option<&str>,
     status: Option<GpuQueueStatus>,
+    lineage: &GpuLineage,
     as_json: bool,
 ) -> Result<()> {
     let seam = open(cfg).await?;
-    let (val, jobs) = fetch_queue(&seam, gpu, device, status).await?;
+    let (val, jobs) = fetch_queue_with_lineage(&seam, gpu, device, status, lineage).await?;
     if as_json {
         println!("{}", format_json(&val)?);
         return Ok(());
@@ -792,11 +1108,15 @@ async fn run_job(
     memory_gb: Option<f64>,
     when_idle: bool,
     act_type: Option<&str>,
+    lineage: &GpuLineage,
     command: &[String],
     as_json: bool,
 ) -> Result<()> {
     let seam = open(cfg).await?;
-    let val = submit_run(&seam, gpu, backend, memory_gb, when_idle, act_type, command).await?;
+    let val = submit_run_with_lineage(
+        &seam, gpu, backend, memory_gb, when_idle, act_type, lineage, command,
+    )
+    .await?;
     if as_json {
         println!("{}", format_json(&val)?);
         return Ok(());
@@ -902,6 +1222,26 @@ pub(crate) fn render_gpu_detail(g: &Gpu) -> String {
     {
         out.push_str(&format!("Current job: {job}\n"));
     }
+    if let Some(ref active) = g.active_job {
+        if !active.zoo_family.trim().is_empty() {
+            out.push_str(&format!("Zoo family:  {}\n", active.zoo_family.trim()));
+        }
+        if !active.lineage_id.trim().is_empty() {
+            out.push_str(&format!("Lineage:     {}\n", active.lineage_id.trim()));
+        }
+        if !active.experiment_id.trim().is_empty() {
+            out.push_str(&format!("Experiment:  {}\n", active.experiment_id.trim()));
+        }
+        if !active.worker.trim().is_empty() {
+            out.push_str(&format!("Worker:      {}\n", active.worker.trim()));
+        }
+        if let Some(prog) = active.effective_progress() {
+            let summary = prog.summary();
+            if !summary.is_empty() {
+                out.push_str(&format!("Progress:    {summary}\n"));
+            }
+        }
+    }
     if !g.last_seen.is_empty() {
         out.push_str(&format!("Last seen:   {}\n", g.last_seen));
     }
@@ -936,13 +1276,39 @@ pub(crate) fn render_queue_table(jobs: &[GpuJob]) -> String {
         } else {
             j.job_type.as_str()
         };
-        let cmd = if j.command.is_empty() {
-            "-".to_string()
-        } else {
+        let cmd = if !j.command.is_empty() {
             j.command.join(" ")
+        } else if !j.label.trim().is_empty() {
+            j.label.trim().to_string()
+        } else {
+            "-".to_string()
+        };
+        let mut meta = Vec::new();
+        if !j.zoo_family.trim().is_empty() {
+            meta.push(format!("family={}", j.zoo_family.trim()));
+        }
+        if !j.lineage_id.trim().is_empty() {
+            meta.push(format!("lineage={}", j.lineage_id.trim()));
+        }
+        if !j.experiment_id.trim().is_empty() {
+            meta.push(format!("exp={}", j.experiment_id.trim()));
+        }
+        if !j.worker.trim().is_empty() {
+            meta.push(format!("worker={}", j.worker.trim()));
+        }
+        if let Some(prog) = j.effective_progress() {
+            let summary = prog.summary();
+            if !summary.is_empty() {
+                meta.push(format!("progress={summary}"));
+            }
+        }
+        let suffix = if meta.is_empty() {
+            String::new()
+        } else {
+            format!("  [{}]", meta.join(" "))
         };
         out.push_str(&format!(
-            "{dot} {:<18}  {:<9}  {:<14}  {:<14}  {}\n",
+            "{dot} {:<18}  {:<9}  {:<14}  {:<14}  {}{suffix}\n",
             j.id, status, target, kind, cmd
         ));
     }

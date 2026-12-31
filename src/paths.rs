@@ -177,7 +177,10 @@ pub(crate) fn migrate_file_once(
         return Ok(false);
     };
     let bytes = std::fs::read(src).with_context(|| format!("reading legacy {}", src.display()))?;
+    #[cfg(not(unix))]
+    let _ = private;
     if let Some(parent) = dest.parent() {
+        #[cfg(unix)]
         let created = !parent.exists();
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -194,6 +197,7 @@ pub(crate) fn migrate_file_once(
         std::process::id(),
         seq
     ));
+    #[cfg(unix)]
     let mode = if private { 0o600 } else { 0o644 };
     let write_res = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();

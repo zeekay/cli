@@ -10,34 +10,28 @@ use clap::{CommandFactory, Parser};
 fn canonical_runtime_and_environment_commands_parse_with_human_units() {
     let cli = Cli::try_parse_from(["hanzo", "cloud", "up"]).expect("cloud up parses");
     let Some(Commands::Cloud {
-        command:
-            Some(CloudCommands::Up {
-                command: None,
-                cpus,
-                memory,
-                disk_size,
-                cloud,
-                ui,
-                no_ui,
-                full,
-                ai_only,
-                cloud_only,
-                mainnet,
-                native,
-                ..
-            }),
+        command: Some(CloudCommands::Up(up)),
     }) = cli.command
     else {
         panic!("expected cloud up")
     };
-    assert_eq!((cpus, memory, disk_size), (4, 4096, 32768));
-    assert_eq!(cloud, commands::up::CLOUD);
-    assert!(!ui && !no_ui && !full && !ai_only && !cloud_only && !mainnet && !native);
+    assert!(up.command.is_none());
+    assert_eq!((up.cpus, up.memory, up.disk_size), (4, 4096, 32768));
+    assert_eq!(up.cloud, commands::up::CLOUD);
+    assert!(
+        !up.ui
+            && !up.no_ui
+            && !up.full
+            && !up.ai_only
+            && !up.cloud_only
+            && !up.mainnet
+            && !up.native
+    );
     assert_eq!(
-        commands::lifecycle::resolve_up_mode(full, ai_only, cloud_only),
+        commands::lifecycle::resolve_up_mode(up.full, up.ai_only, up.cloud_only),
         commands::lifecycle::UpMode::CloudOnly
     );
-    assert!(!commands::lifecycle::should_launch_ui(ui, no_ui));
+    assert!(!commands::lifecycle::should_launch_ui(up.ui, up.no_ui));
 
     let cli = Cli::try_parse_from([
         "hanzo",
@@ -186,14 +180,11 @@ fn supervisor_args_parse_directly_as_cloud_up_supervise() {
         assert!(matches!(
             cli.command,
             Some(Commands::Cloud {
-                command: Some(CloudCommands::Up {
-                    cpus: 4,
-                    memory: 4096,
-                    disk_size: 32768,
-                    command: Some(UpCommands::Supervise { runtime_only: rt }),
-                    ..
-                })
-            }) if rt == runtime_only
+                command: Some(CloudCommands::Up(ref up))
+            }) if up.cpus == 4
+                && up.memory == 4096
+                && up.disk_size == 32768
+                && matches!(up.command, Some(UpCommands::Supervise { runtime_only: rt }) if rt == runtime_only)
         ));
     }
 }

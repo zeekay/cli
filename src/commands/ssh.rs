@@ -15,7 +15,7 @@
 //! reach the port, the machine decides who may log in.
 
 use crate::commands::launch;
-use crate::commands::link::{zt, Caller, Signer};
+use crate::commands::link::{fabric, zt, Caller, Signer};
 use crate::config::Config;
 use anyhow::{anyhow, bail, Context, Result};
 use colored::*;
@@ -68,6 +68,15 @@ async fn over_zt(
     args: &[String],
 ) -> Result<()> {
     let service = service_name(machine);
+    if signer.token_command.is_none() && fabric::unified_socks_ready(zt::DEFAULT_SOCKS_PORT) {
+        let exe = std::env::current_exe().context("resolving our own binary")?;
+        eprintln!(
+            "{} {service} via unified Hanzo ZT tunnel (127.0.0.1:{})",
+            "→".green(),
+            zt::DEFAULT_SOCKS_PORT
+        );
+        return launch::exec(ssh, &unified_zt_ssh_args(&exe, machine, user, args));
+    }
     let caller = Caller::sign_in(cfg, signer.token_command.as_deref()).await?;
     let who = format!("{}/{}", caller.who.owner, caller.who.name);
     let bin = zt::resolve_or_install().await?;
@@ -164,6 +173,7 @@ fn proxy_args(service: &str, port: u16, token_command: &str) -> Vec<String> {
         zt::ProxyCaps {
             bind: true,
             dial_only: false,
+            socks: false,
         },
     )
 }
@@ -173,6 +183,29 @@ fn destination(host: &str, user: Option<&str>) -> String {
         Some(u) => format!("{u}@{host}"),
         None => host.to_string(),
     }
+}
+
+fn unified_zt_ssh_args(
+    hanzo_bin: &Path,
+    machine: &str,
+    user: Option<&str>,
+    args: &[String],
+) -> Vec<String> {
+    let service = service_name(machine);
+    let mut a = vec![
+        "-o".to_string(),
+        format!(
+            "ProxyCommand={} link dial-stdio {service} 22",
+            shell_quote(&hanzo_bin.display().to_string())
+        ),
+        "-o".to_string(),
+        format!("HostKeyAlias={}", host_key_alias(machine)),
+        "-o".to_string(),
+        "CheckHostIP=no".to_string(),
+        destination(&service, user),
+    ];
+    a.extend(args.iter().cloned());
+    a
 }
 
 fn zt_ssh_args(machine: &str, port: u16, user: Option<&str>, args: &[String]) -> Vec<String> {
@@ -364,6 +397,35 @@ mod tests {
             "ProxyCommand=/usr/local/bin/cloudflared access ssh --hostname %h"
         );
         assert_eq!(plain[2], "z@h");
+    }
+
+    #[test]
+    fn unified_zt_uses_dial_stdio_proxy_command_and_preserves_host_key_alias() {
+        let plain = unified_zt_ssh_args(
+            Path::new("/usr/local/bin/hanzo"),
+            "dgx",
+            Some("z"),
+            &["uptime".into()],
+        );
+        assert_eq!(
+            plain,
+            [
+                "-o",
+                "ProxyCommand=/usr/local/bin/hanzo link dial-stdio ssh.dgx.hanzo 22",
+                "-o",
+                "HostKeyAlias=dgx.hanzo",
+                "-o",
+                "CheckHostIP=no",
+                "z@ssh.dgx.hanzo",
+                "uptime",
+            ]
+        );
+        let spaced = unified_zt_ssh_args(Path::new("/opt/my tools/hanzo"), "evo", None, &[]);
+        assert_eq!(
+            spaced[1],
+            "ProxyCommand='/opt/my tools/hanzo' link dial-stdio ssh.evo.hanzo 22"
+        );
+        assert_eq!(spaced.last().unwrap(), "ssh.evo.hanzo");
     }
 
     #[test]

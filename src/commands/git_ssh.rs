@@ -39,6 +39,22 @@ use tokio::process::Command as TokioCommand;
 use tokio::sync::{Mutex, Notify};
 use zeroize::{Zeroize, Zeroizing};
 
+mod attempt;
+mod factory;
+mod recover;
+mod session;
+mod status;
+
+pub(crate) use attempt::answers_ssh;
+use attempt::{lock_in_auth_dir_timeout, GitRun};
+pub(crate) use factory::{ensure_known_host, ZT_NAMES};
+use factory::{is_factory_host, is_zt_name};
+pub(crate) use session::{claim, SUPERVISOR_GRACE, SUPERVISOR_MAX_BACKOFF};
+pub(crate) use status::{
+    format_duration_compact, inspect_ssh_cert, probe_git_zt_proxy, resolve_git_zt_target,
+    resolved_home_for_status, GitZtProxyStatus, SshCertStatus, STATUS_PROBE_TIMEOUT,
+};
+
 use crate::commands::auth::{
     mint_ssh_cert, SshCertOptions, DEFAULT_SSH_CERT_AUDIENCE, DEFAULT_SSH_CERT_TTL,
 };
@@ -54,8 +70,6 @@ const CLIENT_BANNER: &str = "SSH-2.0-hanzo-git-ssh";
 /// Default client loopback port for the `git.zt` ZT proxy (non-colliding with
 /// the server's `127.0.0.1:2222` listener on `hostNetwork` nodes such as `dgx`).
 pub(crate) const DEFAULT_ZT_PORT: u16 = 2224;
-const DEFAULT_ZT_ADDR: &str = "127.0.0.1:2224";
-const ZT_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// A certificate this close to its end is minted again before it is used.
 const CERT_RENEW_SECS: u64 = 300;
@@ -97,7 +111,7 @@ const MSG_CHANNEL_FAILURE: u8 = 100;
 const MSG_PING: u8 = 192;
 const MSG_PONG: u8 = 193;
 
-const SSH_CERT_TYPE_USER: u32 = 1;
+pub(crate) const SSH_CERT_TYPE_USER: u32 = 1;
 const CERT_ALGO_ED25519_V01: &str = "ssh-ed25519-cert-v01@openssh.com";
 const KEY_ALGO_ED25519: &str = "ssh-ed25519";
 const KEY_ALGO_RSA: &str = "ssh-rsa";
@@ -182,6 +196,17 @@ pub async fn run_cli(args: &[String]) -> i32 {
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     run_with_io(rc, Some(Box::new(io::stdin())), &mut stdout, &mut stderr).await
+}
+
+/// Whether `host` presenting `key` (`<algo> <base64>`) passes the check a run
+/// under `home` makes: its ssh config and its known_hosts.
+#[cfg(test)]
+pub(crate) fn host_check(home: &Path, host: &str, key: &str) -> Result<()> {
+    let ssh = home.join(".ssh");
+    let rule = resolve_ssh_config(&ssh.join("config"), host);
+    let (algo, b64) = key.split_once(' ').context("key line")?;
+    let blob = base64::engine::general_purpose::STANDARD.decode(b64)?;
+    KnownHostsDb::load(&ssh.join("known_hosts"))?.verify(&rule.host_name, &rule.port, algo, &blob)
 }
 
 // ── Audit Entry & Run Config ─────────────────────────────────────────────────
@@ -313,7 +338,15 @@ async fn run_inner(
     } else {
         expand_home(&opts.config_file, &rc.home_dir)
     };
-    let resolved = resolve_ssh_config(&cfg_path, &opts.raw_host);
+    let mut resolved = resolve_ssh_config(&cfg_path, &opts.raw_host);
+    // Every `.zt` name of the Factory is the one server `git.zt` is, whether or
+    // not ~/.ssh/config lists it.
+    if resolved.host_name.is_empty() && is_zt_name(&opts.raw_host) {
+        let canonical = resolve_ssh_config(&cfg_path, ZT_NAMES[0]);
+        if !canonical.host_name.is_empty() {
+            resolved = canonical;
+        }
+    }
 
     let connect_host = if resolved.host_name.is_empty() {
         opts.raw_host.clone()
@@ -386,112 +419,46 @@ async fn run_inner(
         }
     };
 
-    let signer = match fresh_signer(&rc.home_dir, SystemTime::now(), mint_iam_cert()).await {
-        Ok(signer) => signer,
-        Err(err) => {
-            let msg = format!("no IAM SSH certificate: {err:#}");
-            let _ = writeln!(stderr, "hanzo-git-ssh: {msg}");
-            entry.error = Some(msg);
-            return 1;
-        }
-    };
-
-    let (stream, transport_name) = match dial_transport(rc, &opts.raw_host).await {
-        Ok(res) => res,
-        Err((transport_name, err)) => {
-            entry.transport = transport_name.to_string();
-            entry.error = Some(err.to_string());
-            let _ = writeln!(
-                stderr,
-                "hanzo-git-ssh: dial failed ({transport_name}): {err}"
-            );
-            return 1;
-        }
-    };
-    entry.transport = transport_name.to_string();
-
-    let canonical_addr = join_host_port(&connect_host, &port);
-    let host_key_algos = preferred_host_key_algos(&kh_path, &connect_host, &port);
-
-    let mut conn = match SshConnection::handshake(
-        stream,
-        &connect_host,
-        &port,
-        &host_key_algos,
-        &kh_db,
-        opts.verbose,
-    )
-    .await
-    {
-        Ok((conn, kex_info)) => {
-            entry.kex_negotiated = kex_info.kex_negotiated;
-            entry.host_key_sha256 = kex_info.host_key_sha256;
-            conn
-        }
-        Err((partial_fp, err)) => {
-            if let Some(fp) = partial_fp {
-                entry.host_key_sha256 = fp;
-            }
-            entry.identity = user.clone();
-            entry.error = Some(err.to_string());
-            let _ = writeln!(
-                stderr,
-                "hanzo-git-ssh: SSH handshake failed ({canonical_addr}): {err}"
-            );
-            return 1;
-        }
-    };
-
-    if entry.kex_negotiated != STRICT_PQ_KEX {
-        let msg = format!(
-            "strict PQ KEX violation: negotiated {:?}, allowed [{STRICT_PQ_KEX:?}]",
-            entry.kex_negotiated
-        );
-        entry.error = Some(msg.clone());
-        let _ = writeln!(stderr, "hanzo-git-ssh: {msg}");
-        return 1;
-    }
-
-    match conn
-        .authenticate(&user, std::slice::from_ref(&signer))
-        .await
-    {
-        Ok(used_label) => {
-            entry.identity = if used_label.is_empty() {
-                user.clone()
-            } else {
-                format!("{user}@{used_label}")
-            };
-        }
-        Err((last_label, err)) => {
-            entry.identity = match last_label {
-                Some(l) if !l.is_empty() => format!("{user}@{l}"),
-                _ => user.clone(),
-            };
-            entry.error = Some(err.to_string());
-            let _ = writeln!(stderr, "hanzo-git-ssh: SSH handshake failed: {err}");
-            return 1;
-        }
-    }
-
     let env_vars: Vec<(String, String)> = opts
         .send_env
         .iter()
         .filter_map(|name| std::env::var(name).ok().map(|val| (name.clone(), val)))
         .collect();
 
-    match conn
-        .run_exec_session(&opts.remote_cmd, &env_vars, stdin, stdout, stderr)
-        .await
-    {
-        Ok(outcome) => {
-            entry.bytes_in = outcome.bytes_in;
-            entry.bytes_out = outcome.bytes_out;
-            outcome.exit_code
+    let mut run = GitRun {
+        rc,
+        opts: &opts,
+        user,
+        connect_host,
+        port,
+        kh_path,
+        kh_db,
+        env_vars,
+        stdin,
+        stdout,
+        stderr,
+        entry,
+        offered: Vec::new(),
+        held: None,
+    };
+    let guarded = run.guarded();
+    let held = session::share(&rc.home_dir, guarded, || {
+        let _ = writeln!(
+            run.stderr,
+            "hanzo-git-ssh: waiting while the tunnel on port {guarded} is being restarted"
+        );
+    })
+    .await;
+    run.held = held.ok();
+    let user_addr = (!rc.zt_addr.is_empty()).then_some(rc.zt_addr.as_str());
+    match recover::drive(&mut run, user_addr).await {
+        Ok(code) => {
+            run.entry.error = None;
+            code
         }
-        Err(err) => {
-            entry.error = Some(err.to_string());
-            let _ = writeln!(stderr, "hanzo-git-ssh: session error: {err}");
+        Err(message) => {
+            let _ = writeln!(run.stderr, "hanzo-git-ssh: {message}");
+            run.entry.error = Some(message);
             1
         }
     }
@@ -694,22 +661,6 @@ fn expand_home(p: &str, home: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
-fn is_factory_host(host: &str) -> bool {
-    matches!(
-        host.trim().to_ascii_lowercase().as_str(),
-        "git.zt"
-            | "git.hanzo.zt"
-            | "factory.hanzo.zt"
-            | "git-ssh.hanzo.zt"
-            | "ssh.hanzo.zt"
-            | "git.hanzo.ai"
-            | "ssh.hanzo.ai"
-            | "factory.hanzo.ai"
-            | "forge.hanzo.ai"
-            | "hanzo.codes"
-    )
-}
-
 fn is_github_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     h == "github.com"
@@ -784,9 +735,20 @@ struct TransportStream {
     writer: Box<dyn AsyncWrite + Send + Unpin>,
 }
 
+/// The loopback port of the tunnel: the one `~/.ssh/config` names for a tunnel
+/// on this machine (`hanzo link git --port`), else the default.
+fn tunnel_port(connect_host: &str, port: &str) -> u16 {
+    let local = matches!(connect_host, "127.0.0.1" | "localhost");
+    match port.parse() {
+        Ok(port) if local && port != 22 => port,
+        _ => DEFAULT_ZT_PORT,
+    }
+}
+
 async fn dial_transport(
     rc: &RunConfig,
     raw_host: &str,
+    port: u16,
 ) -> std::result::Result<(TransportStream, &'static str), (&'static str, anyhow::Error)> {
     let unreachable = |addr: &str| {
         (
@@ -811,23 +773,24 @@ async fn dial_transport(
             "hanzo-zt",
         ));
     }
+    let addr = format!("127.0.0.1:{port}");
     if rc.probe_zt {
-        if let Some(stream) = try_dial_zt(DEFAULT_ZT_ADDR).await {
+        if let Some(stream) = try_dial_zt(&addr).await {
             return Ok((stream, "hanzo-zt"));
         }
     }
-    Err(unreachable(DEFAULT_ZT_ADDR))
+    Err(unreachable(&addr))
 }
 
 async fn try_dial_zt(addr: &str) -> Option<TransportStream> {
-    let mut stream = tokio::time::timeout(ZT_PROBE_TIMEOUT, TcpStream::connect(addr))
+    let mut stream = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
         .await
         .ok()?
         .ok()?;
     let _ = stream.set_nodelay(true);
     let mut prefix = Vec::with_capacity(128);
     let mut buf = [0u8; 256];
-    tokio::time::timeout(ZT_PROBE_TIMEOUT, async {
+    tokio::time::timeout(DIAL_TIMEOUT, async {
         loop {
             let n = stream.read(&mut buf).await.ok()?;
             if n == 0 {
@@ -1224,6 +1187,8 @@ impl PacketReader {
 
 #[derive(Debug, Clone)]
 struct KnownHostEntry {
+    /// Where it stands in the file, from 1.
+    line: usize,
     revoked: bool,
     cert_authority: bool,
     host_field: String,
@@ -1233,6 +1198,7 @@ struct KnownHostEntry {
 
 #[derive(Debug, Clone)]
 struct KnownHostsDb {
+    path: PathBuf,
     entries: Vec<KnownHostEntry>,
 }
 
@@ -1240,12 +1206,15 @@ impl KnownHostsDb {
     fn load(path: &Path) -> Result<Self> {
         let raw =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        Ok(Self::parse(&raw))
+        Ok(Self {
+            path: path.to_path_buf(),
+            ..Self::parse(&raw)
+        })
     }
 
     fn parse(raw: &str) -> Self {
         let mut entries = Vec::new();
-        for line in raw.lines() {
+        for (index, line) in raw.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -1272,6 +1241,7 @@ impl KnownHostsDb {
                 continue;
             };
             entries.push(KnownHostEntry {
+                line: index + 1,
                 revoked,
                 cert_authority,
                 host_field: host_field.to_string(),
@@ -1279,7 +1249,16 @@ impl KnownHostsDb {
                 key_blob,
             });
         }
-        Self { entries }
+        Self {
+            path: PathBuf::new(),
+            entries,
+        }
+    }
+
+    fn covers(&self, target: &str) -> bool {
+        self.entries.iter().any(|e| {
+            !e.revoked && !e.cert_authority && known_host_field_matches(&e.host_field, target)
+        })
     }
 
     fn verify(&self, host: &str, port: &str, key_algo: &str, key_blob: &[u8]) -> Result<()> {
@@ -1287,17 +1266,24 @@ impl KnownHostsDb {
             bail!("classical NIST ECDSA host key {key_algo:?} is disabled; use ML-DSA or Ed25519");
         }
         let target = normalize_known_host(host, port);
-        let mut saw_host_match = false;
+        let mut other = None;
         let mut saw_key_match = false;
         for entry in &self.entries {
             if entry.cert_authority {
                 continue;
             }
-            if entry.revoked && entry.key_blob == key_blob {
-                bail!("known_hosts: host key for {target} is revoked");
+            if entry.revoked && entry.key_blob != key_blob {
+                continue;
+            }
+            if entry.revoked {
+                bail!(
+                    "known_hosts: host key for {target} is revoked at line {} of {}",
+                    entry.line,
+                    self.path.display()
+                );
             }
             if known_host_field_matches(&entry.host_field, &target) {
-                saw_host_match = true;
+                other.get_or_insert(entry.line);
                 if entry.key_blob == key_blob {
                     saw_key_match = true;
                 }
@@ -1306,9 +1292,10 @@ impl KnownHostsDb {
         if saw_key_match {
             return Ok(());
         }
-        if saw_host_match {
+        if let Some(line) = other {
             bail!(
-                "known_hosts: host key mismatch for {target} (got {})",
+                "known_hosts: host key mismatch for {target}: line {line} of {} holds another key than the server's {}",
+                self.path.display(),
                 sha256_fingerprint(key_blob)
             );
         }
@@ -1568,6 +1555,7 @@ struct ParsedUserCert {
     cert_blob: Vec<u8>,
     pub_bytes: [u8; 32],
     key_id: String,
+    valid_after: u64,
     valid_before: u64,
 }
 
@@ -1610,7 +1598,7 @@ fn parse_ed25519_user_cert(cert_line: &str) -> Result<ParsedUserCert> {
     }
     let key_id = r.str()?.to_string();
     let _valid_principals = r.bytes()?;
-    let _valid_after = r.u64()?;
+    let valid_after = r.u64()?;
     let valid_before = r.u64()?;
     let _critical_options = r.bytes()?;
     let _extensions = r.bytes()?;
@@ -1625,6 +1613,7 @@ fn parse_ed25519_user_cert(cert_line: &str) -> Result<ParsedUserCert> {
         cert_blob,
         pub_bytes,
         key_id,
+        valid_after,
         valid_before,
     })
 }
@@ -1641,8 +1630,8 @@ fn iam_signer(home: &Path, margin: u64, now: SystemTime) -> Result<AuthSigner> {
     let (signing_key, pub_bytes) = parse_openssh_ed25519_private_key(&pem)?;
 
     let load_valid = |path: &Path| -> Result<(ParsedUserCert, String)> {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading {}", path.display()))?;
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let cert = parse_ed25519_user_cert(&raw)?;
         if cert.pub_bytes != pub_bytes {
             bail!("{} is for another key", path.display());
@@ -1677,34 +1666,60 @@ fn iam_signer(home: &Path, margin: u64, now: SystemTime) -> Result<AuthSigner> {
     })
 }
 
-/// [`iam_signer`], serialized under an OS file lock and running `mint` when
-/// the certificate is missing, malformed, or within [`CERT_RENEW_SECS`] (5 min)
-/// of expiry. Concurrent callers wait on the lock and reuse the newly minted cert.
+/// Maximum time to wait for another process renewing the IAM SSH certificate.
+const SSH_CERT_LOCK_TIMEOUT: Duration = Duration::from_secs(20);
+/// Upper bound on a single SSH certificate mint operation while holding the renewal lock.
+const SSH_CERT_MINT_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// [`iam_signer`], serialized under a bounded OS file lock and running `mint`
+/// when the certificate is missing, malformed, or within [`CERT_RENEW_SECS`]
+/// (5 min) of expiry. Concurrent callers wait up to [`SSH_CERT_LOCK_TIMEOUT`]
+/// and reuse the newly minted cert; any mint failure or timeout releases the
+/// lock immediately.
 async fn fresh_signer(
     home: &Path,
     now: SystemTime,
     mint: impl std::future::Future<Output = Result<()>>,
 ) -> Result<AuthSigner> {
+    fresh_signer_with_timeouts(
+        home,
+        now,
+        SSH_CERT_LOCK_TIMEOUT,
+        SSH_CERT_MINT_TIMEOUT,
+        mint,
+    )
+    .await
+}
+
+async fn fresh_signer_with_timeouts(
+    home: &Path,
+    now: SystemTime,
+    lock_timeout: Duration,
+    mint_timeout: Duration,
+    mint: impl std::future::Future<Output = Result<()>>,
+) -> Result<AuthSigner> {
     if let Ok(signer) = iam_signer(home, CERT_RENEW_SECS, now) {
         return Ok(signer);
     }
-    let lock_subject = home.join(".hanzo").join("auth").join("ssh-cert.pub");
-    if let Some(parent) = lock_subject.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _guard =
-        tokio::task::spawn_blocking(move || crate::config::Lock::acquire(&lock_subject))
-            .await
-            .context("waiting for SSH cert renewal lock")??;
+    let _guard = lock_in_auth_dir_timeout(home, "ssh-cert.pub", lock_timeout).await?;
     // Re-check after acquiring the OS flock: a concurrent `hanzo git-ssh` may have just minted it.
     if let Ok(signer) = iam_signer(home, CERT_RENEW_SECS, now) {
         return Ok(signer);
     }
-    mint.await?;
+    match tokio::time::timeout(mint_timeout, mint).await {
+        Ok(res) => res?,
+        Err(_) => bail!(
+            "timed out after {:.1}s minting IAM SSH certificate — lock released; verify api.hanzo.ai health or run `hanzo auth ssh-cert`",
+            mint_timeout.as_secs_f64()
+        ),
+    }
     iam_signer(home, 0, now)
 }
 
 /// What `hanzo auth ssh-cert` does, without a word on stdout: git reads it.
+/// Mints fabric-first over private `.zt` Pure-PQ ZAP (`iam.zt:9653` / `cloud.zt:9653`)
+/// via `mint_ssh_cert`, falling back to public HTTPS only when Pure-PQ certs are
+/// absent or `.zt` is unreachable and `HANZO_ZAP_ONLY` is unset.
 async fn mint_iam_cert() -> Result<()> {
     let mut cfg = Config::load(None)?;
     mint_ssh_cert(
@@ -1726,12 +1741,24 @@ async fn mint_iam_cert() -> Result<()> {
 
 // ── SSHv2 Handshake, Strict PQ KEX, Auth & Exec Session ──────────────────────
 
+/// The tunnel said nothing an SSH server says.
+#[derive(Debug)]
+struct NoBanner;
+
+impl std::fmt::Display for NoBanner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no SSH banner from the tunnel")
+    }
+}
+
 struct KexInfo {
     kex_negotiated: String,
     host_key_sha256: String,
 }
 
 struct SessionOutcome {
+    /// Factory's refusal of the certificate, held back from stderr.
+    unvouched: Option<String>,
     exit_code: i32,
     bytes_in: i64,
     bytes_out: i64,
@@ -1909,11 +1936,16 @@ impl SshConnection {
         writer
             .write_raw(banner_wire.as_bytes())
             .await
-            .map_err(|e| (None, e.context("sending SSH client banner")))?;
+            .map_err(|e| (None, e.context(NoBanner)))?;
         let server_banner = tokio::time::timeout(DIAL_TIMEOUT, reader.read_banner())
             .await
-            .map_err(|_| (None, anyhow!("timed out reading SSH server banner")))?
-            .map_err(|e| (None, e))?;
+            .map_err(|_| {
+                (
+                    None,
+                    anyhow!("timed out reading SSH server banner").context(NoBanner),
+                )
+            })?
+            .map_err(|e| (None, e.context(NoBanner)))?;
 
         // 2. Send client SSH_MSG_KEXINIT (strict PQ ONLY + kex-strict).
         let client_kexinit_payload = build_client_kexinit(host_key_algos);
@@ -2334,7 +2366,7 @@ impl SshConnection {
         &mut self,
         remote_cmd: &str,
         env_vars: &[(String, String)],
-        stdin: Option<Box<dyn Read + Send>>,
+        stdin: &mut Option<Box<dyn Read + Send>>,
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> Result<SessionOutcome> {
@@ -2415,99 +2447,111 @@ impl SshConnection {
         let bytes_out = Arc::new(AtomicI64::new(0));
         let max_chunk = (remote_max_packet as usize).clamp(1, 32 * 1024);
 
-        let writer_for_stdin = Arc::clone(&self.writer);
-        let rw_for_stdin = Arc::clone(&remote_window);
-        let notify_for_stdin = Arc::clone(&window_notify);
-        let closed_for_stdin = Arc::clone(&closed);
-        let bytes_out_for_stdin = Arc::clone(&bytes_out);
+        let writer = Arc::clone(&self.writer);
+        let pump = |input: Option<Box<dyn Read + Send>>| {
+            let writer_for_stdin = Arc::clone(&writer);
+            let rw_for_stdin = Arc::clone(&remote_window);
+            let notify_for_stdin = Arc::clone(&window_notify);
+            let closed_for_stdin = Arc::clone(&closed);
+            let bytes_out_for_stdin = Arc::clone(&bytes_out);
 
-        let stdin_task = tokio::spawn(async move {
-            let Some(mut input) = stdin else {
-                let mut eof = WireWriter::new();
-                eof.u8(MSG_CHANNEL_EOF);
-                eof.u32(remote_channel);
-                let _ = writer_for_stdin
-                    .lock()
-                    .await
-                    .write_packet(&eof.into_vec())
-                    .await;
-                return;
-            };
+            tokio::spawn(async move {
+                let Some(mut input) = input else {
+                    let mut eof = WireWriter::new();
+                    eof.u8(MSG_CHANNEL_EOF);
+                    eof.u32(remote_channel);
+                    let _ = writer_for_stdin
+                        .lock()
+                        .await
+                        .write_packet(&eof.into_vec())
+                        .await;
+                    return;
+                };
 
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-            let closed_reader = Arc::clone(&closed_for_stdin);
-            std::thread::spawn(move || {
-                let mut buf = vec![0u8; max_chunk];
-                loop {
-                    if closed_reader.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    match input.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if tx.blocking_send(buf[..n].to_vec()).is_err() {
-                                break;
-                            }
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+                let closed_reader = Arc::clone(&closed_for_stdin);
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; max_chunk];
+                    loop {
+                        if closed_reader.load(Ordering::Relaxed) {
+                            break;
                         }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+                        match input.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
                     }
-                }
-            });
+                });
 
-            while let Some(chunk) = rx.recv().await {
-                let mut off = 0usize;
-                while off < chunk.len() {
-                    if closed_for_stdin.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let want = (chunk.len() - off).min(max_chunk) as u32;
-                    let granted = reserve_window(&rw_for_stdin, want);
-                    if granted == 0 {
-                        let notified = notify_for_stdin.notified();
+                while let Some(chunk) = rx.recv().await {
+                    let mut off = 0usize;
+                    while off < chunk.len() {
                         if closed_for_stdin.load(Ordering::Acquire) {
                             return;
                         }
-                        if rw_for_stdin.load(Ordering::Acquire) == 0 {
-                            notified.await;
+                        let want = (chunk.len() - off).min(max_chunk) as u32;
+                        let granted = reserve_window(&rw_for_stdin, want);
+                        if granted == 0 {
+                            let notified = notify_for_stdin.notified();
+                            if closed_for_stdin.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if rw_for_stdin.load(Ordering::Acquire) == 0 {
+                                notified.await;
+                            }
+                            continue;
                         }
-                        continue;
+                        let slice = &chunk[off..off + granted as usize];
+                        let mut pkt = WireWriter::new();
+                        pkt.u8(MSG_CHANNEL_DATA);
+                        pkt.u32(remote_channel);
+                        pkt.bytes(slice);
+                        if writer_for_stdin
+                            .lock()
+                            .await
+                            .write_packet(&pkt.into_vec())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        bytes_out_for_stdin.fetch_add(granted as i64, Ordering::Relaxed);
+                        off += granted as usize;
                     }
-                    let slice = &chunk[off..off + granted as usize];
-                    let mut pkt = WireWriter::new();
-                    pkt.u8(MSG_CHANNEL_DATA);
-                    pkt.u32(remote_channel);
-                    pkt.bytes(slice);
-                    if writer_for_stdin
+                }
+
+                if !closed_for_stdin.load(Ordering::Acquire) {
+                    let mut eof = WireWriter::new();
+                    eof.u8(MSG_CHANNEL_EOF);
+                    eof.u32(remote_channel);
+                    let _ = writer_for_stdin
                         .lock()
                         .await
-                        .write_packet(&pkt.into_vec())
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    bytes_out_for_stdin.fetch_add(granted as i64, Ordering::Relaxed);
-                    off += granted as usize;
+                        .write_packet(&eof.into_vec())
+                        .await;
                 }
-            }
-
-            if !closed_for_stdin.load(Ordering::Acquire) {
-                let mut eof = WireWriter::new();
-                eof.u8(MSG_CHANNEL_EOF);
-                eof.u32(remote_channel);
-                let _ = writer_for_stdin
-                    .lock()
-                    .await
-                    .write_packet(&eof.into_vec())
-                    .await;
-            }
-        });
+            })
+        };
+        // git's server speaks first; only `upload-archive` and the rest may not.
+        let server_first =
+            remote_cmd.starts_with("git-upload-pack") || remote_cmd.starts_with("git-receive-pack");
+        let mut stdin_task = None;
+        if !server_first || stdin.is_none() {
+            stdin_task = Some(pump(stdin.take()));
+        }
 
         // 5. Read loop: dispatch stdout/stderr, send WINDOW_ADJUST, capture exit-status & CLOSE.
         let mut bytes_in: i64 = 0;
         let mut local_consumed: u32 = 0;
         let mut exit_status: Option<i32> = None;
+        // stderr before the first byte of data, until it is known what it is.
+        let mut held: Vec<u8> = Vec::new();
 
         loop {
             let pkt = match self.read_next_control_packet().await {
@@ -2518,6 +2562,7 @@ impl SshConnection {
                     }
                     closed.store(true, Ordering::Release);
                     window_notify.notify_waiters();
+                    let _ = stderr.write_all(&held);
                     return Err(err);
                 }
             };
@@ -2526,6 +2571,10 @@ impl SshConnection {
                     let mut r = WireReader::new(&pkt[1..]);
                     let _recipient = r.u32()?;
                     let data = r.bytes()?;
+                    if stdin_task.is_none() {
+                        stdin_task = Some(pump(stdin.take()));
+                    }
+                    stderr.write_all(&std::mem::take(&mut held))?;
                     stdout.write_all(data)?;
                     stdout.flush()?;
                     bytes_in += data.len() as i64;
@@ -2549,8 +2598,13 @@ impl SshConnection {
                     let data_type = r.u32()?;
                     let data = r.bytes()?;
                     if data_type == 1 {
-                        stderr.write_all(data)?;
-                        stderr.flush()?;
+                        if bytes_in == 0 && held.len() + data.len() <= MAX_PACKET_LEN {
+                            held.extend_from_slice(data);
+                        } else {
+                            stderr.write_all(&std::mem::take(&mut held))?;
+                            stderr.write_all(data)?;
+                            stderr.flush()?;
+                        }
                     }
                     local_consumed = local_consumed.saturating_add(data.len() as u32);
                     if local_consumed >= WINDOW_ADJUST_THRESHOLD {
@@ -2635,9 +2689,18 @@ impl SshConnection {
 
         closed.store(true, Ordering::Release);
         window_notify.notify_waiters();
-        let _ = tokio::time::timeout(Duration::from_millis(100), stdin_task).await;
+        if let Some(task) = stdin_task {
+            let _ = tokio::time::timeout(Duration::from_millis(100), task).await;
+        }
+
+        let unvouched = certificate_refusal(bytes_in, exit_status.unwrap_or(0), &held);
+        if unvouched.is_none() {
+            stderr.write_all(&held)?;
+            stderr.flush()?;
+        }
 
         Ok(SessionOutcome {
+            unvouched,
             exit_code: exit_status.unwrap_or(0),
             bytes_in,
             bytes_out: bytes_out.load(Ordering::Relaxed),
@@ -2655,6 +2718,13 @@ impl SshConnection {
             }
         }
     }
+}
+
+/// What Factory says when IAM will not stand behind the certificate: an exit
+/// with that on stderr and not a byte of git data.
+fn certificate_refusal(bytes_in: i64, exit: i32, stderr: &[u8]) -> Option<String> {
+    let said = String::from_utf8_lossy(stderr);
+    (bytes_in == 0 && exit != 0 && said.contains("does not vouch")).then(|| said.trim().to_string())
 }
 
 fn reserve_window(window: &AtomicU32, want: u32) -> u32 {
@@ -2693,11 +2763,11 @@ fn parse_disconnect_error(pkt: &[u8]) -> anyhow::Error {
 // ── Unit Tests ───────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ml_kem::kem::Encapsulate;
 
-    fn make_test_openssh_ed25519_key(
+    pub(crate) fn make_test_openssh_ed25519_key(
         seed: [u8; 32],
         comment: &str,
     ) -> (SigningKey, String, String) {
@@ -2741,7 +2811,7 @@ mod tests {
         (sk, pem, pub_line)
     }
 
-    fn make_test_user_cert(
+    pub(crate) fn make_test_user_cert(
         ca_sk: &SigningKey,
         user_pub: &[u8; 32],
         cert_type: u32,
@@ -2989,13 +3059,74 @@ mod tests {
             "file lock must serialize concurrent renewals and prevent duplicate mints"
         );
         let auth_cert = home.path().join(".hanzo").join("auth").join("ssh-cert.pub");
-        assert!(auth_cert.is_file(), "fresh cert mirrored to ~/.hanzo/auth/ssh-cert.pub");
+        assert!(
+            auth_cert.is_file(),
+            "fresh cert mirrored to ~/.hanzo/auth/ssh-cert.pub"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&auth_cert).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[tokio::test]
+    async fn fresh_signer_releases_lock_on_mint_failure_and_timeout() {
+        let (home, now) = home_with_cert(Some(-10));
+        let lock_subject = home.path().join(".hanzo").join("auth").join("ssh-cert.pub");
+
+        // 1. Failed mint must release the renewal lock immediately.
+        let err = fresh_signer_with_timeouts(
+            home.path(),
+            now,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            async { bail!("ca unavailable") },
+        )
+        .await
+        .err()
+        .expect("mint failure must return error");
+        assert!(err.to_string().contains("ca unavailable"), "{err}");
+        assert!(
+            crate::config::Lock::acquire_timeout(&lock_subject, Duration::from_millis(50)).is_ok(),
+            "renewal lock must be released after mint error"
+        );
+
+        // 2. Hung mint must time out promptly and release the renewal lock.
+        let started = std::time::Instant::now();
+        let err = fresh_signer_with_timeouts(
+            home.path(),
+            now,
+            Duration::from_millis(200),
+            Duration::from_millis(120),
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .err()
+        .expect("hung mint must time out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            crate::config::Lock::acquire_timeout(&lock_subject, Duration::from_millis(50)).is_ok(),
+            "renewal lock must be released after mint timeout"
+        );
+
+        // 3. Contended renewal lock must time out cleanly instead of blocking forever.
+        let _held = crate::config::Lock::acquire(&lock_subject).unwrap();
+        let started = std::time::Instant::now();
+        let err = fresh_signer_with_timeouts(
+            home.path(),
+            now,
+            Duration::from_millis(120),
+            Duration::from_millis(200),
+            async { Ok(()) },
+        )
+        .await
+        .err()
+        .expect("contended lock must time out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 
     #[test]
@@ -3123,5 +3254,86 @@ mod tests {
         std::fs::write(home.join(".gitconfig"), "[core]\n\tsshCommand = ssh -4\n").unwrap();
         assert!(ensure_git_ssh_config(home, Path::new("/x/hanzo")).is_err());
         assert_eq!(global_ssh_command(home).as_deref(), Some("ssh -4"));
+    }
+
+    /// A banner that takes longer than a glance is a slow tunnel, not a dead one.
+    #[tokio::test]
+    async fn a_slow_banner_is_still_a_banner() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let _ = sock.write_all(b"SSH-2.0-Go\r\n").await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        assert!(try_dial_zt(&addr).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_port_ssh_config_names_is_the_one_dialed() {
+        assert_eq!(tunnel_port("127.0.0.1", "2299"), 2299);
+        assert_eq!(tunnel_port("127.0.0.1", "22"), DEFAULT_ZT_PORT);
+        assert_eq!(tunnel_port("git.zt", "2299"), DEFAULT_ZT_PORT);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.write_all(b"SSH-2.0-Go\r\n").await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let home = tempfile::tempdir().unwrap();
+        let rc = RunConfig {
+            args: Vec::new(),
+            home_dir: home.path().to_path_buf(),
+            audit_path: home.path().join("audit"),
+            ssh_config: home.path().join("config"),
+            known_hosts: home.path().join("kh"),
+            zt_addr: String::new(),
+            probe_zt: true,
+        };
+        assert!(dial_transport(&rc, "git.zt", port).await.is_ok());
+    }
+
+    /// The dial goes where ssh config says, and while the run lives nobody may
+    /// end the tunnel it went through.
+    #[tokio::test]
+    async fn a_run_dials_the_configured_port_and_holds_its_share() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (home, _) = home_with_cert(Some(3600));
+        let config = home.path().join("config");
+        std::fs::write(
+            &config,
+            format!("Host git.zt\n  HostName 127.0.0.1\n  Port {port}\n"),
+        )
+        .unwrap();
+        let known_hosts = home.path().join("kh");
+        std::fs::write(&known_hosts, "").unwrap();
+        let rc = RunConfig {
+            args: vec!["git@git.zt".into(), "git-upload-pack 'a/b.git'".into()],
+            home_dir: home.path().to_path_buf(),
+            audit_path: home.path().join("audit"),
+            ssh_config: config,
+            known_hosts,
+            zt_addr: String::new(),
+            probe_zt: true,
+        };
+        let server = async {
+            let accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+            let (mut sock, _) = accepted.expect("the configured port was dialed").unwrap();
+            sock.write_all(b"SSH-2.0-Go\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(
+                session::alone(home.path(), port).is_none(),
+                "the run holds no share"
+            );
+            drop(sock);
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (code, ()) = tokio::join!(run_with_io(rc, None, &mut out, &mut err), server);
+        assert_eq!(code, 1);
+        assert!(session::alone(home.path(), port).is_some(), "released");
     }
 }

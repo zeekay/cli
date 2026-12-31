@@ -52,7 +52,7 @@ pub fn is_hanzo_registry(reference: &str) -> bool {
     };
     matches!(
         parsed.registry.to_ascii_lowercase().as_str(),
-        "oci.hanzo.ai" | "pkg.hanzo.ai" | "forge.hanzo.ai" | "git.hanzo.ai"
+        "oci.hanzo.ai" | "pkg.hanzo.ai" | "factory.hanzo.ai" | "git.hanzo.ai"
     )
 }
 

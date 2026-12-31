@@ -1615,7 +1615,10 @@ async fn proxy_to_engine(
 
 async fn collect_stack_status(state: &ServerState) -> Value {
     let up_kube = dirs::home_dir()
-        .map(|h| h.join(".kube").join("hanzo.yaml").is_file())
+        .map(|h| {
+            h.join(".hanzo").join("kube.yml").is_file()
+                || h.join(".kube").join("hanzo.yaml").is_file()
+        })
         .unwrap_or(false);
     let up_cloud = TcpStream::connect(("127.0.0.1", 3690)).await.is_ok()
         || TcpStream::connect(("127.0.0.1", 6443)).await.is_ok();

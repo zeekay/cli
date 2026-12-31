@@ -777,7 +777,7 @@ pub async fn env_down(
 }
 
 /// `hanzo reset [--all]` — stop runtime, wipe `~/.hanzo/up`, `~/.hanzo/lifecycle`,
-/// and `~/.kube/hanzo.yaml` (plus cached VM checkpoints when `--all`).
+/// and `~/.hanzo/kube.yml` (plus cached VM checkpoints when `--all`).
 pub async fn reset(cfg: &mut Config, all: bool) -> Result<()> {
     let req = ResetRequest { all };
     let _ = call_lifecycle(

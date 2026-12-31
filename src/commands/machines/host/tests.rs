@@ -636,7 +636,7 @@ async fn linked_device_shares_with_org_by_default_and_respects_private() {
         ["POST /v1/devices", "POST /v1/devices/dev_new/heartbeat"]
     );
 
-    // `--contribute` sets `share_scope: "network"` via PATCH /v1/devices/{id}/share.
+    // Network share scope (`share_scope: "network"`, used by `hanzo contribute`) sets via PATCH /v1/devices/{id}/share.
     let tmp3 = tempfile::tempdir().unwrap();
     let (key_path3, _) = write_keypair(tmp3.path());
     let (base3, records3, log3) = fake_registry(vec![]).await;
@@ -933,9 +933,26 @@ async fn ensure_linked_is_noop_when_signed_out() {
 fn host_link_opts_defaults_to_org_shared_not_private() {
     let opts = HostLinkOpts::default();
     assert!(!opts.private, "default `hanzo link` must share with org");
+    assert_eq!(opts.requested_share_scope(), "org");
     assert!(!opts.once);
     assert!(!opts.json);
     assert!(!opts.share_providers);
     assert!(opts.name.is_none());
     assert!(opts.zap.is_none());
+
+    let private_opts = HostLinkOpts {
+        private: true,
+        ..Default::default()
+    };
+    assert_eq!(private_opts.requested_share_scope(), "personal");
+}
+
+#[test]
+fn a_failed_auto_link_does_not_read_as_a_failed_sign_in() {
+    let said =
+        super::unlinked("/v1/devices -> 403: no pinned digest for hanzo-cloud on linux-amd64");
+    assert!(said.starts_with("you are signed in."), "{said}");
+    assert!(said.contains("hanzod on this machine"), "{said}");
+    assert!(said.contains("git push do not need it"), "{said}");
+    assert!(super::unlinked("timed out reaching cloud").contains("registering it failed"));
 }

@@ -1362,7 +1362,7 @@ impl App {
                 (
                     "Cluster Pulse",
                     format!(
-                        "Cluster:     {} ({})\nNodes:       {}/{} Ready\nPods:        {} total ({} unhealthy)\nAnomalies:   {}\nQuasar 2380: {}\nKine 2379:   {}\nSQL pools:   {} backends\nEmbedded:    {}",
+                        "Cluster:     {} ({})\nNodes:       {}/{} Ready\nPods:        {} total ({} unhealthy)\nAnomalies:   {}\nQuasar 2380: {}\nSQL pools:   {} backends\nEmbedded:    {}",
                         self.kube.context_name,
                         self.kube.server,
                         ready,
@@ -1371,7 +1371,6 @@ impl App {
                         unhealthy,
                         c.anomalies.len(),
                         if c.quasar_port_2380_open { "OPEN" } else { "CLOSED" },
-                        if c.kine_port_2379_open { "OPEN" } else { "CLOSED" },
                         c.postgres_backends,
                         if c.embedded_plugins.is_empty() {
                             "none (legacy external mode)".to_string()
@@ -1432,9 +1431,8 @@ impl App {
             "quorum" => (
                 "Quasar Quorum & Control-Plane Listeners",
                 format!(
-                    "Host:               {}\nKine etcd (:2379):  {}\nQuasar ZAP (:2380): {}\nNodes Ready:        {}/{}\n\nListener ownership is checked read-only; no automatic restarts.",
+                    "Host:               {}\nQuasar ZAP (:2380): {}\nNodes Ready:        {}/{}\n\nListener ownership is checked read-only; no automatic restarts.",
                     c.hostname,
-                    if c.kine_port_2379_open { "OPEN" } else { "CLOSED" },
                     if c.quasar_port_2380_open { "OPEN" } else { "CLOSED" },
                     self.nodes.iter().filter(|n| !n.unhealthy).count(),
                     self.nodes.len(),
@@ -1723,13 +1721,13 @@ pub async fn run_tui(cfg: ConsoleConfig) -> Result<()> {
     board.set_layout(kept_layout(None));
     let started = Instant::now();
 
-    let _raw = Raw::take()?;
+    let terminal_mode = Raw::take()?;
     let ended = raw::ended();
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     app.spawn_names();
 
     loop {
-        if ended.load(Ordering::SeqCst) {
+        if ended.load(Ordering::SeqCst) || terminal_mode.disconnected() {
             break;
         }
         app.drain(&mut ui, &mut board);
@@ -1875,7 +1873,7 @@ fn copy(text: &str) -> String {
 async fn sign_in(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> String {
     let _ = raw::leave(&mut io::stdout());
     let done = match Config::load(None) {
-        Ok(mut cfg) => crate::iam::login::login(&mut cfg, paths::DEFAULT_BRAND, None).await,
+        Ok(mut cfg) => crate::iam::login::login(&mut cfg, paths::DEFAULT_BRAND, None, None).await,
         Err(e) => Err(e),
     };
     let _ = enable_raw_mode();

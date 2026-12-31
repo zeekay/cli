@@ -48,15 +48,12 @@ jobs:
           # branch it would push onto.
           fetch-depth: 0
 
-      # `toolchain: stable` is STATED, not inferred from the `@stable` ref:
-      # dtolnay/rust-toolchain reads the branch name out of
-      # `github.action_ref` to decide the toolchain — that is GitHub-runner
-      # behaviour, and the forge's runner does not reproduce it, so the action
-      # received an empty input and failed with "'toolchain' is a required
-      # input". Same step as the release matrix.
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
+      - name: Rust
+        run: |
+          set -euo pipefail
+          . scripts/rust.sh
+          rustup toolchain install stable --profile minimal
+          rustup default stable
 
       # 1. Has production moved under the committed evidence? The answer is
       # recorded, not acted on here: the re-pin below runs either way.

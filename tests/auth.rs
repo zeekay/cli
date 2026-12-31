@@ -6,43 +6,35 @@
 
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 const HANZO: &str = env!("CARGO_BIN_EXE_hanzo");
 
 struct Home {
-    root: PathBuf,
+    dir: tempfile::TempDir,
 }
 
 impl Home {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "hanzo-auth-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        Self { root }
+        let dir = tempfile::Builder::new()
+            .prefix("hanzo-auth-")
+            .tempdir()
+            .expect("create isolated TempDir");
+        std::fs::create_dir_all(dir.path().join(".hanzo")).unwrap();
+        Self { dir }
     }
 
     fn path(&self) -> &Path {
-        &self.root
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        self.dir.path()
     }
 }
 
 fn hanzo(home: &Home) -> assert_cmd::Command {
     let mut cmd = assert_cmd::Command::new(HANZO);
     cmd.env("HOME", home.path());
+    cmd.env("HANZO_HOME", home.path().join(".hanzo"));
+    cmd.env_remove("HANZO_DATA_DIR");
     cmd.env_remove("XDG_CONFIG_HOME");
     cmd.env_remove("XDG_DATA_HOME");
     cmd.env("NO_COLOR", "1");
@@ -136,14 +128,15 @@ fn the_listing_names_each_identity_by_owner_name_and_address() {
     assert!(list.contains("* hanzo/z  z@hanzo.ai"), "{list}");
 }
 
-/// `--account` picks a Hanzo account in the browser; a token handed over
-/// already is one, so the two never combine.
+/// `--account` picks a Hanzo account in the browser and `--ttl` says how long that
+/// sign-in lasts; a token handed over already has both, so they never combine.
 #[test]
-fn an_account_never_rides_a_handed_token() {
+fn an_account_or_a_length_never_rides_a_handed_token() {
     let home = Home::new();
     for args in [
         vec!["auth", "login", "--token", "-", "--account", "hanzo/z"],
         vec!["auth", "login", "--token", "-", "--account", "z@hanzo.ai"],
+        vec!["auth", "login", "--token", "-", "--ttl", "8h"],
     ] {
         let out = hanzo(&home)
             .args(&args)
@@ -169,6 +162,12 @@ fn an_account_never_rides_a_handed_token() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("picks a Hanzo account"));
+    let out = hanzo(&home)
+        .args(["auth", "login", "--provider", "openai", "--ttl", "8h"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("how long a Hanzo sign-in lasts"));
 }
 
 /// With no browser to open, `logout` still ends the session at the server and
@@ -604,7 +603,7 @@ fn hermetic_auth_lifecycle_opens_zero_network_connections() {
     );
     let login_err = String::from_utf8_lossy(&login.stderr);
     assert!(
-        !login_err.contains("could not auto-link machine"),
+        !login_err.contains("was not added to your devices"),
         "auto-link must not run in hermetic test mode: {login_err}"
     );
 

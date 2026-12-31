@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Hanzo AI"]
 description = "Terminal previews of images, PDFs, documents and more, for every Hanzo CLI"
-license = "MIT AND Apache-2.0"
+license = "Apache-2.0"
 repository = "https://github.com/hanzoai/cli"
 
 [lib]

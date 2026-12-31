@@ -1,228 +1,166 @@
-//! Known-answer tests against frames produced by the REFERENCE Go encoder
-//! (github.com/zap-proto/http v0.3.1 `AppendRequest`/`AppendResponse`).
-//!
-//! These are not hand-written expectations — every byte array below was emitted
-//! by the Go implementation and pasted in. That is what makes this a PORT rather
-//! than a plausible reimplementation: if the Rust encoder and the Go encoder ever
-//! disagree by one byte, this fails.
+//! Unit & socket tests for pure binary `ZAP\0` v2 RPC over Binary WebSocket (`OP_BIN = 0x2`).
 
 use super::*;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
 
-#[test]
-fn request_get_bare_is_byte_identical_to_go() {
-    const GOLDEN: &[u8] = &[
-        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x5b, 0x00, 0x00,
-        0x00, 0x30, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00, 0x10, 0x00,
-        0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x47, 0x45, 0x54, 0x2f, 0x76, 0x31, 0x2f, 0x61, 0x75, 0x74, 0x68,
-        0x7a, 0x2f, 0x68, 0x65, 0x61, 0x6c, 0x74, 0x68, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e,
-        0x31,
-    ];
-    let headers: Vec<(&str, String)> = vec![];
-    let got = encode_request("GET", "/v1/authz/health", &headers, b"");
-    assert_eq!(got, GOLDEN, "encoder diverged from the Go reference");
-}
-
-#[test]
-fn request_get_one_header_is_byte_identical_to_go() {
-    const GOLDEN: &[u8] = &[
-        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x76, 0x00, 0x00,
-        0x00, 0x30, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00, 0x08, 0x00,
-        0x00, 0x00, 0x2b, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00, 0x23,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x47, 0x45, 0x54, 0x2f, 0x68, 0x65, 0x61, 0x6c, 0x74, 0x68, 0x7a,
-        0x48, 0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x01, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00,
-        0x00, 0x41, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x0a,
-        0x00, 0x00, 0x00, 0x42, 0x65, 0x61, 0x72, 0x65, 0x72, 0x20, 0x61, 0x62, 0x63,
-    ];
-    let headers: Vec<(&str, String)> = vec![("Authorization", "Bearer abc".to_string())];
-    let got = encode_request("GET", "/healthz", &headers, b"");
-    assert_eq!(got, GOLDEN, "encoder diverged from the Go reference");
-}
-
-#[test]
-fn request_post_body_is_byte_identical_to_go() {
-    const GOLDEN: &[u8] = &[
-        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00,
-        0x00, 0x30, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x06, 0x00,
-        0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x50, 0x4f, 0x53, 0x54, 0x2f, 0x76, 0x31, 0x2f, 0x6b, 0x76, 0x48,
-        0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00,
-        0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d, 0x54, 0x79, 0x70, 0x65, 0x10, 0x00, 0x00,
-        0x00, 0x61, 0x70, 0x70, 0x6c, 0x69, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x2f, 0x6a, 0x73,
-        0x6f, 0x6e, 0x7b, 0x22, 0x61, 0x22, 0x3a, 0x31, 0x7d,
-    ];
-    let headers: Vec<(&str, String)> = vec![("Content-Type", "application/json".to_string())];
-    let got = encode_request("POST", "/v1/kv", &headers, b"{\"a\":1}");
-    assert_eq!(got, GOLDEN, "encoder diverged from the Go reference");
-}
-
-#[test]
-fn request_get_two_headers_is_byte_identical_to_go() {
-    const GOLDEN: &[u8] = &[
-        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x00, 0x71, 0x00, 0x00,
-        0x00, 0x30, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00, 0x09, 0x00,
-        0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x1d,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x47, 0x45, 0x54, 0x2f, 0x76, 0x31, 0x2f, 0x78, 0x3f, 0x71, 0x3d,
-        0x31, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00,
-        0x00, 0x00, 0x58, 0x2d, 0x41, 0x01, 0x00, 0x00, 0x00, 0x31, 0x03, 0x00, 0x00, 0x00, 0x58,
-        0x2d, 0x42, 0x02, 0x00, 0x00, 0x00, 0x32, 0x32,
-    ];
-    let headers: Vec<(&str, String)> = vec![("X-A", "1".to_string()), ("X-B", "22".to_string())];
-    let got = encode_request("GET", "/v1/x?q=1", &headers, b"");
-    assert_eq!(got, GOLDEN, "encoder diverged from the Go reference");
-}
-
-#[test]
-fn response_resp_200_json_decodes_from_go() {
-    const GOLDEN: &[u8] = &[
-        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00,
-        0x00, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x02, 0x00,
-        0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x4f, 0x4b, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x01,
-        0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d,
-        0x54, 0x79, 0x70, 0x65, 0x10, 0x00, 0x00, 0x00, 0x61, 0x70, 0x70, 0x6c, 0x69, 0x63, 0x61,
-        0x74, 0x69, 0x6f, 0x6e, 0x2f, 0x6a, 0x73, 0x6f, 0x6e, 0x7b, 0x22, 0x73, 0x74, 0x61, 0x74,
-        0x75, 0x73, 0x22, 0x3a, 0x22, 0x6f, 0x6b, 0x22, 0x7d,
-    ];
-    let (status, body) = decode_response(GOLDEN).expect("decode");
-    assert_eq!(status, 200);
-    assert_eq!(body, "{\"status\":\"ok\"}".as_bytes());
-}
-
-#[test]
-fn response_resp_204_empty_decodes_from_go() {
-    const GOLDEN: &[u8] = &[
-        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x83, 0x00, 0x00,
-        0x00, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x0a, 0x00,
-        0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x31,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x4e, 0x6f, 0x20, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x48,
-        0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00,
-        0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d, 0x54, 0x79, 0x70, 0x65, 0x19, 0x00, 0x00,
-        0x00, 0x74, 0x65, 0x78, 0x74, 0x2f, 0x70, 0x6c, 0x61, 0x69, 0x6e, 0x3b, 0x20, 0x63, 0x68,
-        0x61, 0x72, 0x73, 0x65, 0x74, 0x3d, 0x75, 0x74, 0x66, 0x2d, 0x38,
-    ];
-    let (status, body) = decode_response(GOLDEN).expect("decode");
-    assert_eq!(status, 204);
-    assert_eq!(body, "".as_bytes());
-}
-
-#[test]
-fn response_resp_403_json_decodes_from_go() {
-    const GOLDEN: &[u8] = &[
-        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x9f, 0x00, 0x00,
-        0x00, 0x93, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x09, 0x00,
-        0x00, 0x00, 0x29, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x29, 0x00, 0x00, 0x00, 0x31,
-        0x00, 0x00, 0x00, 0x52, 0x00, 0x00, 0x00, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x46, 0x6f, 0x72, 0x62, 0x69, 0x64, 0x64, 0x65, 0x6e, 0x48, 0x54,
-        0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x43,
-        0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d, 0x54, 0x79, 0x70, 0x65, 0x19, 0x00, 0x00, 0x00,
-        0x74, 0x65, 0x78, 0x74, 0x2f, 0x70, 0x6c, 0x61, 0x69, 0x6e, 0x3b, 0x20, 0x63, 0x68, 0x61,
-        0x72, 0x73, 0x65, 0x74, 0x3d, 0x75, 0x74, 0x66, 0x2d, 0x38, 0x7b, 0x22, 0x65, 0x72, 0x72,
-        0x6f, 0x72, 0x22, 0x3a, 0x22, 0x6e, 0x6f, 0x70, 0x65, 0x22, 0x2c, 0x22, 0x73, 0x74, 0x61,
-        0x74, 0x75, 0x73, 0x22, 0x3a, 0x34, 0x30, 0x33, 0x7d,
-    ];
-    let (status, body) = decode_response(GOLDEN).expect("decode");
-    assert_eq!(status, 403);
-    assert_eq!(body, "{\"error\":\"nope\",\"status\":403}".as_bytes());
-}
-
-#[test]
-fn a_truncated_frame_is_an_error_not_a_panic() {
-    // Every length in the frame is attacker-influenced on a shared socket, so
-    // the decoder must refuse rather than index out of bounds.
-    let mut f = vec![0u8; 64];
-    f[0..4].copy_from_slice(MAGIC);
-    f[4..6].copy_from_slice(&VERSION.to_le_bytes());
-    f[6..8].copy_from_slice(&(FRAME_RESPONSE << 8).to_le_bytes());
-    f[8..12].copy_from_slice(&(HEADER as u32).to_le_bytes());
+fn encode_test_rpc_response(version: u16, status: u16, req_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(HEADER + RESP_ROOT_SIZE + payload.len() + 8);
+    f.extend_from_slice(MAGIC);
+    f.extend_from_slice(&version.to_le_bytes());
+    f.extend_from_slice(&(FRAME_RPC_RESP << 8).to_le_bytes());
+    f.extend_from_slice(&(HEADER as u32).to_le_bytes());
+    f.extend_from_slice(&0u32.to_le_bytes());
+    f.resize(HEADER + RESP_ROOT_SIZE, 0);
+    f[HEADER..HEADER + 2].copy_from_slice(&status.to_le_bytes());
+    f[HEADER + 4..HEADER + 8].copy_from_slice(&req_id.to_le_bytes());
+    put_var(&mut f, HEADER + RESP_PAYLOAD, payload);
+    let padded = (f.len() + 7) & !7;
+    f.resize(padded, 0);
     let size = f.len() as u32;
     f[12..16].copy_from_slice(&size.to_le_bytes());
-    // Body slot points far past the end.
-    let slot = HEADER + RESP_BODY;
-    f[slot..slot + 4].copy_from_slice(&9999u32.to_le_bytes());
-    f[slot + 4..slot + 8].copy_from_slice(&9999u32.to_le_bytes());
-    assert!(decode_response(&f).is_err());
+    f
+}
+
+async fn mock_ws_accept_and_read_one(conn: &mut tokio::net::UnixStream) -> Vec<u8> {
+    let (rh, mut wh) = conn.split();
+    let mut reader = BufReader::new(rh);
+    let mut line = String::new();
+    let mut key = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await.unwrap();
+        assert!(n > 0);
+        let t = line.trim_end_matches(['\r', '\n']);
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                key = v.trim().to_string();
+            }
+        }
+    }
+    let accept = ws_accept_key(&key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Protocol: zap\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    wh.write_all(resp.as_bytes()).await.unwrap();
+    wh.flush().await.unwrap();
+
+    let mut h2 = [0u8; 2];
+    reader.read_exact(&mut h2).await.unwrap();
+    assert_eq!(h2[0], 0x80 | WS_OP_BIN);
+    let masked = (h2[1] & 0x80) != 0;
+    assert!(masked);
+    let len7 = (h2[1] & 0x7F) as usize;
+    let plen = if len7 == 126 {
+        let mut ext = [0u8; 2];
+        reader.read_exact(&mut ext).await.unwrap();
+        u16::from_be_bytes(ext) as usize
+    } else {
+        len7
+    };
+    let mut mask = [0u8; 4];
+    reader.read_exact(&mut mask).await.unwrap();
+    let mut body = vec![0u8; plen];
+    reader.read_exact(&mut body).await.unwrap();
+    for (i, b) in body.iter_mut().enumerate() {
+        *b ^= mask[i & 3];
+    }
+    body
+}
+
+async fn mock_ws_write_server_bin(conn: &mut tokio::net::UnixStream, payload: &[u8]) {
+    let mut out = Vec::with_capacity(10 + payload.len());
+    out.push(0x80 | WS_OP_BIN);
+    if payload.len() <= 125 {
+        out.push(payload.len() as u8);
+    } else {
+        out.push(126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    conn.write_all(&out).await.unwrap();
+    conn.flush().await.unwrap();
 }
 
 #[test]
-fn a_wrong_magic_is_refused() {
-    let f = vec![0u8; HEADER + SLOTS];
-    assert!(decode_response(&f).is_err());
+fn pure_binary_zap_v2_request_contains_zero_http_strings() {
+    let req = encode_rpc_request(7, "POST", "/v1/kv", "tok-123", "hanzo", br#"{"a":1}"#);
+    assert_eq!(&req[0..4], b"ZAP\0");
+    assert_eq!(u16::from_le_bytes([req[4], req[5]]), 2);
+    assert_eq!(u16::from_le_bytes([req[6], req[7]]) >> 8, FRAME_RPC_REQ);
+    assert_eq!(req.len() % 8, 0);
+    assert!(!req.windows(8).any(|w| w == b"HTTP/1.1"));
+    assert!(!req.windows(8).any(|w| w == b"ZAP-HTTP"));
+    assert!(!req.windows(6).any(|w| w == b"Bearer"));
 }
 
-/// `send_bytes` hands back the frame's body untouched over a real unix socket.
-#[tokio::test]
-async fn send_bytes_returns_the_frame_body_exactly() {
-    use tokio::net::UnixListener;
-    const GOLDEN: &[u8] = &[
-        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00,
-        0x00, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x02, 0x00,
-        0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x4f, 0x4b, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x01,
-        0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d,
-        0x54, 0x79, 0x70, 0x65, 0x10, 0x00, 0x00, 0x00, 0x61, 0x70, 0x70, 0x6c, 0x69, 0x63, 0x61,
-        0x74, 0x69, 0x6f, 0x6e, 0x2f, 0x6a, 0x73, 0x6f, 0x6e, 0x7b, 0x22, 0x73, 0x74, 0x61, 0x74,
-        0x75, 0x73, 0x22, 0x3a, 0x22, 0x6f, 0x6b, 0x22, 0x7d,
-    ];
-    let dir = std::env::temp_dir().join(format!("zap-bytes-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let sock = dir.join("s.sock");
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock).unwrap();
-    tokio::spawn(async move {
-        let (mut conn, _) = listener.accept().await.unwrap();
-        let _ = read_frame(&mut conn).await.unwrap();
-        write_frame(&mut conn, GOLDEN).await.unwrap();
-    });
-    let (status, body) = send_bytes(&sock, &Method::GET, "/v1/x", "tok", None)
-        .await
-        .unwrap();
-    assert_eq!(status, 200);
-    assert_eq!(body, b"{\"status\":\"ok\"}");
-    let _ = std::fs::remove_dir_all(&dir);
+#[test]
+fn response_decoder_rejects_legacy_zaphttp_v1_and_truncated_frames() {
+    // Legacy v1 ZAP-HTTP frame must be rejected fail-closed.
+    let v1 = encode_test_rpc_response(1, 200, 1, b"ok");
+    assert!(decode_rpc_response(&v1).is_err());
+
+    let mut bad = encode_test_rpc_response(2, 200, 1, b"ok");
+    let slot = HEADER + RESP_PAYLOAD;
+    bad[slot..slot + 4].copy_from_slice(&9999u32.to_le_bytes());
+    bad[slot + 4..slot + 8].copy_from_slice(&9999u32.to_le_bytes());
+    assert!(decode_rpc_response(&bad).is_err());
+
+    assert!(decode_rpc_response(&[0u8; 40]).is_err());
 }
 
 #[tokio::test]
-async fn send_bytes_with_org_forwards_x_org_id_header() {
-    use tokio::net::UnixListener;
-    const GOLDEN: &[u8] = &[
-        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00,
-        0x00, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x02, 0x00,
-        0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x4f, 0x4b, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x01,
-        0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d,
-        0x54, 0x79, 0x70, 0x65, 0x10, 0x00, 0x00, 0x00, 0x61, 0x70, 0x70, 0x6c, 0x69, 0x63, 0x61,
-        0x74, 0x69, 0x6f, 0x6e, 0x2f, 0x6a, 0x73, 0x6f, 0x6e, 0x7b, 0x22, 0x73, 0x74, 0x61, 0x74,
-        0x75, 0x73, 0x22, 0x3a, 0x22, 0x6f, 0x6b, 0x22, 0x7d,
-    ];
-    let dir = std::env::temp_dir().join(format!("zap-org-{}", std::process::id()));
+async fn send_bytes_with_org_streams_pure_binary_zap_over_websocket() {
+    let dir = std::env::temp_dir().join(format!("zap-ws-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let sock = dir.join("s.sock");
+    let sock = dir.join("hanzod.zap.sock");
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).unwrap();
+
     let srv = tokio::spawn(async move {
         let (mut conn, _) = listener.accept().await.unwrap();
-        let req_frame = read_frame(&mut conn).await.unwrap();
-        write_frame(&mut conn, GOLDEN).await.unwrap();
-        req_frame
+        let req = mock_ws_accept_and_read_one(&mut conn).await;
+        assert_eq!(&req[0..4], b"ZAP\0");
+        assert_eq!(u16::from_le_bytes([req[4], req[5]]), 2);
+        assert_eq!(req[HEADER + REQ_VERB], 0); // GET
+        let size = u32::from_le_bytes(req[12..16].try_into().unwrap()) as usize;
+        assert_eq!(
+            read_var(&req, size, HEADER + REQ_TARGET).unwrap(),
+            b"/v1/node"
+        );
+        assert_eq!(
+            read_var(&req, size, HEADER + REQ_BEARER).unwrap(),
+            b"tok-xyz"
+        );
+        assert_eq!(
+            read_var(&req, size, HEADER + REQ_ORG).unwrap(),
+            b"org-hanzo"
+        );
+
+        let resp = encode_test_rpc_response(2, 200, 1, br#"{"status":"ok"}"#);
+        mock_ws_write_server_bin(&mut conn, &resp).await;
     });
-    let (status, _) = send_bytes_with_org(&sock, &Method::GET, "/v1/x", "tok", Some("lux"), None)
-        .await
-        .unwrap();
+
+    let (status, body) = send_bytes_with_org(
+        &sock,
+        &Method::GET,
+        "/v1/node",
+        "tok-xyz",
+        Some("org-hanzo"),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(status, 200);
-    let req_frame = srv.await.unwrap();
-    let hdr_bytes = read_var(&req_frame, req_frame.len(), HEADER + REQ_HEADERS).unwrap();
-    let hdr_str = String::from_utf8_lossy(hdr_bytes);
-    assert!(hdr_str.contains("X-Org-Id"), "missing X-Org-Id in {hdr_str:?}");
-    assert!(hdr_str.contains("lux"), "missing org slug in {hdr_str:?}");
+    assert_eq!(body, br#"{"status":"ok"}"#);
+    srv.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -271,23 +209,25 @@ fn parse_endpoint_accepts_pq_tls_and_loopback_and_rejects_remote_plaintext() {
 #[tokio::test]
 async fn send_endpoint_roundtrips_over_loopback_tcp() {
     use tokio::net::TcpListener;
-    const GOLDEN: &[u8] = &[
-        0x5a, 0x41, 0x50, 0x00, 0x01, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00,
-        0x00, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x02, 0x00,
-        0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x28,
-        0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x4f, 0x4b, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x01,
-        0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x43, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x2d,
-        0x54, 0x79, 0x70, 0x65, 0x10, 0x00, 0x00, 0x00, 0x61, 0x70, 0x70, 0x6c, 0x69, 0x63, 0x61,
-        0x74, 0x69, 0x6f, 0x6e, 0x2f, 0x6a, 0x73, 0x6f, 0x6e, 0x7b, 0x22, 0x73, 0x74, 0x61, 0x74,
-        0x75, 0x73, 0x22, 0x3a, 0x22, 0x6f, 0x6b, 0x22, 0x7d,
-    ];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
-        let (mut conn, _) = listener.accept().await.unwrap();
-        let req = read_frame(&mut conn).await.unwrap();
-        write_frame(&mut conn, GOLDEN).await.unwrap();
+        let (conn, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = conn.into_split();
+        let mut reader = BufReader::new(rh);
+        ::zap::ws::tokio_ws::accept(&mut reader, &mut wh)
+            .await
+            .unwrap();
+        let mut req = Vec::new();
+        assert!(
+            ::zap::ws::tokio_ws::read_bin_into(&mut reader, &mut wh, true, &mut req)
+                .await
+                .unwrap()
+        );
+        let resp = encode_test_rpc_response(VERSION_2, 200, 1, br#"{"status":"ok"}"#);
+        ::zap::ws::tokio_ws::write_server_bin(&mut wh, &resp)
+            .await
+            .unwrap();
         req
     });
     let ep = parse_endpoint(&format!("zap://127.0.0.1:{}", addr.port())).unwrap();
@@ -304,6 +244,131 @@ async fn send_endpoint_roundtrips_over_loopback_tcp() {
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body["status"], "ok");
     let req_frame = srv.await.unwrap();
+    assert!(
+        !req_frame.windows(8).any(|w| w == b"HTTP/1.1"),
+        "pure binary ZAP v2 must carry zero HTTP/1.1 strings"
+    );
     let target = read_var(&req_frame, req_frame.len(), HEADER + REQ_TARGET).unwrap();
     assert_eq!(target, b"/v1/dns/health");
+}
+
+#[test]
+fn pure_pq_tls_bundle_discovery_precedence() {
+    use std::collections::HashMap;
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mk_dir = |name: &str| {
+        let d = tmp.path().join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("tls.crt"), b"cert").unwrap();
+        fs::write(d.join("tls.key"), b"key").unwrap();
+        fs::write(d.join("ca.crt"), b"ca").unwrap();
+        d
+    };
+
+    let d_pq = mk_dir("hanzo-pq");
+    let d_zap = mk_dir("zap-tls");
+    let d_def = mk_dir("etc-default");
+    let home = tmp.path().join("home");
+    let d_home = home.join("local-prod").join("pq-zap-tls");
+    fs::create_dir_all(&d_home).unwrap();
+    fs::write(d_home.join("tls.crt"), b"cert").unwrap();
+    fs::write(d_home.join("tls.key"), b"key").unwrap();
+    fs::write(d_home.join("ca.crt"), b"ca").unwrap();
+
+    // 1. HANZO_PQ_TLS_DIR wins over ZAP_TLS_DIR, default, and home.
+    let mut env = HashMap::new();
+    env.insert(
+        "HANZO_PQ_TLS_DIR".to_string(),
+        d_pq.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "ZAP_TLS_DIR".to_string(),
+        d_zap.to_string_lossy().into_owned(),
+    );
+    let b = pq_tls::discover_pq_tls_bundle_from(|k| env.get(k).cloned(), Some(&home), &d_def)
+        .expect("HANZO_PQ_TLS_DIR bundle");
+    assert_eq!(b.cert_path, d_pq.join("tls.crt"));
+    assert_eq!(b.server_name, pq_tls::DEFAULT_PQ_MESH_SNI);
+
+    // 2. ZAP_TLS_DIR wins when HANZO_PQ_TLS_DIR is absent.
+    env.remove("HANZO_PQ_TLS_DIR");
+    let b = pq_tls::discover_pq_tls_bundle_from(|k| env.get(k).cloned(), Some(&home), &d_def)
+        .expect("ZAP_TLS_DIR bundle");
+    assert_eq!(b.cert_path, d_zap.join("tls.crt"));
+
+    // 3. Default /etc/hanzo/pq-zap-tls wins over ~/local-prod/pq-zap-tls.
+    env.clear();
+    let b = pq_tls::discover_pq_tls_bundle_from(|k| env.get(k).cloned(), Some(&home), &d_def)
+        .expect("default dir bundle");
+    assert_eq!(b.cert_path, d_def.join("tls.crt"));
+
+    // 4. ~/local-prod/pq-zap-tls used when default dir is absent.
+    let missing = tmp.path().join("nonexistent");
+    let b = pq_tls::discover_pq_tls_bundle_from(|k| env.get(k).cloned(), Some(&home), &missing)
+        .expect("home local-prod bundle");
+    assert_eq!(b.cert_path, d_home.join("tls.crt"));
+
+    // 5. None when no bundle exists anywhere.
+    let empty_home = tmp.path().join("empty-home");
+    assert!(pq_tls::discover_pq_tls_bundle_from(
+        |k| env.get(k).cloned(),
+        Some(&empty_home),
+        &missing
+    )
+    .is_none());
+}
+
+#[test]
+fn pure_pq_crypto_provider_pins_mlkem1024_only_and_roundtrips_mldsa65_pkcs8() {
+    use fips204::ml_dsa_65;
+    use fips204::traits::{KeyGen, SerDes};
+
+    let provider = pq_tls::pure_pq_crypto_provider();
+    assert_eq!(provider.kx_groups.len(), 1);
+    assert_eq!(provider.kx_groups[0].name(), rustls::NamedGroup::MLKEM1024);
+
+    // ML-KEM-1024 key exchange roundtrip.
+    let client_kx = provider.kx_groups[0].start().unwrap();
+    let server_done = provider.kx_groups[0]
+        .start_and_complete(client_kx.pub_key())
+        .unwrap();
+    assert_eq!(server_done.group, rustls::NamedGroup::MLKEM1024);
+    let client_ss = client_kx.complete(&server_done.pub_key).unwrap();
+    assert_eq!(client_ss.secret_bytes(), server_done.secret.secret_bytes());
+
+    // Build an RFC 9881 ML-DSA-65 PKCS#8 seed key:
+    // SEQUENCE { INTEGER 0, SEQUENCE { OID 2.16.840.1.101.3.4.3.18 }, OCTET STRING { [0] 32B seed } }
+    let seed = [0x42u8; 32];
+    let (expected_pk, _) = ml_dsa_65::KG::keygen_from_seed(&seed);
+    let mut inner_seed = vec![0x80, 32];
+    inner_seed.extend_from_slice(&seed);
+    let mut pkcs8_body = Vec::new();
+    pkcs8_body.extend_from_slice(&[0x02, 0x01, 0x00]); // version 0
+    pkcs8_body.extend_from_slice(&[
+        0x30, 0x0B, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+    ]); // ML-DSA-65 OID
+    pkcs8_body.push(0x04);
+    pkcs8_body.push(inner_seed.len() as u8);
+    pkcs8_body.extend_from_slice(&inner_seed);
+    let mut pkcs8 = vec![0x30, pkcs8_body.len() as u8];
+    pkcs8.extend_from_slice(&pkcs8_body);
+
+    let parsed = pq_tls::MlDsaPrivateKey::from_pkcs8_der(&pkcs8).unwrap();
+    let msg = b"hanzo-pure-pq-zap-tls13-verify";
+    let sig = parsed.sign_pure(msg).unwrap();
+    assert_eq!(sig.len(), ml_dsa_65::SIG_LEN);
+    let pk_check = pq_tls::MlDsaPublicKey::Dsa65(
+        ml_dsa_65::PublicKey::try_from_bytes(expected_pk.into_bytes()).unwrap(),
+    );
+    assert!(pk_check.verify(msg, &sig));
+
+    // Classical ECDSA P-256 PKCS#8 OID (1.2.840.10045.2.1) MUST be rejected fail-closed.
+    let classical_pkcs8: &[u8] = &[
+        0x30, 0x16, 0x02, 0x01, 0x00, 0x30, 0x09, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02,
+        0x01, 0x04, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+    ];
+    let err = pq_tls::MlDsaPrivateKey::from_pkcs8_der(classical_pkcs8).unwrap_err();
+    assert!(err.to_string().contains("non-ML-DSA"), "{err}");
 }
